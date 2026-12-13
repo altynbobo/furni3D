@@ -44,3 +44,15 @@ double exactOverlapVolume(const TopoDS_Shape& a, const TopoDS_Shape& b);
 void meshShape(const TopoDS_Shape& s, double linDeflection = 0.3, double angDeflection = 0.35);
 
 }  // namespace f3d
+
+namespace f3d {
+// Тела помещения: стены (призмы по контуру со скосом в углах) и пол (плита 20 мм под z = 0)
+struct RoomShape {
+    Id id;          // ID стены или пола (производный от ID помещения)
+    Id roomId;
+    std::string name;
+    bool floor = false;
+    TopoDS_Shape shape;
+};
+std::vector<RoomShape> buildRoomShapes(const Room& r);
+}  // namespace f3d

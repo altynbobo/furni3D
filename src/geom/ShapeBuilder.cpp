@@ -174,3 +174,48 @@ void meshShape(const TopoDS_Shape& s, double lin, double ang) {
 }
 
 }  // namespace f3d
+
+#include <BRepBuilderAPI_MakeFace.hxx>
+#include <BRepBuilderAPI_MakePolygon.hxx>
+#include <BRepPrimAPI_MakePrism.hxx>
+
+#include "furniture/Room.h"
+
+namespace f3d {
+
+static TopoDS_Shape prism(const std::vector<std::array<double, 2>>& pts, double z0, double h) {
+    BRepBuilderAPI_MakePolygon poly;
+    for (const auto& p : pts) poly.Add(gp_Pnt(p[0], p[1], z0));
+    poly.Close();
+    if (!poly.IsDone()) return {};
+    BRepBuilderAPI_MakeFace face(poly.Wire(), Standard_True);
+    if (!face.IsDone()) return {};
+    return BRepPrimAPI_MakePrism(face.Face(), gp_Vec(0, 0, h)).Shape();
+}
+
+std::vector<RoomShape> buildRoomShapes(const Room& r) {
+    std::vector<RoomShape> out;
+    try {
+        for (const auto& w : roomWalls(r)) {
+            RoomShape s;
+            s.id = derivedId(r.id, "wall." + std::to_string(w.index));
+            s.roomId = r.id;
+            s.name = "Стена " + std::to_string(w.index + 1);
+            s.shape = prism({w.quad.begin(), w.quad.end()}, 0, r.height);
+            if (!s.shape.IsNull()) out.push_back(s);
+        }
+        Room nr = r;
+        normalizeRoom(nr);
+        RoomShape f;
+        f.id = derivedId(r.id, "floor");
+        f.roomId = r.id;
+        f.name = "Пол";
+        f.floor = true;
+        f.shape = prism(nr.points, -20, 20);
+        if (!f.shape.IsNull()) out.push_back(f);
+    } catch (const Standard_Failure&) {
+    }
+    return out;
+}
+
+}  // namespace f3d

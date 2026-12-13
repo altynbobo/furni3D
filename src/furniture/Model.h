@@ -102,6 +102,18 @@ const char* guidePlaneName(GuidePlane p);
 // false — линия не задаёт положение на полу (горизонталь в виде спереди, наклонная и т. п.).
 bool guideFloorConstraint(const GuideLine& g, int& axis, double& value);
 
+// Помещение: внутренний контур комнаты, стены наружу от контура (функции — furniture/Room.h)
+struct Room {
+    Id id;
+    std::string name = "Помещение";
+    // Внутренний контур (как меряет замерщик), против часовой стрелки при взгляде сверху, мм
+    std::vector<std::array<double, 2>> points;
+    double height = 2700;     // высота потолка
+    double thickness = 120;   // толщина стен (наружу от контура)
+    bool visible = true;
+    bool locked = true;       // помещение не таскается мышью случайно
+};
+
 struct CameraView {
     std::string name;
     std::array<double, 3> eye{0, 0, 0}, center{0, 0, 0}, up{0, 0, 1};
@@ -135,9 +147,12 @@ struct Project {
     std::vector<ImportedObject> imported;
     std::vector<CameraView> cameras;
     std::vector<GuideLine> guides;
+    std::vector<Room> rooms;
     RenderSettings render;
 
     const Material* material(const Id& id) const;
+    Room* room(const Id& id);
+    const Room* room(const Id& id) const;
     const EdgeBand* edge(const Id& id) const;
     Assembly* assembly(const Id& id);
     const Assembly* assembly(const Id& id) const;

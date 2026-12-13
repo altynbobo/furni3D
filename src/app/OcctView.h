@@ -38,6 +38,10 @@ public:
     void setPartShapes(const Project& prj, const std::vector<PartShape>& shapes, bool fit);
     void updatePartShapes(const Project& prj, const std::vector<PartShape>& changed, const std::vector<Id>& removed);
     void setImported(const Project& prj);
+    void setRooms(const Project& prj);
+    void setWallsTransparent(bool on);
+    void setHideNearWalls(bool on);   // «кукольный домик»: стены, обращённые к камере, скрыты
+    bool wallsTransparent() const { return wallsXray_; }
     void clearScene();
 
     void setWorkMode(WorkMode m);
@@ -125,7 +129,7 @@ private:
     Handle(AIS_Shape) makePresentation(const Project& prj, const PartShape& ps);
     void updateGround();
     void requestRedraw() { update(); }
-    QString topOf(const QString& id) const { return partAssembly_.value(id, id); }
+    QString topOf(const QString& id) const { return partAssembly_.value(id, roomOf_.value(id, id)); }
     bool floorPoint(const Graphic3d_Vec2i& px, double z, gp_Pnt& out) const;
     bool planePoint(const Graphic3d_Vec2i& px, const gp_Pnt& origin, const gp_Dir& normal, gp_Pnt& out) const;
     void applyDragPreview(double dx, double dy);
@@ -171,6 +175,13 @@ private:
     DisplayStyle style_ = DisplayStyle::ShadedEdges;
     QHash<QString, Material> mats_;          // материал каждого объекта (для смены вида и обратно)
     QHash<QString, Handle(AIS_Shape)> guideShapes_;
+    QHash<QString, QString> roomOf_;   // ID стены/пола → ID помещения
+    QSet<QString> floorKeys_;
+    bool wallsXray_ = true;
+    bool hideNearWalls_ = true;
+    QHash<QString, gp_Vec> wallNormal_;   // наружная нормаль стены (на плане)
+    QSet<QString> hiddenWalls_;
+    void updateNearWalls();
     std::vector<GuideLine> guideData_;
     bool guidesVisible_ = true;
     GuideTool guideTool_ = GuideTool::None;

@@ -34,6 +34,7 @@
 #include <cstdio>
 
 #include "OffscreenWindow.h"
+#include "furniture/Room.h"
 
 #ifdef _WIN32
 #include <WNT_Window.hxx>
@@ -208,6 +209,9 @@ void OcctView::clearScene() {
     ctx_->RemoveAll(false);
     shapes_.clear();
     partAssembly_.clear();
+    roomOf_.clear();
+    floorKeys_.clear();
+    guideShapes_.clear();
     ground_.Nullify();
     update();
 }
@@ -271,7 +275,7 @@ void OcctView::updatePartShapes(const Project& prj, const std::vector<PartShape>
 void OcctView::setImported(const Project& prj) {
     if (!initialized_) initViewer();
     for (auto it = shapes_.begin(); it != shapes_.end();) {
-        if (!partAssembly_.contains(it.key()) && it.value() != ground_) {
+        if (!partAssembly_.contains(it.key()) && !roomOf_.contains(it.key()) && it.value() != ground_) {
             ctx_->Remove(it.value(), false);
             it = shapes_.erase(it);
         } else ++it;
@@ -294,11 +298,90 @@ void OcctView::setImported(const Project& prj) {
     update();
 }
 
+void OcctView::setRooms(const Project& prj) {
+    if (!initialized_) initViewer();
+    for (auto it = shapes_.begin(); it != shapes_.end();) {
+        if (roomOf_.contains(it.key())) {
+            ctx_->Remove(it.value(), false);
+            it = shapes_.erase(it);
+        } else ++it;
+    }
+    roomOf_.clear();
+    floorKeys_.clear();
+    wallNormal_.clear();
+    hiddenWalls_.clear();
+    for (const auto& r : prj.rooms) {
+        if (!r.visible) continue;
+        for (const auto& w : roomWalls(r)) {
+            const double nx = (w.quad[3][0] + w.quad[2][0] - w.quad[0][0] - w.quad[1][0]) / 2;  // наружу: от внутренней стороны к наружной
+            const double ny = (w.quad[3][1] + w.quad[2][1] - w.quad[0][1] - w.quad[1][1]) / 2;
+            if (std::hypot(nx, ny) > 1e-9)
+                wallNormal_.insert(QString::fromStdString(derivedId(r.id, "wall." + std::to_string(w.index))), gp_Vec(nx, ny, 0).Normalized());
+        }
+        for (const auto& rs : buildRoomShapes(r)) {
+            Handle(AIS_Shape) a = new AIS_Shape(rs.shape);
+            const QString key = QString::fromStdString(rs.id);
+            a->SetOwner(new TCollection_HAsciiString(rs.id.c_str()));
+            Material m;
+            m.color = rs.floor ? "#b9a080" : "#e6e2da";
+            m.roughness = rs.floor ? 0.65 : 0.9;
+            applyMaterial(a, &m, true);
+            roomOf_.insert(key, QString::fromStdString(r.id));
+            if (rs.floor) floorKeys_.insert(key);
+            shapes_.insert(key, a);
+            applyStyle(a);
+            ctx_->Display(a, a->DisplayMode(), rs.floor ? -1 : 0, false);  // пол не выбирается
+        }
+    }
+    updateGround();
+    updateGrid();
+    updateNearWalls();
+    view_->Invalidate();
+    update();
+}
+
+void OcctView::setHideNearWalls(bool on) {
+    hideNearWalls_ = on;
+    if (initialized_) { updateNearWalls(); update(); }
+}
+
+// Скрыть стены, которые стоят между камерой и комнатой (наружная нормаль смотрит на зрителя).
+// На плане сверху и при выключенной опции показываются все стены.
+void OcctView::updateNearWalls() {
+    if (ctx_.IsNull()) return;
+    QSet<QString> hide;
+    const gp_Dir d = view_->Camera()->Direction();  // от глаза к центру
+    const bool topDown = std::fabs(d.Z()) > 0.95;
+    if (hideNearWalls_ && !topDown)
+        for (auto it = wallNormal_.cbegin(); it != wallNormal_.cend(); ++it)
+            if (it.value().Dot(gp_Vec(-d.X(), -d.Y(), 0)) > 0.15) hide.insert(it.key());
+    // применяем состояние целиком (после смены режима объекты могли быть показаны заново)
+    for (auto it = wallNormal_.cbegin(); it != wallNormal_.cend(); ++it) {
+        auto sh = shapes_.find(it.key());
+        if (sh == shapes_.end()) continue;
+        const bool shown = ctx_->IsDisplayed(sh.value());
+        if (hide.contains(it.key()) && shown) ctx_->Erase(sh.value(), false);
+        else if (!hide.contains(it.key()) && !shown) ctx_->Display(sh.value(), sh.value()->DisplayMode(), 0, false);
+    }
+    hiddenWalls_ = hide;
+    view_->Invalidate();
+}
+
+void OcctView::setWallsTransparent(bool on) {
+    wallsXray_ = on;
+    if (!initialized_) return;
+    for (auto it = shapes_.cbegin(); it != shapes_.cend(); ++it)
+        if (roomOf_.contains(it.key())) { applyStyle(it.value()); ctx_->Redisplay(it.value(), false); }
+    view_->Invalidate();
+    update();
+}
+
 void OcctView::updateGround() {
     if (ctx_.IsNull()) return;
     if (!ground_.IsNull()) ctx_->Remove(ground_, false);
     ground_.Nullify();
     if (mode_ != WorkMode::Render) return;
+    if (!floorKeys_.isEmpty()) return;  // есть помещение — свой пол
     Bnd_Box bb;
     for (auto it = shapes_.cbegin(); it != shapes_.cend(); ++it) BRepBndLib::Add(it.value()->Shape(), bb);
     double x0 = -1000, y0 = -1000, z0 = 0, x1 = 1000, y1 = 1000, z1 = 0;
@@ -406,6 +489,7 @@ void OcctView::applyMode() {
     }
     updateGround();
     updateGrid();
+    updateNearWalls();
     view_->Invalidate();
     update();
 }
@@ -437,6 +521,13 @@ void OcctView::applyStyle(const Handle(AIS_Shape)& s) {
     }
     const bool glass = m.kind == MaterialKind::Glass;
     s->SetTransparency(st == DisplayStyle::XRay ? 0.65 : (glass ? 0.7 : 0.0));
+    if (roomOf_.contains(id)) {
+        // стены помещения: в работе полупрозрачные (видно мебель), в рендере сплошные; пол без рёбер
+        const bool fl = floorKeys_.contains(id);
+        if (fl) s->Attributes()->SetFaceBoundaryDraw(false);
+        if (!fl && !render && wallsXray_ && st != DisplayStyle::Wireframe) s->SetTransparency(0.6);
+        if (!render && st != DisplayStyle::HiddenLines) s->SetColor(hexColor(m.color));
+    }
 }
 
 void OcctView::setDisplayStyle(DisplayStyle st) {
@@ -618,6 +709,7 @@ void OcctView::setStandardView(V3d_TypeOfOrientation o) {
     stdDir_ = view_->Camera()->Direction();
     updateGrid();
     setGuides(guideData_);
+    updateNearWalls();
     view_->Invalidate();
     update();
 }
@@ -635,10 +727,13 @@ void OcctView::selectObject(const Id& id) {
     const QString q = QString::fromStdString(id);
     if (auto it = shapes_.find(q); it != shapes_.end()) {
         ctx_->AddOrRemoveSelected(it.value(), false);
-    } else {  // ID изделия — выделяем все его детали
+    } else {  // ID изделия или помещения — выделяем все его детали/стены
         for (auto pa = partAssembly_.cbegin(); pa != partAssembly_.cend(); ++pa)
             if (pa.value() == q)
                 if (auto s = shapes_.find(pa.key()); s != shapes_.end()) ctx_->AddOrRemoveSelected(s.value(), false);
+        for (auto ro = roomOf_.cbegin(); ro != roomOf_.cend(); ++ro)
+            if (ro.value() == q && !floorKeys_.contains(ro.key()))
+                if (auto s = shapes_.find(ro.key()); s != shapes_.end()) ctx_->AddOrRemoveSelected(s.value(), false);
     }
     ctx_->UpdateCurrentViewer();
     update();
@@ -864,8 +959,8 @@ void OcctView::finishDrag(double dx, double dy) {
 void OcctView::collectDragBoxes() {
     QHash<QString, Bnd_Box> boxes;
     for (auto it = shapes_.cbegin(); it != shapes_.cend(); ++it) {
-        if (it.value() == ground_) continue;
-        Bnd_Box& b = boxes[topOf(it.key())];
+        if (it.value() == ground_ || floorKeys_.contains(it.key())) continue;
+        Bnd_Box& b = boxes[roomOf_.contains(it.key()) ? it.key() : topOf(it.key())];  // стены — каждая отдельно
         BRepBndLib::AddOptimal(it.value()->Shape(), b, false, false);
     }
     auto toBox = [](const Bnd_Box& b) {
@@ -1108,6 +1203,23 @@ void OcctView::mouseMoveEvent(QMouseEvent* e) {
             SnapResult sr = snapMove(movingBox_, otherBoxes_, dragDx_, dragDy_, so);
             if (lockAxis == 0) { sr.dy = 0; sr.y = {}; }
             if (lockAxis == 1) { sr.dx = 0; sr.x = {}; }
+            if (so.objects && so.noOverlap) {
+                // упор: от последнего свободного положения к цели — до первого препятствия на пути
+                int hx = -1, hy = -1;
+                double tx = sr.dx, ty = sr.dy;
+                sweepLimit(movingBox_, otherBoxes_, lastFreeDx_, lastFreeDy_, tx, ty, &hx, &hy);
+                if (hx >= 0 && std::fabs(tx - sr.dx) > 1e-6) { sr.dx = tx; sr.x = SnapAxis{SnapKind::Touch, hx, 0}; }
+                if (hy >= 0 && std::fabs(ty - sr.dy) > 1e-6) { sr.dy = ty; sr.y = SnapAxis{SnapKind::Touch, hy, 0}; }
+                sr.overlapping = false;
+                for (const auto& b : otherBoxes_)
+                    if (movingBox_.lo[0] + sr.dx < b.hi[0] - 1e-6 && b.lo[0] < movingBox_.hi[0] + sr.dx - 1e-6 &&
+                        movingBox_.lo[1] + sr.dy < b.hi[1] - 1e-6 && b.lo[1] < movingBox_.hi[1] + sr.dy - 1e-6 &&
+                        movingBox_.lo[2] < b.hi[2] - 1e-6 && b.lo[2] < movingBox_.hi[2] - 1e-6)
+                        sr.overlapping = true;
+                // линии подсказки упора — по краю препятствия
+                if (hx >= 0) sr.x.line = tx > lastFreeDx_ ? otherBoxes_[hx].lo[0] : otherBoxes_[hx].hi[0];
+                if (hy >= 0) sr.y.line = ty > lastFreeDy_ ? otherBoxes_[hy].lo[1] : otherBoxes_[hy].hi[1];
+            }
             if (sr.overlapping) {  // между соседями нет места — остаёмся в последнем свободном положении
                 sr.dx = lastFreeDx_;
                 sr.dy = lastFreeDy_;
@@ -1155,6 +1267,11 @@ void OcctView::OnSelectionChanged(const Handle(AIS_InteractiveContext)& ctx, con
 
 void OcctView::handleViewRedraw(const Handle(AIS_InteractiveContext)& ctx, const Handle(V3d_View)& view) {
     AIS_ViewController::handleViewRedraw(ctx, view);
+    if (!wallNormal_.isEmpty()) {
+        const gp_Dir d = view_->Camera()->Direction();
+        static gp_Dir last(0, 0, 1);
+        if (d.Angle(last) > 0.02) { last = d; QMetaObject::invokeMethod(this, [this] { updateNearWalls(); update(); }, Qt::QueuedConnection); }
+    }
     if (stdViewActive_ && view_->Camera()->Direction().Angle(stdDir_) > 0.01) {  // повернули мышью — уже не стандартный вид
         stdViewActive_ = false;
         updateGrid();

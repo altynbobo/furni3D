@@ -67,6 +67,9 @@ public:
     std::vector<Id> pasteObjects(const std::vector<Assembly>& asms, const std::vector<ImportedObject>& objs);
     void mirrorObjects(const std::vector<Id>& ids);
     void removeObjects(const std::vector<Id>& ids);  // изделия, импорт и вспомогательные линии
+    // помещения
+    Id addRoom(const Room& r);
+    void setRoom(const Room& r, const std::string& label);
     // вспомогательные линии
     Id addGuide(const GuideLine& g, const std::string& label);
     void clearGuides();
@@ -89,6 +92,7 @@ signals:
     void shapesReady(const std::vector<f3d::PartShape>& changed, const std::vector<f3d::Id>& removed, bool full);
     void importedChanged();
     void guidesChanged();
+    void roomsChanged();
     void diagnosticsChanged();
     void recomputeState(const QString& text, bool busy);
     void modelChanged(const QString& what);     // для журнала изменений

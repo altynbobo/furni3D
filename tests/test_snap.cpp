@@ -124,6 +124,28 @@ int main() {
         GuideLine an; an.plane = GuidePlane::XY; an.dx = 0.7071067811865476; an.dy = 0.7071067811865476;
         CHECK(!guideFloorConstraint(an, ax, v));
     }
+    // упор: резкий рывок сквозь стену — изделие останавливается у стены, а не «пролетает»
+    {
+        const std::vector<Box3> wall = {box(4000, -120, 4120, 3000)};
+        double dx = 6244, dy = 0;
+        int hx = -2, hy = -2;
+        sweepLimit(box(0, 2400, 1800, 3000), wall, 0, 0, dx, dy, &hx, &hy);
+        CHECK_NEAR(dx, 2200, 1e-9);
+        CHECK(hx == 0 && hy == -1);
+        // движение от стены — свободно
+        double bx = -500, by = 0;
+        sweepLimit(box(2200, 2400, 4000, 3000), wall, 0, 0, bx, by);
+        CHECK_NEAR(bx, -500, 1e-9);
+        // по диагонали: X упирается, Y проходит
+        double cx = 5000, cy = -1000;
+        sweepLimit(box(0, 2400, 1800, 3000), wall, 0, 0, cx, cy);
+        CHECK_NEAR(cx, 2200, 1e-9);
+        CHECK_NEAR(cy, -1000, 1e-9);
+        // уже пересекается в начале — это препятствие не мешает выйти
+        double ex = 300, ey = 0;
+        sweepLimit(box(3900, 2400, 5700, 3000), wall, 0, 0, ex, ey);
+        CHECK_NEAR(ex, 300, 1e-9);
+    }
     // всё выключено — сдвиг без изменений
     {
         SnapOptions off;

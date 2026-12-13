@@ -129,6 +129,14 @@ QJsonObject projectToJson(const Project& p) {
         guides.append(QJsonObject{{"id", qs(g.id)}, {"plane", planes[int(g.plane)]},
                                   {"p", QJsonArray{g.px, g.py, g.pz}}, {"d", QJsonArray{g.dx, g.dy, g.dz}}});
     root["guides"] = guides;
+    QJsonArray rooms;
+    for (const auto& r : p.rooms) {
+        QJsonArray pts;
+        for (const auto& q : r.points) pts.append(QJsonArray{q[0], q[1]});
+        rooms.append(QJsonObject{{"id", qs(r.id)}, {"name", qs(r.name)}, {"points", pts}, {"height", r.height},
+                                 {"thickness", r.thickness}, {"visible", r.visible}, {"locked", r.locked}});
+    }
+    root["rooms"] = rooms;
     root["render"] = QJsonObject{{"quality", p.render.quality}, {"exposure", p.render.exposure},
                                  {"shadows", p.render.shadows}, {"width", p.render.outWidth}, {"height", p.render.outHeight}};
 
@@ -274,6 +282,18 @@ bool projectFromJson(QJsonObject root, Project& out, Diagnostics& diag) {
         if (dd.size() == 3) { g.dx = dd[0].toDouble(); g.dy = dd[1].toDouble(); g.dz = dd[2].toDouble(); }
         p.guides.push_back(g);
     }
+    for (const auto& v : root["rooms"].toArray()) {
+        const QJsonObject o = v.toObject();
+        Room rm;
+        rm.id = ss(o["id"]); rm.name = ss(o["name"]);
+        for (const auto& pv : o["points"].toArray()) {
+            const QJsonArray a = pv.toArray();
+            if (a.size() == 2) rm.points.push_back({a[0].toDouble(), a[1].toDouble()});
+        }
+        rm.height = o["height"].toDouble(2700); rm.thickness = o["thickness"].toDouble(120);
+        rm.visible = o["visible"].toBool(true); rm.locked = o["locked"].toBool(true);
+        p.rooms.push_back(rm);
+    }
     const QJsonObject r = root["render"].toObject();
     p.render.quality = r["quality"].toInt(1); p.render.exposure = r["exposure"].toDouble(0);
     p.render.shadows = r["shadows"].toBool(true); p.render.outWidth = r["width"].toInt(1920); p.render.outHeight = r["height"].toInt(1080);
@@ -302,6 +322,10 @@ void validateProject(const Project& p, Diagnostics& diag) {
     }
     for (const auto& o : p.imported) uniq(o.id, "Объект «" + o.name + "»");
     for (const auto& g : p.guides) uniq(g.id, "Вспомогательная линия");
+    for (const auto& r : p.rooms) {
+        uniq(r.id, "Помещение «" + r.name + "»");
+        if (r.points.size() < 3) diag.add(Severity::Error, "file.room", "Помещение «" + r.name + "»: в контуре меньше 3 точек", r.id);
+    }
 }
 
 QByteArray serializeProject(const Project& p, bool compact) {
@@ -376,6 +400,18 @@ std::vector<std::string> compareProjects(const Project& a, const Project& b) {
     }
     if (a.materials.size() != b.materials.size()) out.push_back("Изменена библиотека материалов");
     if (a.imported.size() != b.imported.size()) out.push_back("Изменены импортированные объекты");
+    {
+        std::map<Id, const Room*> ra;
+        for (const auto& r : a.rooms) ra[r.id] = &r;
+        for (const auto& r : b.rooms) {
+            auto it = ra.find(r.id);
+            if (it == ra.end()) out.push_back("Добавлено помещение «" + r.name + "»");
+            else if (it->second->points != r.points || it->second->height != r.height || it->second->thickness != r.thickness)
+                out.push_back("Помещение «" + r.name + "» изменено");
+            if (it != ra.end()) ra.erase(it);
+        }
+        for (const auto& [id, r] : ra) out.push_back("Удалено помещение «" + r->name + "»");
+    }
     if (a.guides.size() != b.guides.size())
         out.push_back("Вспомогательные линии: " + std::to_string(a.guides.size()) + " → " + std::to_string(b.guides.size()));
     return out;

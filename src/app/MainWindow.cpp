@@ -48,6 +48,7 @@
 #include "CommandPalette.h"
 #include "PropertyPanel.h"
 #include "Theme.h"
+#include "furniture/Room.h"
 #include "geom/Exchange.h"
 #include "io/Specification.h"
 
@@ -72,10 +73,16 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         QSet<QString> locked;
         for (const auto& a : ctl_->project().assemblies) if (a.locked) locked.insert(Q(a.id));
         for (const auto& o : ctl_->project().imported) if (o.locked) locked.insert(Q(o.id));
+        for (const auto& r : ctl_->project().rooms) if (r.locked) locked.insert(Q(r.id));
         view_->setLockedIds(locked);
         QHash<QString, QString> names;
         for (const auto& a : ctl_->project().assemblies) names.insert(Q(a.id), Q(a.name));
         for (const auto& o : ctl_->project().imported) names.insert(Q(o.id), Q(o.name));
+        for (const auto& r : ctl_->project().rooms) {
+            names.insert(Q(r.id), Q(r.name));
+            for (size_t i = 0; i < r.points.size(); ++i)
+                names.insert(Q(derivedId(r.id, "wall." + std::to_string(i))), QString("стене %1").arg(i + 1));
+        }
         view_->setObjectNames(names);
         rebuildTree();
         rebuildLibrary();
@@ -91,6 +98,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
                 if (!selected_.isEmpty() && !changed.empty()) view_->selectObject(selected_.toStdString());  // новые детали изделия
             });
     connect(ctl_, &SceneController::importedChanged, this, [this] { view_->setImported(ctl_->project()); });
+    connect(ctl_, &SceneController::roomsChanged, this, [this] { view_->setRooms(ctl_->project()); });
     connect(ctl_, &SceneController::guidesChanged, this, [this] {
         view_->setGuides(ctl_->project().guides);
         props_->showObject(selected_);
@@ -253,6 +261,7 @@ void MainWindow::buildDocks() {
         bool isTop = false;
         if (const Assembly* a = ctl_->project().assembly(id)) { locked = a->locked; isTop = true; }
         for (const auto& o : ctl_->project().imported) if (o.id == id) { locked = o.locked; isTop = true; }
+        if (const Room* r = ctl_->project().room(id)) { locked = r->locked; isTop = true; }
         QMenu m(this);
         m.addAction("Фокус", view_, &OcctView::focusSelection);
         if (isTop) {
@@ -466,6 +475,10 @@ void MainWindow::buildActions() {
         view_->selectObject(id);
     }, "Корпусный шкаф по правилам (параметрический)");
     aCab->setIcon(icon("cabinet"));
+    QMenu* roomMenu = tools->addMenu(icon("room"), "Помещение");
+    act(roomMenu, "Прямоугольная комната…", QKeySequence(), [this] { addRoomDialog(false); },
+        "Комната по внутренним размерам: ширина, длина, высота потолка, толщина стен");
+    act(roomMenu, "Г-образная комната…", QKeySequence(), [this] { addRoomDialog(true); });
     QAction* aCheck = act(tools, "Проверить проект", QKeySequence("F7"), [this] { runChecks(); },
         "Пересечения, зазоры, открывание, присадка, ограничения станка, полнота данных");
     actShowOps_ = act(tools, "Показывать присадку (тела с отверстиями)", QKeySequence("Ctrl+H"), [this] {
@@ -571,6 +584,25 @@ void MainWindow::buildActions() {
     act(vw, "Показать все скрытые", QKeySequence("Ctrl+Shift+H"), [this] {
         if (ctl_->showAllHidden() == 0) statusBar()->showMessage("Скрытых объектов нет", 3000);
     }, "Вернуть видимость всем скрытым изделиям и импортированным объектам");
+    QAction* aWalls = act(vw, "Стены полупрозрачные", QKeySequence("Ctrl+Shift+W"), [this] {},
+                          "В режимах 2D и 3D стены помещения полупрозрачные — видно мебель; в рендере всегда сплошные");
+    aWalls->setCheckable(true);
+    aWalls->setChecked(QSettings().value("ui/wallsXray", true).toBool());
+    aWalls->setIcon(icon("walls"));
+    view_->setWallsTransparent(aWalls->isChecked());
+    connect(aWalls, &QAction::toggled, this, [this](bool on) {
+        view_->setWallsTransparent(on);
+        QSettings().setValue("ui/wallsXray", on);
+    });
+    QAction* aNear = act(vw, "Скрывать ближние стены", QKeySequence(), [this] {},
+                         "Стены между камерой и комнатой скрываются автоматически («кукольный домик»)");
+    aNear->setCheckable(true);
+    aNear->setChecked(QSettings().value("ui/hideNearWalls", true).toBool());
+    view_->setHideNearWalls(aNear->isChecked());
+    connect(aNear, &QAction::toggled, this, [this](bool on) {
+        view_->setHideNearWalls(on);
+        QSettings().setValue("ui/hideNearWalls", on);
+    });
     QAction* persp = act(vw, "Перспектива", QKeySequence("P"), [this] {});
     persp->setCheckable(true);
     connect(persp, &QAction::toggled, view_, &OcctView::setPerspective);
@@ -636,7 +668,16 @@ void MainWindow::buildActions() {
     QToolBar* tbEdit = bar("Изделие", "tbEdit");
     for (QAction* a : {aRot, aMirror, aDup}) tbEdit->addAction(a);
     QToolBar* tbBuild = bar("Построение", "tbBuild");
-    for (QAction* a : {aCab, aImport, actShowOps_, aCheck}) tbBuild->addAction(a);
+    tbBuild->addAction(aCab);
+    auto* roomBtn = new QToolButton;
+    roomBtn->setIcon(icon("room"));
+    roomBtn->setText("Комната");
+    roomBtn->setToolTip("Помещение: прямоугольная или Г-образная комната");
+    roomBtn->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
+    roomBtn->setPopupMode(QToolButton::InstantPopup);
+    roomBtn->setMenu(roomMenu);
+    tbBuild->addWidget(roomBtn);
+    for (QAction* a : {aImport, actShowOps_, aCheck}) tbBuild->addAction(a);
     tbBuild->addSeparator();
     for (QAction* a : {act2D_, act3D_, actRender_}) tbBuild->addAction(a);
     QToolBar* tbView = bar("Вид и данные", "tbView");
@@ -912,6 +953,62 @@ void MainWindow::onGuidePicked(int tool, int plane, double x, double y, double z
     }
 }
 
+void MainWindow::addRoomDialog(bool lShape) {
+    QDialog dlg(this);
+    dlg.setWindowTitle(lShape ? "Г-образная комната" : "Прямоугольная комната");
+    auto* f = new QFormLayout(&dlg);
+    auto spin = [&](double v, const char* label) {
+        auto* s = new QDoubleSpinBox;
+        s->setRange(10, 100000);
+        s->setDecimals(0);
+        s->setSingleStep(100);
+        s->setSuffix(" мм");
+        s->setValue(v);
+        f->addRow(label, s);
+        return s;
+    };
+    f->addRow(new QLabel("Размеры внутренние — как при замере. Стены строятся наружу."));
+    auto* w = spin(4000, "Ширина (по X):");
+    auto* l = spin(3000, "Длина (по Y, вглубь):");
+    QDoubleSpinBox* cw = nullptr;
+    QDoubleSpinBox* cl = nullptr;
+    if (lShape) {
+        w->setValue(5000);
+        l->setValue(4000);
+        cw = spin(2000, "Вырез справа сзади — ширина:");
+        cl = spin(1500, "Вырез — длина:");
+    }
+    auto* h = spin(2700, "Высота потолка:");
+    auto* t = spin(120, "Толщина стен:");
+    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    f->addRow(bb);
+    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted) return;
+    if (lShape && (cw->value() >= w->value() || cl->value() >= l->value())) {
+        QMessageBox::warning(this, "Комната", "Вырез должен быть меньше габарита комнаты");
+        return;
+    }
+    Room r = lShape ? makeLRoom(w->value(), l->value(), cw->value(), cl->value(), h->value(), t->value())
+                    : makeRectRoom(w->value(), l->value(), h->value(), t->value());
+    // Если шкафы уже стоят — комната так, чтобы они оказались у задней стены (фасадами в комнату)
+    {
+        double x0 = 1e300, y1 = -1e300;
+        for (const auto& as : ctl_->project().assemblies) {
+            Box3 b;
+            if (ctl_->worldBox(as.id, b)) { x0 = std::min(x0, b.lo[0]); y1 = std::max(y1, b.hi[1]); }
+        }
+        if (x0 < 1e299) {
+            const double dx = x0, dy = y1 - l->value();
+            for (auto& p : r.points) { p[0] += dx; p[1] += dy; }
+        }
+    }
+    const Id id = ctl_->addRoom(r);
+    selectId(Q(id), true);
+    view_->fitAll();
+    statusBar()->showMessage("Помещение добавлено. Стены заблокированы от перемещения; шкафы встают к стенам вплотную.", 6000);
+}
+
 std::vector<Id> MainWindow::targets() const {
     std::vector<Id> ids = view_->selectedObjects();
     if (ids.empty() && !selected_.isEmpty()) {
@@ -1005,6 +1102,19 @@ void MainWindow::rebuildTree() {
             }
         }
     }
+    auto* roomsItem = new QTreeWidgetItem(root, {QString("Помещения (%1)").arg(prj.rooms.size())});
+    roomsItem->setIcon(0, ic("folder"));
+    for (const auto& r : prj.rooms) {
+        double rw = 0, rl = 0;
+        const bool rect = isRectRoom(r, &rw, &rl);
+        auto* it = new QTreeWidgetItem(roomsItem, {Q(r.name), rect ? QString("%1×%2").arg(rw).arg(rl) : QString("%1 стен").arg(r.points.size())});
+        it->setIcon(0, ic(r.locked ? "lock" : "room"));
+        it->setData(0, Qt::UserRole, Q(r.id));
+        it->setFlags(it->flags() | Qt::ItemIsUserCheckable);
+        it->setCheckState(0, r.visible ? Qt::Checked : Qt::Unchecked);
+        if (!r.visible) it->setForeground(0, QColor(128, 136, 146));
+    }
+    roomsItem->setExpanded(true);
     auto* imp = new QTreeWidgetItem(root, {QString("Импорт (%1)").arg(prj.imported.size())});
     imp->setIcon(0, ic("folder"));
     for (const auto& o : prj.imported) {

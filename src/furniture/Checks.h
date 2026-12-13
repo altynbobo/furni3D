@@ -37,6 +37,9 @@ struct CheckOptions {
     bool completeness = true;  // полнота данных перед выпуском документов/CNC
 };
 
+// Стены помещений как препятствия (для проверок и привязок)
+std::vector<ExternalObject> roomObstacles(const Project& prj);
+
 Diagnostics runChecks(const Project& prj, const std::vector<GeneratedAssembly>& gen,
                       const std::vector<ExternalObject>& external = {}, const CheckOptions& opt = {});
 

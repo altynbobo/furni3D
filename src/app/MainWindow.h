@@ -90,6 +90,7 @@ private:
     QActionGroup* guideGroup_ = nullptr;
     void onGuidePicked(int tool, int plane, double x, double y, double z, const QString& picked);
     void onGuideTyped(int tool, int plane, double value);
+    void addRoomDialog(bool lShape);
     double gridStep_ = 10;
     void updateSnapButtons();
     QToolBar* renderBar_;

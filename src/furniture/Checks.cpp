@@ -5,6 +5,7 @@
 #include <cstdio>
 
 #include "CabinetGenerator.h"
+#include "Room.h"
 
 namespace f3d {
 
@@ -160,9 +161,24 @@ static void checkOperations(const Project& prj, const Part& p, Diagnostics& d) {
     }
 }
 
+std::vector<ExternalObject> roomObstacles(const Project& prj) {
+    std::vector<ExternalObject> out;
+    for (const auto& r : prj.rooms) {
+        if (!r.visible) continue;
+        for (const auto& w : roomWalls(r)) {
+            if (!w.axisAligned) continue;  // наклонные стены: габарит неточен — проверяются на следующем шаге
+            out.push_back({derivedId(r.id, "wall." + std::to_string(w.index)),
+                           "Стена " + std::to_string(w.index + 1) + " (" + r.name + ")", w.box});
+        }
+    }
+    return out;
+}
+
 Diagnostics runChecks(const Project& prj, const std::vector<GeneratedAssembly>& gen,
-                      const std::vector<ExternalObject>& external, const CheckOptions& opt) {
+                      const std::vector<ExternalObject>& external0, const CheckOptions& opt) {
     Diagnostics d;
+    std::vector<ExternalObject> external = external0;
+    for (auto& o : roomObstacles(prj)) external.push_back(std::move(o));
     for (const auto& g : gen) d.append(g.diag);
 
     std::vector<std::pair<const Assembly*, Box3>> asmBoxes;
@@ -246,6 +262,21 @@ Diagnostics runChecks(const Project& prj, const std::vector<GeneratedAssembly>& 
                     d.add(Severity::Warning, "data.price", "Материал «" + m->name + "» без цены — смета будет неполной", p.id);
                 for (const auto& e : p.edges)
                     if (!e.empty() && !prj.edge(e)) d.add(Severity::Error, "data.edge", p.name + ": ссылка на несуществующую кромку", p.id);
+            }
+        }
+    }
+
+    // ---- потолок помещения ----
+    if (opt.geometry) {
+        for (const auto& [a, bb] : asmBoxes) {
+            for (const auto& r : prj.rooms) {
+                if (!r.visible || r.points.empty()) continue;
+                double x0 = 1e300, x1 = -1e300, y0 = 1e300, y1 = -1e300;
+                for (const auto& p : r.points) { x0 = std::min(x0, p[0]); x1 = std::max(x1, p[0]); y0 = std::min(y0, p[1]); y1 = std::max(y1, p[1]); }
+                const bool inside = bb.lo[0] < x1 && bb.hi[0] > x0 && bb.lo[1] < y1 && bb.hi[1] > y0;
+                if (inside && bb.hi[2] > r.height + 0.5)
+                    d.add(Severity::Error, "room.ceiling",
+                          "Изделие «" + a->name + "» (" + mm(bb.hi[2]) + " мм) выше потолка «" + r.name + "» (" + mm(r.height) + " мм)", a->id);
             }
         }
     }

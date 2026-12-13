@@ -122,6 +122,15 @@ const EdgeBand* Project::edge(const Id& id) const {
     for (const auto& e : edges) if (e.id == id) return &e;
     return nullptr;
 }
+Room* Project::room(const Id& id) {
+    for (auto& r : rooms) if (r.id == id) return &r;
+    return nullptr;
+}
+const Room* Project::room(const Id& id) const {
+    for (const auto& r : rooms) if (r.id == id) return &r;
+    return nullptr;
+}
+
 Assembly* Project::assembly(const Id& id) {
     for (auto& a : assemblies) if (a.id == id) return &a;
     return nullptr;

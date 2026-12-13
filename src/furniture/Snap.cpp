@@ -76,6 +76,38 @@ Candidate snapAxis(const Box3& m, const std::vector<Box3>& others, double da, do
 
 }  // namespace
 
+void sweepLimit(const Box3& m, const std::vector<Box3>& others, double fromDx, double fromDy, double& dx, double& dy, int* hitX,
+                int* hitY) {
+    const double eps = 1e-6;
+    if (hitX) *hitX = -1;
+    if (hitY) *hitY = -1;
+    auto overl = [&](double a0, double a1, double b0, double b1) { return a0 < b1 - eps && b0 < a1 - eps; };
+    auto startsInside = [&](const Box3& b) {
+        return overl(m.lo[0] + fromDx, m.hi[0] + fromDx, b.lo[0], b.hi[0]) && overl(m.lo[1] + fromDy, m.hi[1] + fromDy, b.lo[1], b.hi[1]) &&
+               overl(m.lo[2], m.hi[2], b.lo[2], b.hi[2]);
+    };
+    // 1) по X при прежнем Y
+    double nx = dx;
+    for (int i = 0; i < int(others.size()); ++i) {
+        const Box3& b = others[i];
+        if (startsInside(b) || !overl(m.lo[1] + fromDy, m.hi[1] + fromDy, b.lo[1], b.hi[1]) || !overl(m.lo[2], m.hi[2], b.lo[2], b.hi[2]))
+            continue;
+        if (nx > fromDx && b.lo[0] >= m.hi[0] + fromDx - eps && m.hi[0] + nx > b.lo[0]) { nx = b.lo[0] - m.hi[0]; if (hitX) *hitX = i; }
+        if (nx < fromDx && b.hi[0] <= m.lo[0] + fromDx + eps && m.lo[0] + nx < b.hi[0]) { nx = b.hi[0] - m.lo[0]; if (hitX) *hitX = i; }
+    }
+    // 2) по Y при новом X
+    double ny = dy;
+    for (int i = 0; i < int(others.size()); ++i) {
+        const Box3& b = others[i];
+        if (startsInside(b) || !overl(m.lo[0] + nx, m.hi[0] + nx, b.lo[0], b.hi[0]) || !overl(m.lo[2], m.hi[2], b.lo[2], b.hi[2]))
+            continue;
+        if (ny > fromDy && b.lo[1] >= m.hi[1] + fromDy - eps && m.hi[1] + ny > b.lo[1]) { ny = b.lo[1] - m.hi[1]; if (hitY) *hitY = i; }
+        if (ny < fromDy && b.hi[1] <= m.lo[1] + fromDy + eps && m.lo[1] + ny < b.hi[1]) { ny = b.hi[1] - m.lo[1]; if (hitY) *hitY = i; }
+    }
+    dx = nx;
+    dy = ny;
+}
+
 SnapResult snapMove(const Box3& moving, const std::vector<Box3>& others, double dx, double dy, const SnapOptions& opt) {
     SnapResult r;
     r.dx = dx;

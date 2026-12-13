@@ -31,6 +31,13 @@ struct SnapOptions {
     std::vector<double> guidesX, guidesY;  // вспомогательные линии X = const и Y = const (край или центр изделия липнет)
 };
 
+// Упор: движение из (fromDx, fromDy) в (dx, dy) останавливается у первого препятствия на пути
+// (сначала по X, затем по Y), т. е. изделие не «пролетает» сквозь стену или соседа при резком рывке.
+// Препятствия, с которыми изделие уже пересекается в начале, не учитываются. Возвращает индекс
+// препятствия-упора по X и по Y (−1 — не было).
+void sweepLimit(const Box3& moving, const std::vector<Box3>& others, double fromDx, double fromDy, double& dx, double& dy,
+                int* hitX = nullptr, int* hitY = nullptr);
+
 // moving — габарит перемещаемой группы до сдвига; (dx, dy) — сдвиг от мыши.
 SnapResult snapMove(const Box3& moving, const std::vector<Box3>& others, double dx, double dy, const SnapOptions& opt);
 

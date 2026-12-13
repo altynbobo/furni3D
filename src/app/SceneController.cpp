@@ -1,5 +1,7 @@
 #include "SceneController.h"
 
+#include "furniture/Room.h"
+
 #include <OSD_Parallel.hxx>
 #include <TopLoc_Location.hxx>
 #include <QtConcurrent/QtConcurrent>
@@ -69,6 +71,7 @@ void SceneController::newProject(bool withSample) {
     emit structureChanged();
     emit importedChanged();
     emit guidesChanged();
+    emit roomsChanged();
 }
 
 bool SceneController::open(const QString& path, Diagnostics& diag, QString* error) {
@@ -83,6 +86,7 @@ bool SceneController::open(const QString& path, Diagnostics& diag, QString* erro
     emit structureChanged();
     emit importedChanged();
     emit guidesChanged();
+    emit roomsChanged();
     return true;
 }
 
@@ -185,12 +189,20 @@ void SceneController::setEdge(const EdgeBand& e) {
 }
 
 void SceneController::rename(const Id& id, const std::string& name) {
+    if (Room* r = prj_.room(id)) { r->name = name; commit("Переименование в «" + name + "»", true); emit roomsChanged(); return; }
     if (Assembly* a = prj_.assembly(id)) { a->name = name; commit("Переименование в «" + name + "»", true); return; }
     for (auto& o : prj_.imported)
         if (o.id == id) { o.name = name; commit("Переименование в «" + name + "»", true); return; }
 }
 
 void SceneController::setVisible(const Id& id, bool visible) {
+    if (Room* r = prj_.room(id)) {
+        if (r->visible == visible) return;
+        r->visible = visible;
+        commit(std::string(visible ? "Показать «" : "Скрыть «") + r->name + "»", true);
+        emit roomsChanged();
+        return;
+    }
     if (Assembly* a = prj_.assembly(id)) {
         if (a->visible == visible) return;
         a->visible = visible;
@@ -212,18 +224,22 @@ void SceneController::setVisible(const Id& id, bool visible) {
 int SceneController::showAllHidden() {
     int n = 0;
     bool imported = false;
+    bool rooms = false;
+    for (auto& r : prj_.rooms) if (!r.visible) { r.visible = true; ++n; rooms = true; }
     for (auto& a : prj_.assemblies) if (!a.visible) { a.visible = true; ++n; }
     for (auto& o : prj_.imported) if (!o.visible) { o.visible = true; ++n; imported = true; }
     if (n == 0) return 0;
     history_.commit(prj_, "Показать все скрытые (" + std::to_string(n) + ")");
     regenerate(false);
     if (imported) emit importedChanged();
+    if (rooms) emit roomsChanged();
     emit structureChanged();
     emit modelChanged(QString("Показаны скрытые объекты: %1").arg(n));
     return n;
 }
 
 void SceneController::setLocked(const Id& id, bool locked) {
+    if (Room* r = prj_.room(id)) { r->locked = locked; history_.commit(prj_, locked ? "Блокировка" : "Разблокировка"); }
     if (Assembly* a = prj_.assembly(id)) { a->locked = locked; history_.commit(prj_, locked ? "Блокировка" : "Разблокировка"); }
     for (auto& o : prj_.imported) if (o.id == id) { o.locked = locked; history_.commit(prj_, locked ? "Блокировка" : "Разблокировка"); }
     emit structureChanged();
@@ -294,6 +310,7 @@ void SceneController::undo() {
     emit structureChanged();
     emit importedChanged();
     emit guidesChanged();
+    emit roomsChanged();
     emit modelChanged(QString::fromStdString("Отменено: " + label));
 }
 
@@ -305,6 +322,7 @@ void SceneController::redo() {
     emit structureChanged();
     emit importedChanged();
     emit guidesChanged();
+    emit roomsChanged();
     emit modelChanged(QString::fromStdString("Повторено: " + label));
 }
 
@@ -328,6 +346,7 @@ bool SceneController::worldBox(const Id& id, Box3& out) const {
 }
 
 bool SceneController::isLocked(const Id& id) const {
+    if (const Room* r = prj_.room(id)) return r->locked;
     if (const Assembly* a = prj_.assembly(id)) return a->locked;
     for (const auto& o : prj_.imported) if (o.id == id) return o.locked;
     return false;
@@ -444,6 +463,28 @@ void SceneController::mirrorObjects(const std::vector<Id>& ids) {
     if (n) commit((n == 1 ? "«" + name + "»" : std::to_string(n) + " изделий") + ": зеркальное исполнение", true);
 }
 
+Id SceneController::addRoom(const Room& r0) {
+    Room r = r0;
+    if (r.id.empty()) r.id = newId();
+    normalizeRoom(r);
+    // имя: «Помещение», «Помещение 2» …
+    if (!prj_.rooms.empty()) r.name += " " + std::to_string(prj_.rooms.size() + 1);
+    prj_.rooms.push_back(r);
+    commit("Добавлено помещение «" + r.name + "»", true);
+    emit roomsChanged();
+    return r.id;
+}
+
+void SceneController::setRoom(const Room& r0, const std::string& label) {
+    Room* r = prj_.room(r0.id);
+    if (!r) return;
+    Room n = r0;
+    normalizeRoom(n);
+    *r = n;
+    commit(label, true);
+    emit roomsChanged();
+}
+
 const GuideLine* SceneController::guide(const Id& id) const {
     for (const auto& g : prj_.guides) if (g.id == id) return &g;
     return nullptr;
@@ -471,6 +512,19 @@ void SceneController::clearGuides() {
 void SceneController::removeObjects(const std::vector<Id>& ids) {
     int n = 0, skipped = 0;
     bool imported = false;
+    {  // помещения
+        bool roomsRemoved = false;
+        for (const auto& id : ids)
+            for (size_t i = 0; i < prj_.rooms.size(); ++i)
+                if (prj_.rooms[i].id == id) {
+                    if (prj_.rooms[i].locked) { ++skipped; break; }
+                    prj_.rooms.erase(prj_.rooms.begin() + long(i));
+                    ++n;
+                    roomsRemoved = true;
+                    break;
+                }
+        if (roomsRemoved) emit roomsChanged();
+    }
     {  // вспомогательные линии удаляются без пересчёта изделий
         const size_t before = prj_.guides.size();
         prj_.guides.erase(std::remove_if(prj_.guides.begin(), prj_.guides.end(),

@@ -17,6 +17,7 @@
 #include <QVBoxLayout>
 
 #include "furniture/CabinetGenerator.h"
+#include "furniture/Room.h"
 
 namespace f3d {
 
@@ -99,6 +100,57 @@ void PropertyPanel::showObject(const QString& id) {
             bool found = false;
             for (const auto& o : prj.imported)
                 if (o.id == sid) { buildImported(o); found = true; }
+            if (const Room* rm = prj.room(sid)) {
+                found = true;
+                const Room r = *rm;
+                lay_->addWidget(title(Q(r.name), QString("Помещение · %1 стен · ID %2%3").arg(r.points.size()).arg(Q(r.id).left(8))
+                                                   .arg(r.locked ? " · заблокировано" : "")));
+                auto* sec = new Section("Размеры", true);
+                auto* f = new QFormLayout(sec->body());
+                f->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+                auto spin = [&](double v, const QString& label) {
+                    auto* s = new QDoubleSpinBox;
+                    s->setRange(10, 100000);
+                    s->setDecimals(0);
+                    s->setSingleStep(50);
+                    s->setSuffix(" мм");
+                    s->setValue(v);
+                    s->setKeyboardTracking(false);
+                    s->setButtonSymbols(QAbstractSpinBox::NoButtons);
+                    f->addRow(label, s);
+                    return s;
+                };
+                double rw = 0, rl = 0;
+                const bool rect = isRectRoom(r, &rw, &rl);
+                QDoubleSpinBox* sw = rect ? spin(rw, "Ширина (X):") : nullptr;
+                QDoubleSpinBox* sl = rect ? spin(rl, "Длина (Y):") : nullptr;
+                auto* sh = spin(r.height, "Высота:");
+                auto* st = spin(r.thickness, "Толщина стен:");
+                auto apply = [this, r, sw, sl, sh, st] {
+                    Room n = r;
+                    if (sw && sl) {
+                        double x0 = 1e300, y0 = 1e300;
+                        for (const auto& p : r.points) { x0 = std::min(x0, p[0]); y0 = std::min(y0, p[1]); }
+                        n.points = {{x0, y0}, {x0 + sw->value(), y0}, {x0 + sw->value(), y0 + sl->value()}, {x0, y0 + sl->value()}};
+                    }
+                    n.height = sh->value();
+                    n.thickness = st->value();
+                    QTimer::singleShot(0, this, [this, n] { ctl_->setRoom(n, "Помещение «" + n.name + "»: размеры"); });
+                };
+                for (auto* s : {sw, sl, sh, st}) if (s) connect(s, &QDoubleSpinBox::valueChanged, this, apply);
+                lay_->addWidget(sec);
+                if (!rect) {
+                    auto* note = new QLabel("Контур не прямоугольный: ширина и длина правятся по точкам (следующий шаг этапа).");
+                    note->setWordWrap(true);
+                    note->setStyleSheet("color: gray");
+                    lay_->addWidget(note);
+                }
+                auto* hint = new QLabel("Размеры внутренние. Стены уходят наружу от контура. Помещение заблокировано от "
+                                        "перетаскивания — разблокировать можно в дереве (правый щелчок).");
+                hint->setWordWrap(true);
+                hint->setStyleSheet("color: gray");
+                lay_->addWidget(hint);
+            }
             for (const auto& g : prj.guides)
                 if (g.id == sid) {
                     found = true;

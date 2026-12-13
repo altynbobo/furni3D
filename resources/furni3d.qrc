@@ -37,6 +37,7 @@
     <file>icons/plan2d.png</file>
     <file>icons/redo.png</file>
     <file>icons/render.png</file>
+    <file>icons/room.png</file>
     <file>icons/rotate.png</file>
     <file>icons/save.png</file>
     <file>icons/search.png</file>
@@ -52,5 +53,6 @@
     <file>icons/view_left.png</file>
     <file>icons/view_right.png</file>
     <file>icons/view_top.png</file>
+    <file>icons/walls.png</file>
   </qresource>
 </RCC>

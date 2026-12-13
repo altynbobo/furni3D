@@ -40,10 +40,10 @@ public:
         h->setArrowType(isOpen ? Qt::DownArrow : Qt::RightArrow);
         h->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
         h->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        body_ = new QWidget;
-        body_->setVisible(isOpen);
+        body_ = new QWidget(this);  // сразу с родителем: иначе setVisible покажет его отдельным окном
         l->addWidget(h);
         l->addWidget(body_);
+        if (!isOpen) body_->hide();
         QObject::connect(h, &QToolButton::toggled, body_, [this, h, key](bool on) {
             body_->setVisible(on);
             h->setArrowType(on ? Qt::DownArrow : Qt::RightArrow);

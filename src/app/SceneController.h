@@ -49,6 +49,7 @@ public:
     void rename(const Id& id, const std::string& name);
     void setVisible(const Id& id, bool visible);
     void setLocked(const Id& id, bool locked);
+    int showAllHidden();  // показать все скрытые изделия и объекты одним шагом истории; возвращает их число
     Id addCabinet();
     void addImported(const ImportedObject& o);
     void removeObject(const Id& id);

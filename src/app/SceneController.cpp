@@ -192,6 +192,7 @@ void SceneController::setVisible(const Id& id, bool visible) {
         a->visible = visible;
         history_.commit(prj_, std::string(visible ? "Показать «" : "Скрыть «") + a->name + "»");
         regenerate(false);
+        emit structureChanged();
         return;
     }
     for (auto& o : prj_.imported)
@@ -200,7 +201,22 @@ void SceneController::setVisible(const Id& id, bool visible) {
             history_.commit(prj_, std::string(visible ? "Показать «" : "Скрыть «") + o.name + "»");
             regenerate(false);
             emit importedChanged();
+            emit structureChanged();
         }
+}
+
+int SceneController::showAllHidden() {
+    int n = 0;
+    bool imported = false;
+    for (auto& a : prj_.assemblies) if (!a.visible) { a.visible = true; ++n; }
+    for (auto& o : prj_.imported) if (!o.visible) { o.visible = true; ++n; imported = true; }
+    if (n == 0) return 0;
+    history_.commit(prj_, "Показать все скрытые (" + std::to_string(n) + ")");
+    regenerate(false);
+    if (imported) emit importedChanged();
+    emit structureChanged();
+    emit modelChanged(QString("Показаны скрытые объекты: %1").arg(n));
+    return n;
 }
 
 void SceneController::setLocked(const Id& id, bool locked) {

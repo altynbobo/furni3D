@@ -109,6 +109,12 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         QMenu m(this);
         m.addAction("Показать всё", view_, &OcctView::fitAll);
         m.addAction("Фокус на выбранном", view_, &OcctView::focusSelection);
+        int hidden = 0;
+        for (const auto& a : ctl_->project().assemblies) hidden += !a.visible;
+        for (const auto& o : ctl_->project().imported) hidden += !o.visible;
+        QAction* sh = m.addAction(QString("Показать все скрытые (%1)").arg(hidden), this, [this] { ctl_->showAllHidden(); });
+        sh->setShortcut(QKeySequence("Ctrl+Shift+H"));
+        sh->setEnabled(hidden > 0);
         if (!selected_.isEmpty()) {
             m.addSeparator();
             const Id id = selected_.toStdString();
@@ -463,6 +469,9 @@ void MainWindow::buildActions() {
                        V{"Справа", V3d_Xpos, "Ctrl+Alt+4"}, V{"Сверху", V3d_Zpos, "Ctrl+Alt+5"},
                        V{"Изометрия", V3d_XposYnegZpos, "Ctrl+Alt+0"}})
         act(std, v.n, QKeySequence(v.k), [this, o = v.o] { view_->setStandardView(o); });
+    act(vw, "Показать все скрытые", QKeySequence("Ctrl+Shift+H"), [this] {
+        if (ctl_->showAllHidden() == 0) statusBar()->showMessage("Скрытых объектов нет", 3000);
+    }, "Вернуть видимость всем скрытым изделиям и импортированным объектам");
     QAction* persp = act(vw, "Перспектива", QKeySequence("P"), [this] {});
     persp->setCheckable(true);
     connect(persp, &QAction::toggled, view_, &OcctView::setPerspective);
@@ -623,6 +632,11 @@ void MainWindow::rebuildTree() {
         ai->setData(0, Qt::UserRole, Q(a.id));
         ai->setFlags(ai->flags() | Qt::ItemIsUserCheckable);
         ai->setCheckState(0, a.visible ? Qt::Checked : Qt::Unchecked);
+        if (!a.visible) {
+            ai->setForeground(0, QColor(128, 136, 146));
+            ai->setForeground(1, QColor(128, 136, 146));
+            ai->setToolTip(0, "Скрыто. Поставьте галочку или Вид → Показать все скрытые (Ctrl+Shift+H)");
+        }
         if (const GeneratedAssembly* g = ctl_->generatedFor(a.id)) {
             QTreeWidgetItem* folders[4] = {};
             for (int f = 0; f < 4; ++f) {
@@ -665,6 +679,7 @@ void MainWindow::rebuildTree() {
         it->setData(0, Qt::UserRole, Q(o.id));
         it->setFlags(it->flags() | Qt::ItemIsUserCheckable);
         it->setCheckState(0, o.visible ? Qt::Checked : Qt::Unchecked);
+        if (!o.visible) it->setForeground(0, QColor(128, 136, 146));
     }
     auto* cams = new QTreeWidgetItem(root, {QString("Камеры (%1)").arg(prj.cameras.size())});
     cams->setIcon(0, ic("folder"));

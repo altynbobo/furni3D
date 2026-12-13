@@ -41,8 +41,9 @@ jobs:
           modules: qtimageformats
           cache: true
 
-      - name: Кэш собранных библиотек vcpkg (OCCT)
-        uses: actions/cache@v4
+      - name: Кэш собранных библиотек vcpkg (OCCT) — загрузка
+        id: vcpkg-cache
+        uses: actions/cache/restore@v4
         with:
           path: C:\vcpkg-bincache
           key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'vcpkg-triplets/**') }}
@@ -63,6 +64,14 @@ jobs:
           -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake"
           -DVCPKG_TARGET_TRIPLET=x64-windows-rel
           -DVCPKG_OVERLAY_TRIPLETS="${{ github.workspace }}\vcpkg-triplets"
+
+      # Сохраняем собранный OCCT сразу после установки — даже если дальше сборка программы упадёт
+      - name: Кэш собранных библиотек vcpkg (OCCT) — сохранение
+        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\vcpkg-bincache
+          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'vcpkg-triplets/**') }}
 
       - name: Собрать
         run: cmake --build build --config Release --parallel

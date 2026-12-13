@@ -1,0 +1,401 @@
+#include "SceneController.h"
+
+#include <OSD_Parallel.hxx>
+#include <TopLoc_Location.hxx>
+#include <QtConcurrent/QtConcurrent>
+#include <cstdio>
+#include <set>
+
+namespace f3d {
+
+SceneController::SceneController(QObject* parent) : QObject(parent) {
+    connect(&watcher_, &QFutureWatcher<BuildResult>::finished, this, [this] {
+        BuildResult r = watcher_.result();
+        std::vector<PartShape> changed;
+        for (size_t i = 0; i < r.shapes.size(); ++i) {
+            const PartShape& ps = r.shapes[i];
+            cache_.insert(QString::fromStdString(ps.partId),
+                          CacheEntry{r.sigs[i], ps.shape, ps.assemblyId, ps.materialId, ps.role, ps.name});
+            changed.push_back(ps);
+        }
+        const bool full = nextFull_;
+        nextFull_ = false;
+        if (full) {
+            changed.clear();
+            for (auto it = cache_.cbegin(); it != cache_.cend(); ++it) {
+                PartShape ps;
+                ps.partId = it.key().toStdString();
+                ps.assemblyId = it->asmId; ps.materialId = it->material; ps.role = it->role; ps.name = it->name; ps.shape = it->shape;
+                changed.push_back(ps);
+            }
+        }
+        std::vector<Id> removed;
+        removed.swap(pendingRemoved_);
+        emit shapesReady(changed, removed, full);
+        emit recomputeState(QString("Готово · деталей %1").arg(cache_.size()), false);
+        if (pending_) {
+            const bool f = pendingFull_;
+            pending_ = pendingFull_ = false;
+            startBuild(f);
+        }
+    });
+}
+
+const Part* SceneController::findPart(const Id& id, const GeneratedAssembly** owner) const {
+    for (const auto& g : gen_)
+        if (const Part* p = g.part(id)) {
+            if (owner) *owner = &g;
+            return p;
+        }
+    return nullptr;
+}
+
+const GeneratedAssembly* SceneController::generatedFor(const Id& asmId) const {
+    for (const auto& g : gen_) if (g.assemblyId == asmId) return &g;
+    return nullptr;
+}
+
+// ---------- файлы ----------
+
+void SceneController::newProject(bool withSample) {
+    prj_ = makeDefaultProject();
+    if (withSample) prj_.assemblies.push_back(makeDefaultCabinet(prj_, "Шкаф 1800×2400×600"));
+    path_.clear();
+    cache_.clear();
+    history_.reset(prj_);
+    regenerate(true);
+    emit structureChanged();
+    emit importedChanged();
+}
+
+bool SceneController::open(const QString& path, Diagnostics& diag, QString* error) {
+    Project p;
+    if (!loadProject(path, p, diag, error)) return false;
+    prj_ = std::move(p);
+    path_ = path;
+    cache_.clear();
+    issued_.clear();
+    history_.reset(prj_);
+    regenerate(true);
+    emit structureChanged();
+    emit importedChanged();
+    return true;
+}
+
+bool SceneController::save(const QString& path, QString* error) {
+    if (!saveProject(prj_, path, error)) return false;
+    path_ = path;
+    history_.markSaved();
+    return true;
+}
+
+bool SceneController::writeAutosave(const QString& path) { return saveProject(prj_, path); }
+
+// ---------- изменения ----------
+
+void SceneController::commit(const std::string& label, bool structural) {
+    history_.commit(prj_, label);
+    regenerate(false);
+    emit modelChanged(QString::fromStdString(label));
+    if (structural) emit structureChanged();
+}
+
+static bool lockedMsg(SceneController* c, bool locked, const std::string& name) {
+    if (locked) emit c->modelChanged(QString::fromStdString("«" + name + "» заблокирован — изменение не выполнено"));
+    return locked;
+}
+
+bool SceneController::setParameterFormula(const Id& asmId, const std::string& name, const std::string& formula) {
+    Assembly* a = prj_.assembly(asmId);
+    if (!a) return false;
+    if (lockedMsg(this, a->locked, a->name)) return false;
+    Parameter* p = a->params.find(name);
+    if (!p || p->formula == formula) return false;
+    try {
+        Expression::parse(formula);
+    } catch (const ExprError& e) {
+        emit modelChanged(QString::fromStdString(e.what()));
+        return false;
+    }
+    const std::string old = p->formula;
+    p->formula = formula;
+    // если пересчёт даёт ошибку параметров — значение остаётся, ошибка видна в журнале (без молчаливой правки)
+    commit("«" + a->name + "»: " + name + " " + old + " → " + formula, true);
+    return true;
+}
+
+void SceneController::setPlacement(const Id& id, const Placement& pl) {
+    if (Assembly* a = prj_.assembly(id)) {
+        if (lockedMsg(this, a->locked, a->name)) return;
+        a->placement = pl;
+        commit("«" + a->name + "»: перемещение");
+        return;
+    }
+    for (auto& o : prj_.imported)
+        if (o.id == id) {
+            if (lockedMsg(this, o.locked, o.name)) return;
+            o.placement = pl;
+            history_.commit(prj_, "«" + o.name + "»: перемещение");
+            regenerate(false);
+            emit importedChanged();
+            return;
+        }
+}
+
+void SceneController::setMaterialSlot(const Id& asmId, const std::string& slot, const Id& materialId) {
+    Assembly* a = prj_.assembly(asmId);
+    if (!a || lockedMsg(this, a->locked, a->name)) return;
+    a->materialSlots[slot] = materialId;
+    const Material* m = prj_.material(materialId);
+    commit("«" + a->name + "»: материал " + slot + " → " + (m ? m->name : "?"), true);
+}
+
+void SceneController::setEdgeSlot(const Id& asmId, const std::string& slot, const Id& edgeId) {
+    Assembly* a = prj_.assembly(asmId);
+    if (!a || lockedMsg(this, a->locked, a->name)) return;
+    a->edgeSlots[slot] = edgeId;
+    commit("«" + a->name + "»: кромка " + slot, true);
+}
+
+void SceneController::setRule(const std::string& key, double value) {
+    auto it = prj_.rules.find(key);
+    if (it == prj_.rules.end() || it->second.value == value) return;
+    char b[96];
+    std::snprintf(b, sizeof b, "%g → %g", it->second.value, value);
+    it->second.value = value;
+    commit("Правило " + key + ": " + b, true);
+}
+
+void SceneController::setMaterial(const Material& m) {
+    for (auto& x : prj_.materials)
+        if (x.id == m.id) { x = m; commit("Материал «" + m.name + "» изменён", true); return; }
+    prj_.materials.push_back(m);
+    commit("Добавлен материал «" + m.name + "»", true);
+}
+
+void SceneController::setEdge(const EdgeBand& e) {
+    for (auto& x : prj_.edges)
+        if (x.id == e.id) { x = e; commit("Кромка «" + e.name + "» изменена", true); return; }
+    prj_.edges.push_back(e);
+    commit("Добавлена кромка «" + e.name + "»", true);
+}
+
+void SceneController::rename(const Id& id, const std::string& name) {
+    if (Assembly* a = prj_.assembly(id)) { a->name = name; commit("Переименование в «" + name + "»", true); return; }
+    for (auto& o : prj_.imported)
+        if (o.id == id) { o.name = name; commit("Переименование в «" + name + "»", true); return; }
+}
+
+void SceneController::setVisible(const Id& id, bool visible) {
+    if (Assembly* a = prj_.assembly(id)) {
+        if (a->visible == visible) return;
+        a->visible = visible;
+        history_.commit(prj_, std::string(visible ? "Показать «" : "Скрыть «") + a->name + "»");
+        regenerate(false);
+        return;
+    }
+    for (auto& o : prj_.imported)
+        if (o.id == id && o.visible != visible) {
+            o.visible = visible;
+            history_.commit(prj_, std::string(visible ? "Показать «" : "Скрыть «") + o.name + "»");
+            regenerate(false);
+            emit importedChanged();
+        }
+}
+
+void SceneController::setLocked(const Id& id, bool locked) {
+    if (Assembly* a = prj_.assembly(id)) { a->locked = locked; history_.commit(prj_, locked ? "Блокировка" : "Разблокировка"); }
+    for (auto& o : prj_.imported) if (o.id == id) { o.locked = locked; history_.commit(prj_, locked ? "Блокировка" : "Разблокировка"); }
+    emit structureChanged();
+}
+
+Id SceneController::addCabinet() {
+    Assembly a = makeDefaultCabinet(prj_, "Шкаф " + std::to_string(prj_.assemblies.size() + 1));
+    // ставим справа от существующих изделий
+    double maxX = 0;
+    for (const auto& g : gen_) {
+        const Assembly* o = prj_.assembly(g.assemblyId);
+        if (!o) continue;
+        for (const auto& p : g.parts) maxX = std::max(maxX, toWorld(o->placement, partBox(p)).hi[0]);
+    }
+    a.placement.x = gen_.empty() ? 0 : maxX + 100;
+    const Id id = a.id;
+    prj_.assemblies.push_back(std::move(a));
+    commit("Добавлен шкаф", true);
+    return id;
+}
+
+void SceneController::addImported(const ImportedObject& o) {
+    prj_.imported.push_back(o);
+    history_.commit(prj_, "Импорт «" + o.name + "»");
+    regenerate(false);
+    emit importedChanged();
+    emit structureChanged();
+}
+
+void SceneController::removeObject(const Id& id) {
+    for (size_t i = 0; i < prj_.assemblies.size(); ++i)
+        if (prj_.assemblies[i].id == id) {
+            if (lockedMsg(this, prj_.assemblies[i].locked, prj_.assemblies[i].name)) return;
+            const std::string n = prj_.assemblies[i].name;
+            prj_.assemblies.erase(prj_.assemblies.begin() + long(i));
+            commit("Удалено «" + n + "»", true);
+            return;
+        }
+    for (size_t i = 0; i < prj_.imported.size(); ++i)
+        if (prj_.imported[i].id == id) {
+            if (lockedMsg(this, prj_.imported[i].locked, prj_.imported[i].name)) return;
+            const std::string n = prj_.imported[i].name;
+            prj_.imported.erase(prj_.imported.begin() + long(i));
+            history_.commit(prj_, "Удалено «" + n + "»");
+            regenerate(false);
+            emit importedChanged();
+            emit structureChanged();
+            return;
+        }
+}
+
+void SceneController::addCamera(const CameraView& c) {
+    prj_.cameras.push_back(c);
+    history_.commit(prj_, "Камера «" + c.name + "»");
+    emit structureChanged();
+}
+
+void SceneController::setRenderSettings(const RenderSettings& r) {
+    prj_.render = r;
+    history_.commit(prj_, "Настройки рендера");
+}
+
+void SceneController::undo() {
+    if (!history_.canUndo()) return;
+    const std::string label = history_.undoLabel();
+    history_.undo(prj_);
+    regenerate(false);
+    emit structureChanged();
+    emit importedChanged();
+    emit modelChanged(QString::fromStdString("Отменено: " + label));
+}
+
+void SceneController::redo() {
+    if (!history_.canRedo()) return;
+    const std::string label = history_.redoLabel();
+    history_.redo(prj_);
+    regenerate(false);
+    emit structureChanged();
+    emit importedChanged();
+    emit modelChanged(QString::fromStdString("Повторено: " + label));
+}
+
+void SceneController::setShowOperations(bool on) {
+    if (showOps_ == on) return;
+    showOps_ = on;
+    startBuild(false);  // подписи изменились — перестроятся все детали
+}
+
+// ---------- пересчёт и построение ----------
+
+void SceneController::regenerate(bool full) {
+    gen_ = regenerateAll(prj_);
+    notes_.clear();
+    for (const auto& g : gen_) {
+        const Assembly* a = prj_.assembly(g.assemblyId);
+        for (const auto& n : g.notes) notes_.push_back((a ? a->name + ": " : std::string()) + n);
+    }
+    diag_ = runChecks(prj_, gen_, externalObjects(prj_));
+    ++revision_;
+    emit diagnosticsChanged();
+    startBuild(full);
+}
+
+std::string SceneController::signature(const Part& p, const Assembly& a) const {
+    char b[512];
+    std::snprintf(b, sizeof b, "%d|%.4f|%.4f|%.4f|%.4f|%.4f|%.4f|%.4f|%.4f|%.4f|%.4f|%s|%d|%zu", int(p.orient), p.x0, p.y0, p.z0,
+                  p.length, p.width, p.thickness, a.placement.x, a.placement.y, a.placement.z, a.placement.rotZ, p.materialId.c_str(),
+                  int(showOps_), p.ops.size());
+    std::string s = b;
+    if (showOps_)
+        for (const auto& op : p.ops) {
+            std::snprintf(b, sizeof b, "|%d%d%.3f,%.3f,%.3f,%.3f,%d,%.3f,%.3f,%.3f", int(op.type), int(op.face), op.p1, op.p2,
+                          op.diameter, op.depth, int(op.through), op.offset, op.width, op.end);
+            s += b;
+        }
+    // материал влияет на цвет, а не на геометрию, но цвет назначается при отображении — учитываем
+    if (const Material* m = prj_.material(p.materialId)) s += "|" + m->color + std::to_string(m->roughness);
+    return s;
+}
+
+void SceneController::startBuild(bool full) {
+    if (watcher_.isRunning()) {
+        pending_ = true;
+        pendingFull_ = pendingFull_ || full;
+        return;
+    }
+    BuildJob job;
+    job.ops = showOps_;
+    std::set<QString> current;
+    for (const auto& g : gen_) {
+        const Assembly* a = prj_.assembly(g.assemblyId);
+        if (!a || !a->visible) continue;
+        for (const auto& p : g.parts) {
+            const QString id = QString::fromStdString(p.id);
+            current.insert(id);
+            const std::string sig = signature(p, *a);
+            auto it = cache_.find(id);
+            if (it == cache_.end() || it->sig != sig || full) {
+                job.parts.push_back(p);
+                job.asms.push_back(*a);
+                job.sigs.push_back(sig);
+            }
+        }
+    }
+    for (auto it = cache_.begin(); it != cache_.end();) {
+        if (!current.count(it.key())) {
+            pendingRemoved_.push_back(it.key().toStdString());
+            it = cache_.erase(it);
+        } else ++it;
+    }
+    if (full) {
+        cache_.clear();
+        nextFull_ = true;
+    }
+    if (job.parts.empty() && !full) {
+        std::vector<Id> removed;
+        removed.swap(pendingRemoved_);
+        emit shapesReady({}, removed, false);
+        emit recomputeState(QString("Готово · деталей %1").arg(cache_.size()), false);
+        return;
+    }
+    emit recomputeState(QString("Построение тел: %1 дет.%2…").arg(job.parts.size()).arg(job.ops ? " с присадкой" : ""), true);
+    const quint64 rev = revision_;
+    watcher_.setFuture(QtConcurrent::run([job = std::move(job), rev]() {
+        BuildResult r;
+        r.rev = rev;
+        r.sigs = job.sigs;
+        r.shapes.resize(job.parts.size());
+        OSD_Parallel::For(0, int(job.parts.size()), [&](int i) {
+            const Part& p = job.parts[i];
+            PartShape& ps = r.shapes[i];
+            ps.partId = p.id; ps.assemblyId = p.assemblyId; ps.role = p.role; ps.name = p.name; ps.materialId = p.materialId;
+            bool failed = false;
+            TopoDS_Shape local = buildPartLocal(p, job.ops, &failed);
+            ps.shape = local.Moved(TopLoc_Location(assemblyTrsf(job.asms[i].placement).Multiplied(partLocalTrsf(p))));
+            ps.opsFailed = failed;
+        });
+        return r;
+    }));
+}
+
+std::vector<PartShape> SceneController::productionShapes() {
+    return buildShapes(prj_, gen_, {true, true});
+}
+
+void SceneController::markDocumentIssued(const QString& name) { issued_[name] = revision_; }
+
+QStringList SceneController::outdatedDocuments() const {
+    QStringList out;
+    for (auto it = issued_.cbegin(); it != issued_.cend(); ++it)
+        if (it.value() != revision_) out << it.key();
+    return out;
+}
+
+}  // namespace f3d

@@ -1,0 +1,641 @@
+#include "OcctView.h"
+
+#include <AIS_InteractiveObject.hxx>
+#include <Aspect_DisplayConnection.hxx>
+#include <Aspect_ScrollDelta.hxx>
+#include <BRepBndLib.hxx>
+#include <BRepPrimAPI_MakeBox.hxx>
+#include <Bnd_Box.hxx>
+#include <Graphic3d_BSDF.hxx>
+#include <Graphic3d_MaterialAspect.hxx>
+#include <Graphic3d_PBRMaterial.hxx>
+#include <Image_PixMap.hxx>
+#include <OpenGl_GraphicDriver.hxx>
+#include <Prs3d_Drawer.hxx>
+#include <Prs3d_LineAspect.hxx>
+#include <Prs3d_ShadingAspect.hxx>
+#include <Quantity_Color.hxx>
+#include <TCollection_HAsciiString.hxx>
+#include <TColStd_IndexedDataMapOfStringString.hxx>
+#include <V3d_AmbientLight.hxx>
+#include <V3d_DirectionalLight.hxx>
+#include <V3d_ImageDumpOptions.hxx>
+#include <QApplication>
+#include <QCoreApplication>
+#include <QElapsedTimer>
+#include <QMouseEvent>
+#include <QWheelEvent>
+#include <cmath>
+#include <cstdio>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <WNT_WClass.hxx>
+#include <WNT_Window.hxx>
+#else
+#include <Xw_Window.hxx>
+#endif
+
+namespace f3d {
+
+namespace {
+
+Quantity_Color hexColor(const std::string& hex) {
+    unsigned r = 200, g = 200, b = 200;
+    if (hex.size() == 7 && hex[0] == '#') std::sscanf(hex.c_str() + 1, "%02x%02x%02x", &r, &g, &b);
+    return Quantity_Color(r / 255.0, g / 255.0, b / 255.0, Quantity_TOC_sRGB);
+}
+
+Aspect_VKeyMouse qtButtons(Qt::MouseButtons b) {
+    Aspect_VKeyMouse r = Aspect_VKeyMouse_NONE;
+    if (b & Qt::LeftButton) r |= Aspect_VKeyMouse_LeftButton;
+    if (b & Qt::MiddleButton) r |= Aspect_VKeyMouse_MiddleButton;
+    return r;  // правая кнопка — контекстное меню, в OCCT не передаём
+}
+
+Aspect_VKeyFlags qtMods(Qt::KeyboardModifiers m) {
+    Aspect_VKeyFlags f = Aspect_VKeyFlags_NONE;
+    if (m & Qt::ShiftModifier) f |= Aspect_VKeyFlags_SHIFT;
+    if (m & Qt::ControlModifier) f |= Aspect_VKeyFlags_CTRL;
+    if (m & Qt::AltModifier) f |= Aspect_VKeyFlags_ALT;
+    return f;
+}
+
+constexpr int kMaxProgressiveSamples = 512;
+
+}  // namespace
+
+OcctView::OcctView(QWidget* parent) : QWidget(parent) {
+    setAttribute(Qt::WA_PaintOnScreen);
+    setAttribute(Qt::WA_NoSystemBackground);
+    setAttribute(Qt::WA_NativeWindow);
+    setMouseTracking(true);
+    setFocusPolicy(Qt::StrongFocus);
+    setMinimumSize(200, 200);
+    progressive_.setInterval(0);
+    connect(&progressive_, &QTimer::timeout, this, [this] {
+        if (++progressiveSamples_ >= kMaxProgressiveSamples) progressive_.stop();
+        emit progressiveFrame(progressiveSamples_);
+        update();
+    });
+}
+
+OcctView::~OcctView() {
+    progressive_.stop();
+    if (!view_.IsNull()) view_->Remove();
+}
+
+void OcctView::showEvent(QShowEvent* e) {
+    QWidget::showEvent(e);
+    if (!initialized_) initViewer();
+}
+
+void OcctView::initViewer() {
+    Handle(Aspect_DisplayConnection) disp = new Aspect_DisplayConnection();
+    Handle(OpenGl_GraphicDriver) drv = new OpenGl_GraphicDriver(disp, false);
+    viewer_ = new V3d_Viewer(drv);
+    viewer_->SetDefaultShadingModel(Graphic3d_TypeOfShadingModel_Phong);
+
+    // Свет: солнце (с тенями в режиме Render), заполняющий и рассеянный
+    sun_ = new V3d_DirectionalLight(gp_Dir(-0.45, 0.55, -0.7), Quantity_NOC_WHITE);
+    Handle(V3d_DirectionalLight)& sun = sun_;
+    sun->SetName("sun");
+    sun->SetIntensity(1.0);
+    fill_ = new V3d_DirectionalLight(gp_Dir(0.6, 0.4, -0.3), Quantity_NOC_WHITE);
+    Handle(V3d_DirectionalLight)& fill = fill_;
+    fill->SetIntensity(0.35);
+    amb_ = new V3d_AmbientLight(Quantity_NOC_WHITE);
+    Handle(V3d_AmbientLight)& amb = amb_;
+    amb->SetIntensity(0.45);
+    viewer_->AddLight(sun);
+    viewer_->AddLight(fill);
+    viewer_->AddLight(amb);
+    viewer_->SetLightOn();
+
+    ctx_ = new AIS_InteractiveContext(viewer_);
+    ctx_->SetDisplayMode(AIS_Shaded, false);
+    ctx_->SetAutomaticHilight(true);
+    Handle(Prs3d_Drawer) dd = ctx_->DefaultDrawer();
+    dd->SetFaceBoundaryDraw(true);
+    dd->SetFaceBoundaryAspect(new Prs3d_LineAspect(Quantity_Color(0.25, 0.27, 0.3, Quantity_TOC_RGB), Aspect_TOL_SOLID, 1.0));
+    ctx_->HighlightStyle(Prs3d_TypeOfHighlight_Selected)->SetColor(Quantity_Color(1.0, 0.55, 0.1, Quantity_TOC_sRGB));
+    ctx_->HighlightStyle(Prs3d_TypeOfHighlight_Dynamic)->SetColor(Quantity_Color(0.3, 0.65, 1.0, Quantity_TOC_sRGB));
+    ctx_->HighlightStyle(Prs3d_TypeOfHighlight_Selected)->SetDisplayMode(AIS_Shaded);
+
+    view_ = viewer_->CreateView();
+#ifdef _WIN32
+    Handle(WNT_Window) wnd = new WNT_Window((Aspect_Handle)winId());
+#else
+    Handle(Xw_Window) wnd = new Xw_Window(disp, (Aspect_Drawable)winId());
+#endif
+    view_->SetWindow(wnd);
+    if (!wnd->IsMapped()) wnd->Map();
+    view_->SetImmediateUpdate(false);
+    view_->ChangeRenderingParams().NbMsaaSamples = 4;
+    view_->ChangeRenderingParams().IsAntialiasingEnabled = true;
+    view_->ChangeRenderingParams().ToneMappingMethod = Graphic3d_ToneMappingMethod_Filmic;
+    view_->TriedronDisplay(Aspect_TOTP_LEFT_LOWER, Quantity_NOC_GRAY40, 0.08, V3d_ZBUFFER);
+    view_->SetProj(V3d_XposYnegZpos);
+    view_->Camera()->SetProjectionType(Graphic3d_Camera::Projection_Orthographic);
+
+    // Мышь: ЛКМ — вращение, СКМ и Shift+ЛКМ — сдвиг, Ctrl+ЛКМ — масштаб, колесо — масштаб
+    AIS_MouseGestureMap& gm = ChangeMouseGestureMap();
+    gm.Clear();
+    gm.Bind(Aspect_VKeyMouse_LeftButton, AIS_MouseGesture_RotateOrbit);
+    gm.Bind(Aspect_VKeyMouse_MiddleButton, AIS_MouseGesture_Pan);
+    gm.Bind(Aspect_VKeyMouse_LeftButton | Aspect_VKeyFlags_SHIFT, AIS_MouseGesture_Pan);
+    gm.Bind(Aspect_VKeyMouse_LeftButton | Aspect_VKeyFlags_CTRL, AIS_MouseGesture_Zoom);
+    SetLockOrbitZUp(true);  // мебель стоит на полу: вращение без «переворотов»
+
+    initialized_ = true;
+    view_->MustBeResized();  // окно могло получить размер до создания вида
+    setDarkBackground(darkBg_);
+    applyMode();
+}
+
+void OcctView::setDarkBackground(bool dark) {
+    darkBg_ = dark;
+    if (view_.IsNull()) return;
+    if (dark)
+        view_->SetBgGradientColors(Quantity_Color(0.20, 0.22, 0.25, Quantity_TOC_sRGB), Quantity_Color(0.11, 0.12, 0.14, Quantity_TOC_sRGB),
+                                   Aspect_GradientFillMethod_Vertical);
+    else
+        view_->SetBgGradientColors(Quantity_Color(0.93, 0.95, 0.97, Quantity_TOC_sRGB), Quantity_Color(0.78, 0.81, 0.85, Quantity_TOC_sRGB),
+                                   Aspect_GradientFillMethod_Vertical);
+    view_->Invalidate();
+    update();
+}
+
+void OcctView::applyMaterial(const Handle(AIS_Shape)& s, const Material* m, bool imported) {
+    Quantity_Color c = m ? hexColor(m->color) : Quantity_Color(0.6, 0.63, 0.66, Quantity_TOC_sRGB);
+    const double rough = m ? m->roughness : 0.5, metal = m ? m->metallic : 0.0;
+    Graphic3d_MaterialAspect mat(Graphic3d_NameOfMaterial_UserDefined);
+    mat.SetColor(c);
+    mat.SetAmbientColor(Quantity_Color(c.Rgb() * 0.35));
+    mat.SetSpecularColor(Quantity_Color(Graphic3d_Vec3(float(0.25 * (1.0 - rough)))));
+    mat.SetShininess(float(std::max(0.05, 1.0 - rough)));
+    Graphic3d_PBRMaterial pbr;
+    pbr.SetColor(c);
+    pbr.SetMetallic(float(metal));
+    pbr.SetRoughness(float(std::max(0.05, rough)));
+    mat.SetPBRMaterial(pbr);
+    mat.SetBSDF(Graphic3d_BSDF::CreateMetallicRoughness(pbr));
+    if (m && m->kind == MaterialKind::Glass) mat.SetTransparency(0.7f);
+    (void)imported;
+    s->SetMaterial(mat);
+    s->SetColor(c);
+    if (m && m->kind == MaterialKind::Glass) s->SetTransparency(0.7);
+}
+
+Handle(AIS_Shape) OcctView::makePresentation(const Project& prj, const PartShape& ps) {
+    Handle(AIS_Shape) s = new AIS_Shape(ps.shape);
+    s->SetOwner(new TCollection_HAsciiString(ps.partId.c_str()));
+    applyMaterial(s, prj.material(ps.materialId));
+    return s;
+}
+
+void OcctView::clearScene() {
+    if (ctx_.IsNull()) return;
+    ctx_->RemoveAll(false);
+    shapes_.clear();
+    partAssembly_.clear();
+    ground_.Nullify();
+    update();
+}
+
+void OcctView::setPartShapes(const Project& prj, const std::vector<PartShape>& shapes, bool fit) {
+    if (!initialized_) initViewer();
+    for (auto it = shapes_.begin(); it != shapes_.end();) {
+        if (partAssembly_.contains(it.key())) {
+            ctx_->Remove(it.value(), false);
+            partAssembly_.remove(it.key());
+            it = shapes_.erase(it);
+        } else ++it;
+    }
+    for (const auto& ps : shapes) {
+        if (ps.shape.IsNull()) continue;
+        Handle(AIS_Shape) s = makePresentation(prj, ps);
+        const QString id = QString::fromStdString(ps.partId);
+        shapes_.insert(id, s);
+        partAssembly_.insert(id, QString::fromStdString(ps.assemblyId));
+        ctx_->Display(s, AIS_Shaded, 0, false);
+    }
+    updateGround();
+    if (fit) fitAll();
+    view_->Invalidate();
+    update();
+}
+
+void OcctView::updatePartShapes(const Project& prj, const std::vector<PartShape>& changed, const std::vector<Id>& removed) {
+    if (!initialized_) return;
+    for (const auto& id : removed) {
+        const QString q = QString::fromStdString(id);
+        if (auto it = shapes_.find(q); it != shapes_.end()) {
+            ctx_->Remove(it.value(), false);
+            shapes_.erase(it);
+            partAssembly_.remove(q);
+        }
+    }
+    for (const auto& ps : changed) {
+        const QString q = QString::fromStdString(ps.partId);
+        if (auto it = shapes_.find(q); it != shapes_.end()) {
+            it.value()->SetShape(ps.shape);
+            applyMaterial(it.value(), prj.material(ps.materialId));
+            ctx_->Redisplay(it.value(), false);
+        } else if (!ps.shape.IsNull()) {
+            Handle(AIS_Shape) s = makePresentation(prj, ps);
+            shapes_.insert(q, s);
+            partAssembly_.insert(q, QString::fromStdString(ps.assemblyId));
+            ctx_->Display(s, AIS_Shaded, 0, false);
+        }
+    }
+    updateGround();
+    view_->Invalidate();
+    update();
+}
+
+void OcctView::setImported(const Project& prj) {
+    if (!initialized_) initViewer();
+    for (auto it = shapes_.begin(); it != shapes_.end();) {
+        if (!partAssembly_.contains(it.key()) && it.value() != ground_) {
+            ctx_->Remove(it.value(), false);
+            it = shapes_.erase(it);
+        } else ++it;
+    }
+    for (const auto& o : prj.imported) {
+        if (!o.visible) continue;
+        TopoDS_Shape s = importedWorldShape(o);
+        if (s.IsNull()) continue;
+        Handle(AIS_Shape) a = new AIS_Shape(s);
+        a->SetOwner(new TCollection_HAsciiString(o.id.c_str()));
+        Material m;
+        m.color = o.color;
+        m.roughness = 0.4;
+        applyMaterial(a, &m, true);
+        shapes_.insert(QString::fromStdString(o.id), a);
+        ctx_->Display(a, AIS_Shaded, 0, false);
+    }
+    updateGround();
+    update();
+}
+
+void OcctView::updateGround() {
+    if (ctx_.IsNull()) return;
+    if (!ground_.IsNull()) ctx_->Remove(ground_, false);
+    ground_.Nullify();
+    if (mode_ != WorkMode::Render) return;
+    Bnd_Box bb;
+    for (auto it = shapes_.cbegin(); it != shapes_.cend(); ++it) BRepBndLib::Add(it.value()->Shape(), bb);
+    double x0 = -1000, y0 = -1000, z0 = 0, x1 = 1000, y1 = 1000, z1 = 0;
+    if (!bb.IsVoid()) bb.Get(x0, y0, z0, x1, y1, z1);
+    const double m = std::max(x1 - x0, y1 - y0) * 1.5 + 2000;
+    ground_ = new AIS_Shape(BRepPrimAPI_MakeBox(gp_Pnt(x0 - m, y0 - m, -20), gp_Pnt(x1 + m, y1 + m, 0)).Shape());
+    Material floor;
+    floor.color = "#cfc8bc";
+    floor.roughness = 0.75;
+    applyMaterial(ground_, &floor);
+    ground_->Attributes()->SetFaceBoundaryDraw(false);
+    ctx_->Display(ground_, AIS_Shaded, -1, false);  // не выбирается
+}
+
+void OcctView::setWorkMode(WorkMode m) {
+    mode_ = m;
+    if (initialized_) applyMode();
+}
+void OcctView::setRenderQuality(int q) {
+    quality_ = std::clamp(q, 0, 3);
+    if (initialized_) applyMode();
+}
+void OcctView::setExposure(double ev) {
+    exposure_ = ev;
+    if (initialized_) applyMode();
+}
+void OcctView::setShadows(bool on) {
+    shadows_ = on;
+    if (initialized_) applyMode();
+}
+
+void OcctView::applyMode() {
+    progressive_.stop();
+    progressiveSamples_ = 0;
+    Graphic3d_RenderingParams& p = view_->ChangeRenderingParams();
+    p.Method = Graphic3d_RM_RASTERIZATION;
+    p.IsGlobalIlluminationEnabled = false;
+    p.IsReflectionEnabled = false;
+    p.ShadingModel = Graphic3d_TypeOfShadingModel_Phong;
+    p.NbMsaaSamples = 4;
+    p.IsShadowEnabled = true;
+    p.Exposure = float(exposure_);
+
+    const bool render = mode_ == WorkMode::Render;
+    sun_->SetCastShadows(render && shadows_ && quality_ >= 1);
+    // Интенсивности: трассировке путей нужен более яркий свет (нет рассеянного «фона»)
+    const bool pathTracing = render && quality_ >= 3;
+    sun_->SetIntensity(pathTracing ? 3.5f : (render && quality_ == 1 ? 1.6f : 1.0f));
+    fill_->SetIntensity(pathTracing ? 0.8f : 0.35f);
+    amb_->SetIntensity(render && quality_ == 1 ? 0.7f : 0.45f);
+    viewer_->UpdateLights();
+
+    const bool boundaries = !render;
+    ctx_->DefaultDrawer()->SetFaceBoundaryDraw(boundaries);
+    for (auto it = shapes_.cbegin(); it != shapes_.cend(); ++it) {
+        it.value()->Attributes()->SetFaceBoundaryDraw(boundaries);
+        ctx_->Redisplay(it.value(), false);
+    }
+
+    if (mode_ == WorkMode::Plan2D) {
+        view_->SetProj(V3d_Zpos);
+        view_->Camera()->SetProjectionType(Graphic3d_Camera::Projection_Orthographic);
+        SetAllowRotation(false);
+        AIS_MouseGestureMap& gm = ChangeMouseGestureMap();
+        gm.Bind(Aspect_VKeyMouse_LeftButton, AIS_MouseGesture_Pan);
+        view_->FitAll(0.08, false);
+    } else {
+        SetAllowRotation(true);
+        ChangeMouseGestureMap().Bind(Aspect_VKeyMouse_LeftButton, AIS_MouseGesture_RotateOrbit);
+        if (render) {
+            switch (quality_) {
+                case 0:  // черновой: быстрое освещение по Фонгу
+                    p.ShadingModel = Graphic3d_TypeOfShadingModel_Phong;
+                    p.NbMsaaSamples = 0;
+                    break;
+                case 1:  // стандартный: PBR (металл/шероховатость) + тени
+                    p.ShadingModel = Graphic3d_TypeOfShadingModel_Pbr;
+                    break;
+                case 2:  // высокий: трассировка лучей, отражения, сглаживание
+                    p.Method = Graphic3d_RM_RAYTRACING;
+                    p.NbMsaaSamples = 0;
+                    p.RaytracingDepth = 4;
+                    p.IsReflectionEnabled = true;
+                    p.IsAntialiasingEnabled = true;
+                    p.IsShadowEnabled = shadows_;
+                    break;
+                default:  // максимальный: трассировка путей (глобальное освещение), накопление
+                    p.Method = Graphic3d_RM_RAYTRACING;
+                    p.NbMsaaSamples = 0;
+                    p.IsGlobalIlluminationEnabled = true;
+                    p.RaytracingDepth = 6;
+                    p.IsShadowEnabled = shadows_;
+                    p.ToneMappingMethod = Graphic3d_ToneMappingMethod_Filmic;
+                    p.WhitePoint = 3.0f;
+                    p.Exposure = float(exposure_ - 1.0);
+                    p.UseEnvironmentMapBackground = true;  // фон освещает сцену
+                    progressive_.start();
+                    break;
+            }
+        }
+    }
+    updateGround();
+    view_->Invalidate();
+    update();
+}
+
+void OcctView::fitAll() {
+    if (view_.IsNull()) return;
+    view_->FitAll(0.08, false);
+    view_->Invalidate();
+    update();
+}
+
+void OcctView::focusSelection() {
+    if (ctx_.IsNull()) return;
+    Bnd_Box bb;
+    for (ctx_->InitSelected(); ctx_->MoreSelected(); ctx_->NextSelected())
+        if (Handle(AIS_Shape) s = Handle(AIS_Shape)::DownCast(ctx_->SelectedInteractive())) BRepBndLib::Add(s->Shape(), bb);
+    if (bb.IsVoid()) { fitAll(); return; }
+    view_->FitAll(bb, 0.2, false);
+    view_->Invalidate();
+    update();
+}
+
+void OcctView::setStandardView(V3d_TypeOfOrientation o) {
+    if (view_.IsNull()) return;
+    view_->SetProj(o);
+    view_->FitAll(0.08, false);
+    view_->Invalidate();
+    update();
+}
+
+void OcctView::setPerspective(bool on) {
+    if (view_.IsNull()) return;
+    view_->Camera()->SetProjectionType(on ? Graphic3d_Camera::Projection_Perspective : Graphic3d_Camera::Projection_Orthographic);
+    view_->Invalidate();
+    update();
+}
+
+void OcctView::selectObject(const Id& id) {
+    if (ctx_.IsNull()) return;
+    ctx_->ClearSelected(false);
+    const QString q = QString::fromStdString(id);
+    if (auto it = shapes_.find(q); it != shapes_.end()) {
+        ctx_->AddOrRemoveSelected(it.value(), false);
+    } else {  // ID изделия — выделяем все его детали
+        for (auto pa = partAssembly_.cbegin(); pa != partAssembly_.cend(); ++pa)
+            if (pa.value() == q)
+                if (auto s = shapes_.find(pa.key()); s != shapes_.end()) ctx_->AddOrRemoveSelected(s.value(), false);
+    }
+    ctx_->UpdateCurrentViewer();
+    update();
+}
+
+void OcctView::setObjectVisible(const Id& id, bool visible) {
+    if (ctx_.IsNull()) return;
+    if (auto it = shapes_.find(QString::fromStdString(id)); it != shapes_.end()) {
+        if (visible) ctx_->Display(it.value(), AIS_Shaded, 0, false);
+        else ctx_->Erase(it.value(), false);
+        update();
+    }
+}
+
+void OcctView::setAssemblyVisible(const Id& asmId, bool visible) {
+    const QString q = QString::fromStdString(asmId);
+    for (auto pa = partAssembly_.cbegin(); pa != partAssembly_.cend(); ++pa)
+        if (pa.value() == q) setObjectVisible(pa.key().toStdString(), visible);
+}
+
+CameraView OcctView::currentCamera(const std::string& name) const {
+    CameraView c;
+    c.name = name;
+    if (view_.IsNull()) return c;
+    const Handle(Graphic3d_Camera)& cam = view_->Camera();
+    c.eye = {cam->Eye().X(), cam->Eye().Y(), cam->Eye().Z()};
+    c.center = {cam->Center().X(), cam->Center().Y(), cam->Center().Z()};
+    c.up = {cam->Up().X(), cam->Up().Y(), cam->Up().Z()};
+    c.fovDeg = cam->FOVy();
+    c.perspective = cam->ProjectionType() == Graphic3d_Camera::Projection_Perspective;
+    return c;
+}
+
+void OcctView::applyCamera(const CameraView& c) {
+    if (view_.IsNull()) return;
+    Handle(Graphic3d_Camera) cam = view_->Camera();
+    cam->SetEye(gp_Pnt(c.eye[0], c.eye[1], c.eye[2]));
+    cam->SetCenter(gp_Pnt(c.center[0], c.center[1], c.center[2]));
+    cam->SetUp(gp_Dir(c.up[0], c.up[1], c.up[2]));
+    cam->SetFOVy(c.fovDeg);
+    cam->SetProjectionType(c.perspective ? Graphic3d_Camera::Projection_Perspective : Graphic3d_Camera::Projection_Orthographic);
+    view_->Invalidate();
+    update();
+}
+
+QImage OcctView::renderImage(int width, int height, QString* error) {
+    if (view_.IsNull()) {
+        if (error) *error = "Окно просмотра не готово";
+        return {};
+    }
+    const Graphic3d_RenderingParams& rp = view_->RenderingParams();
+    if (rp.Method == Graphic3d_RM_RAYTRACING && rp.IsGlobalIlluminationEnabled) return renderAccumulated(width, height, error);
+    Image_PixMap img;
+    V3d_ImageDumpOptions opt;
+    opt.Width = width;
+    opt.Height = height;
+    opt.BufferType = Graphic3d_BT_RGB;
+    opt.ToAdjustAspect = true;
+    if (!view_->ToPixMap(img, opt)) {
+        if (error) *error = "Не удалось отрисовать изображение (размер больше возможностей видеокарты?)";
+        return {};
+    }
+    QImage q(img.Data(), int(img.Width()), int(img.Height()), int(img.SizeRowBytes()), QImage::Format_RGB888);
+    QImage copy = q.copy();
+    if (!img.IsTopDown()) copy = copy.mirrored(false, true);
+    update();
+    return copy;
+}
+
+// Трассировка путей накапливает проходы между кадрами одного окна. Для выгрузки
+// создаём скрытое окно нужного размера, рисуем в нём renderPasses_ кадров и
+// забираем накопленный буфер.
+QImage OcctView::renderAccumulated(int width, int height, QString* error) {
+#ifdef _WIN32
+    static Handle(WNT_WClass) cls = new WNT_WClass("Furni3DOffscreen", (Standard_Address)DefWindowProcW, CS_OWNDC);
+    Handle(WNT_Window) wnd = new WNT_Window("Furni3D", cls, WS_POPUP, 0, 0, width, height, Quantity_NOC_BLACK);
+#else
+    Handle(OpenGl_GraphicDriver) drv = Handle(OpenGl_GraphicDriver)::DownCast(viewer_->Driver());
+    Handle(Xw_Window) wnd = new Xw_Window(drv->GetDisplayConnection(), "Furni3D", 0, 0, width, height);
+#endif
+    wnd->SetVirtual(true);
+    Handle(V3d_View) off = viewer_->CreateView();
+    off->SetWindow(wnd);
+    off->SetImmediateUpdate(false);
+    off->ChangeRenderingParams() = view_->RenderingParams();
+    off->Camera()->Copy(view_->Camera());
+    off->Camera()->SetAspect(double(width) / double(height));
+    Quantity_Color c1, c2;
+    view_->GradientBackgroundColors(c1, c2);
+    off->SetBgGradientColors(c1, c2, Aspect_GradientFillMethod_Vertical);
+    const int passes = std::max(1, renderPasses_);
+    for (int i = 0; i < passes; ++i) {
+        off->Invalidate();
+        off->Redraw();
+        if (i % 8 == 7) QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    }
+    Image_PixMap img;
+    img.InitZero(Image_Format_RGB, width, height);
+    const bool ok = off->View()->BufferDump(img, Graphic3d_BT_RGB);
+    off->Remove();
+    if (!ok) {
+        if (error) *error = "Не удалось прочитать изображение трассировки путей";
+        return {};
+    }
+    QImage q(img.Data(), int(img.Width()), int(img.Height()), int(img.SizeRowBytes()), QImage::Format_RGB888);
+    QImage copy = q.copy();
+    if (!img.IsTopDown()) copy = copy.mirrored(false, true);
+    update();
+    return copy;
+}
+
+double OcctView::measureRedraw(int frames) {
+    if (view_.IsNull() || frames <= 0) return 0;
+    view_->Redraw();
+    QElapsedTimer t;
+    t.start();
+    for (int i = 0; i < frames; ++i) {
+        view_->Invalidate();
+        view_->Redraw();
+    }
+    return double(t.nsecsElapsed()) / 1e6 / frames;
+}
+
+QString OcctView::glInfo() const {
+    if (view_.IsNull()) return {};
+    TColStd_IndexedDataMapOfStringString dict;
+    view_->DiagnosticInformation(dict, Graphic3d_DiagnosticInfo_Basic);
+    QString s;
+    for (TColStd_IndexedDataMapOfStringString::Iterator it(dict); it.More(); it.Next())
+        s += QString::fromUtf8(it.Key().ToCString()) + ": " + QString::fromUtf8(it.Value().ToCString()) + "\n";
+    return s;
+}
+
+// ---------- события ----------
+
+void OcctView::paintEvent(QPaintEvent*) {
+    if (!initialized_) initViewer();
+    if (view_.IsNull()) return;
+    // Размер области вывода OpenGL фиксируется при создании окна; при первом кадре и после
+    // любого изменения размера (в т.ч. смены DPI) сообщаем OCCT новый размер.
+    const QSize px = size() * devicePixelRatioF();
+    if (px != lastPixelSize_) {
+        lastPixelSize_ = px;
+        view_->MustBeResized();
+    }
+    FlushViewEvents(ctx_, view_, true);
+}
+
+void OcctView::resizeEvent(QResizeEvent*) {
+    if (!view_.IsNull()) {
+        view_->MustBeResized();
+        view_->Invalidate();
+    }
+}
+
+static Graphic3d_Vec2i pixelPos(const QWidget* w, const QPointF& p) {
+    const double r = w->devicePixelRatioF();
+    return Graphic3d_Vec2i(int(p.x() * r), int(p.y() * r));
+}
+
+void OcctView::mousePressEvent(QMouseEvent* e) {
+    if (view_.IsNull()) return;
+    if (UpdateMouseButtons(pixelPos(this, e->position()), qtButtons(e->buttons()), qtMods(e->modifiers()), false)) update();
+    if (mode_ == WorkMode::Render && quality_ == 3) { progressiveSamples_ = 0; progressive_.start(); }
+}
+
+void OcctView::mouseReleaseEvent(QMouseEvent* e) {
+    if (view_.IsNull()) return;
+    if (UpdateMouseButtons(pixelPos(this, e->position()), qtButtons(e->buttons()), qtMods(e->modifiers()), false)) update();
+}
+
+void OcctView::mouseMoveEvent(QMouseEvent* e) {
+    if (view_.IsNull()) return;
+    const Graphic3d_Vec2i pos = pixelPos(this, e->position());
+    if (UpdateMousePosition(pos, qtButtons(e->buttons()), qtMods(e->modifiers()), false)) update();
+    // координата курсора на плоскости пола (Z = 0)
+    double X, Y, Z, Vx, Vy, Vz;
+    view_->ConvertWithProj(pos.x(), pos.y(), X, Y, Z, Vx, Vy, Vz);
+    if (std::fabs(Vz) > 1e-9) {
+        const double t = -Z / Vz;
+        emit cursorWorld(X + t * Vx, Y + t * Vy, 0, true);
+    } else {
+        emit cursorWorld(X, Y, Z, mode_ == WorkMode::Plan2D);
+    }
+}
+
+void OcctView::wheelEvent(QWheelEvent* e) {
+    if (view_.IsNull()) return;
+    if (UpdateZoom(Aspect_ScrollDelta(pixelPos(this, e->position()), e->angleDelta().y() / 8.0))) update();
+    if (mode_ == WorkMode::Render && quality_ == 3) { progressiveSamples_ = 0; progressive_.start(); }
+}
+
+void OcctView::OnSelectionChanged(const Handle(AIS_InteractiveContext)& ctx, const Handle(V3d_View)&) {
+    ctx->InitSelected();
+    if (!ctx->MoreSelected()) { emit objectSelected(QString()); return; }
+    Handle(AIS_InteractiveObject) obj = ctx->SelectedInteractive();
+    Handle(TCollection_HAsciiString) owner = Handle(TCollection_HAsciiString)::DownCast(obj->GetOwner());
+    emit objectSelected(owner.IsNull() ? QString() : QString::fromUtf8(owner->ToCString()));
+}
+
+void OcctView::handleViewRedraw(const Handle(AIS_InteractiveContext)& ctx, const Handle(V3d_View)& view) {
+    AIS_ViewController::handleViewRedraw(ctx, view);
+    if (myToAskNextFrame) QMetaObject::invokeMethod(this, [this] { update(); }, Qt::QueuedConnection);
+}
+
+}  // namespace f3d

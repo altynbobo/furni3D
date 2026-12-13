@@ -1,0 +1,111 @@
+// 3D-область на OCCT (V3d/AIS, OpenGL, GPU): навигация, выбор, режимы
+// 2D / 3D / Render, PBR-материалы, тени, трассировка лучей (ТЗ, разд. 8–9).
+#pragma once
+#include <AIS_InteractiveContext.hxx>
+#include <AIS_Shape.hxx>
+#include <AIS_ViewController.hxx>
+#include <V3d_AmbientLight.hxx>
+#include <V3d_DirectionalLight.hxx>
+#include <V3d_View.hxx>
+#include <V3d_Viewer.hxx>
+#include <QHash>
+#include <QImage>
+#include <QTimer>
+#include <QWidget>
+
+#include "geom/ShapeBuilder.h"
+
+namespace f3d {
+
+enum class WorkMode { Plan2D, Model3D, Render };
+
+class OcctView : public QWidget, public AIS_ViewController {
+    Q_OBJECT
+public:
+    explicit OcctView(QWidget* parent = nullptr);
+    ~OcctView() override;
+
+    QPaintEngine* paintEngine() const override { return nullptr; }
+
+    // Сцена: детали (по ID), импортированные объекты
+    void setPartShapes(const Project& prj, const std::vector<PartShape>& shapes, bool fit);
+    void updatePartShapes(const Project& prj, const std::vector<PartShape>& changed, const std::vector<Id>& removed);
+    void setImported(const Project& prj);
+    void clearScene();
+
+    void setWorkMode(WorkMode m);
+    WorkMode workMode() const { return mode_; }
+    void setRenderQuality(int q);       // 0 черновой … 3 максимальный
+    void setExposure(double ev);
+    void setShadows(bool on);
+    void setDarkBackground(bool dark);
+
+    void fitAll();
+    void focusSelection();
+    void setStandardView(V3d_TypeOfOrientation o);
+    void setPerspective(bool on);
+
+    void selectObject(const Id& id);    // выделить из дерева/журнала
+    void setObjectVisible(const Id& id, bool visible);
+    void setAssemblyVisible(const Id& asmId, bool visible);
+
+    // Камеры (сохранённые ракурсы)
+    CameraView currentCamera(const std::string& name) const;
+    void applyCamera(const CameraView& c);
+
+    // Изображение заданного размера (рендер вне экрана)
+    QImage renderImage(int width, int height, QString* error = nullptr);
+    void setRenderPasses(int n) { renderPasses_ = n; }  // проходов трассировки путей при выгрузке
+
+    // Замер: среднее время перерисовки, мс
+    double measureRedraw(int frames);
+    QString glInfo() const;
+    int displayedCount() const { return shapes_.size(); }
+
+signals:
+    void objectSelected(const QString& id);   // пусто — снято выделение
+    void cursorWorld(double x, double y, double z, bool valid);
+    void progressiveFrame(int sample);
+
+protected:
+    void paintEvent(QPaintEvent*) override;
+    void resizeEvent(QResizeEvent*) override;
+    void mousePressEvent(QMouseEvent*) override;
+    void mouseReleaseEvent(QMouseEvent*) override;
+    void mouseMoveEvent(QMouseEvent*) override;
+    void wheelEvent(QWheelEvent*) override;
+    void showEvent(QShowEvent*) override;
+
+    void OnSelectionChanged(const Handle(AIS_InteractiveContext)& ctx, const Handle(V3d_View)& view) override;
+    void handleViewRedraw(const Handle(AIS_InteractiveContext)& ctx, const Handle(V3d_View)& view) override;
+
+private:
+    void initViewer();
+    void applyMode();
+    void applyMaterial(const Handle(AIS_Shape)& s, const Material* m, bool imported = false);
+    Handle(AIS_Shape) makePresentation(const Project& prj, const PartShape& ps);
+    void updateGround();
+    void requestRedraw() { update(); }
+    QImage renderAccumulated(int width, int height, QString* error);
+
+    Handle(V3d_Viewer) viewer_;
+    Handle(V3d_View) view_;
+    Handle(AIS_InteractiveContext) ctx_;
+    Handle(AIS_Shape) ground_;
+    Handle(V3d_DirectionalLight) sun_, fill_;
+    Handle(V3d_AmbientLight) amb_;
+    QHash<QString, Handle(AIS_Shape)> shapes_;      // ID детали/объекта → представление
+    QHash<QString, QString> partAssembly_;          // ID детали → ID изделия
+    WorkMode mode_ = WorkMode::Model3D;
+    int quality_ = 1;
+    double exposure_ = 0;
+    bool shadows_ = true;
+    bool darkBg_ = false;
+    bool initialized_ = false;
+    int progressiveSamples_ = 0;
+    QSize lastPixelSize_;
+    int renderPasses_ = 256;
+    QTimer progressive_;
+};
+
+}  // namespace f3d

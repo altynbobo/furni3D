@@ -1,0 +1,107 @@
+// Контроллер проекта: единая модель → пересчёт по правилам → проверки →
+// асинхронное построение тел OCCT с кэшем (перестраиваются только
+// изменившиеся детали) → отображение. История изменений, ассоциативность
+// документов (какие выгрузки устарели).
+#pragma once
+#include <QFutureWatcher>
+#include <QHash>
+#include <QObject>
+#include <QString>
+
+#include "furniture/CabinetGenerator.h"
+#include "furniture/Checks.h"
+#include "geom/ShapeBuilder.h"
+#include "io/ProjectFile.h"
+
+namespace f3d {
+
+class SceneController : public QObject {
+    Q_OBJECT
+public:
+    explicit SceneController(QObject* parent = nullptr);
+
+    Project& project() { return prj_; }
+    const Project& project() const { return prj_; }
+    const std::vector<GeneratedAssembly>& generated() const { return gen_; }
+    const Diagnostics& diagnostics() const { return diag_; }
+    History& history() { return history_; }
+    const QString& filePath() const { return path_; }
+    void setFilePath(const QString& p) { path_ = p; }
+    bool isModified() const { return history_.isModified(); }
+    const Part* findPart(const Id& id, const GeneratedAssembly** owner = nullptr) const;
+    const GeneratedAssembly* generatedFor(const Id& asmId) const;
+    const std::vector<std::string>& lastNotes() const { return notes_; }
+
+    // ---- файлы ----
+    void newProject(bool withSample = true);
+    bool open(const QString& path, Diagnostics& diag, QString* error);
+    bool save(const QString& path, QString* error);
+    bool writeAutosave(const QString& path);
+
+    // ---- изменения (каждое — один шаг истории) ----
+    bool setParameterFormula(const Id& asmId, const std::string& name, const std::string& formula);
+    void setPlacement(const Id& id, const Placement& pl);
+    void setMaterialSlot(const Id& asmId, const std::string& slot, const Id& materialId);
+    void setEdgeSlot(const Id& asmId, const std::string& slot, const Id& edgeId);
+    void setRule(const std::string& key, double value);
+    void setMaterial(const Material& m);
+    void setEdge(const EdgeBand& e);
+    void rename(const Id& id, const std::string& name);
+    void setVisible(const Id& id, bool visible);
+    void setLocked(const Id& id, bool locked);
+    Id addCabinet();
+    void addImported(const ImportedObject& o);
+    void removeObject(const Id& id);
+    void addCamera(const CameraView& c);
+    void setRenderSettings(const RenderSettings& r);
+    void undo();
+    void redo();
+
+    // Уровень детализации отображения: с присадкой (булевы операции) или бруски
+    void setShowOperations(bool on);
+    bool showOperations() const { return showOps_; }
+
+    // Все тела с присадкой — для экспорта (синхронно, с кэшем)
+    std::vector<PartShape> productionShapes();
+
+    // Ассоциативность документов: отметить выгрузку и узнать устаревшие
+    void markDocumentIssued(const QString& name);
+    QStringList outdatedDocuments() const;
+    quint64 revision() const { return revision_; }
+
+signals:
+    void structureChanged();                    // дерево проекта
+    void shapesReady(const std::vector<f3d::PartShape>& changed, const std::vector<f3d::Id>& removed, bool full);
+    void importedChanged();
+    void diagnosticsChanged();
+    void recomputeState(const QString& text, bool busy);
+    void modelChanged(const QString& what);     // для журнала изменений
+
+private:
+    void commit(const std::string& label, bool structural = false);
+    void regenerate(bool full);
+    void startBuild(bool full);
+    std::string signature(const Part& p, const Assembly& a) const;
+
+    Project prj_;
+    std::vector<GeneratedAssembly> gen_;
+    Diagnostics diag_;
+    History history_;
+    QString path_;
+    std::vector<std::string> notes_;
+    bool showOps_ = false;
+    quint64 revision_ = 0;
+    QHash<QString, quint64> issued_;   // документ → ревизия модели при выгрузке
+
+    struct CacheEntry { std::string sig; TopoDS_Shape shape; Id asmId; Id material; PartRole role; std::string name; };
+    QHash<QString, CacheEntry> cache_;  // ID детали → тело
+
+    struct BuildJob { std::vector<Part> parts; std::vector<Assembly> asms; std::vector<std::string> sigs; bool ops; };
+    struct BuildResult { std::vector<PartShape> shapes; std::vector<std::string> sigs; quint64 rev; };
+    QFutureWatcher<BuildResult> watcher_;
+    bool pending_ = false, pendingFull_ = false;
+    std::vector<Id> pendingRemoved_;
+    bool nextFull_ = false;
+};
+
+}  // namespace f3d

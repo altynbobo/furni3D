@@ -1,0 +1,112 @@
+# Сборка Furni3D для Windows на серверах GitHub.
+# Запускается при каждой загрузке кода (push) и вручную (Actions → Build Windows → Run workflow).
+# Результат: Actions → последний запуск → Artifacts:
+#   Furni3D-windows  — папка программы (Furni3D.exe + DLL Qt и OCCT)
+#   prototype-report — замеры производительности на сервере сборки (bench.md)
+# Первая сборка дольше (~40–70 мин): компилируется Open CASCADE. Потом он берётся из кэша.
+# Если создать тег вида v0.1.0, архив дополнительно прикрепится к Releases.
+
+name: Build Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  VCPKG_COMMIT: d07e37a8b507a250a09696253b41e1a82df0240e   # совпадает с builtin-baseline в vcpkg.json
+  VCPKG_ROOT: C:\vcpkg-f3d
+  VCPKG_DEFAULT_BINARY_CACHE: C:\vcpkg-bincache
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 240
+    steps:
+      - name: Получить код
+        uses: actions/checkout@v4
+
+      - name: Установить Qt 6.8 (MSVC 2022 64-bit)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.*"
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          modules: qtimageformats
+          cache: true
+
+      - name: Кэш собранных библиотек vcpkg (OCCT)
+        uses: actions/cache@v4
+        with:
+          path: C:\vcpkg-bincache
+          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'vcpkg-triplets/**') }}
+          restore-keys: vcpkg-${{ env.VCPKG_COMMIT }}-
+
+      - name: Подготовить vcpkg
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          git clone https://github.com/microsoft/vcpkg.git $env:VCPKG_ROOT
+          git -C $env:VCPKG_ROOT checkout $env:VCPKG_COMMIT
+          & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+
+      - name: Настроить CMake (OCCT ставится через vcpkg)
+        shell: pwsh
+        run: >
+          cmake -S . -B build -A x64
+          -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake"
+          -DVCPKG_TARGET_TRIPLET=x64-windows-rel
+          -DVCPKG_OVERLAY_TRIPLETS="${{ github.workspace }}\vcpkg-triplets"
+
+      - name: Собрать
+        run: cmake --build build --config Release --parallel
+
+      - name: Тесты (формулы, шкаф, формат проекта, геометрия OCCT)
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Замер производительности
+        shell: pwsh
+        run: |
+          build\Release\furni3d_bench.exe bench.md
+          Get-Content bench.md | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+
+      - name: Собрать папку программы
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item build/Release/Furni3D.exe dist/
+          Copy-Item build/vcpkg_installed/x64-windows-rel/bin/*.dll dist/
+          Copy-Item build/Release/*.dll dist/ -ErrorAction SilentlyContinue
+          windeployqt --release --no-translations --compiler-runtime dist/Furni3D.exe
+          Copy-Item README.md dist/
+          Copy-Item docs -Recurse dist/docs
+
+      - name: Выложить программу
+        uses: actions/upload-artifact@v4
+        with:
+          name: Furni3D-windows
+          path: dist/
+          retention-days: 30
+
+      - name: Выложить отчёт замеров
+        uses: actions/upload-artifact@v4
+        with:
+          name: prototype-report
+          path: bench.md
+
+      - name: Архив для релиза
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: Compress-Archive -Path dist/* -DestinationPath Furni3D-windows.zip
+
+      - name: Опубликовать релиз
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Furni3D-windows.zip

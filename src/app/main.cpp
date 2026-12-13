@@ -1,0 +1,26 @@
+#include <QApplication>
+#include <QIcon>
+#include <QLocale>
+#include <QSettings>
+#include <QSurfaceFormat>
+
+#include "MainWindow.h"
+#include "Theme.h"
+
+int main(int argc, char** argv) {
+    QApplication::setHighDpiScaleFactorRoundingPolicy(Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
+    QApplication app(argc, argv);
+    QLocale::setDefault(QLocale(QLocale::Russian, QLocale::Russia));  // десятичная запятая в полях ввода
+    QApplication::setOrganizationName("Furni3D");
+    QApplication::setApplicationName("Furni3D");
+    QApplication::setApplicationVersion("0.1.0");
+    QApplication::setWindowIcon(QIcon(":/furni3d.svg"));
+    f3d::applyTheme(app, QSettings().value("ui/dark", false).toBool());
+
+    f3d::MainWindow w;
+    w.show();
+    const QStringList args = app.arguments();
+    if (args.size() > 2 && args.at(1) == "--render-test") w.runRenderTest(args.at(2));
+    else if (args.size() > 1) w.openFile(args.at(1));
+    return app.exec();
+}

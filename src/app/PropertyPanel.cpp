@@ -1,0 +1,335 @@
+#include "PropertyPanel.h"
+
+#include <QComboBox>
+#include <QDoubleSpinBox>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QHeaderView>
+#include <QLabel>
+#include <QLineEdit>
+#include <QScrollArea>
+#include <QTableWidget>
+#include <QTimer>
+#include <QVBoxLayout>
+
+#include "furniture/CabinetGenerator.h"
+
+namespace f3d {
+
+static QString Q(const std::string& s) { return QString::fromStdString(s); }
+static QString mm(double v) { return QString::number(v, 'f', v == std::floor(v) ? 0 : 1).replace('.', ','); }
+
+PropertyPanel::PropertyPanel(SceneController* ctl, QWidget* parent) : QWidget(parent), ctl_(ctl) {
+    auto* l = new QVBoxLayout(this);
+    l->setContentsMargins(0, 0, 0, 0);
+    scroll_ = new QScrollArea(this);
+    scroll_->setWidgetResizable(true);
+    scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll_->setFrameShape(QFrame::NoFrame);
+    l->addWidget(scroll_);
+    showObject({});
+}
+
+void PropertyPanel::clear() {
+    body_ = new QWidget;
+    lay_ = new QVBoxLayout(body_);
+    lay_->setContentsMargins(8, 8, 8, 8);
+    lay_->setSpacing(8);
+    scroll_->setWidget(body_);  // старый виджет удаляется областью прокрутки
+}
+
+void PropertyPanel::showObject(const QString& id) {
+    id_ = id;
+    clear();
+    const std::string sid = id.toStdString();
+    const Project& prj = ctl_->project();
+    if (const Assembly* a = prj.assembly(sid)) buildAssembly(*a);
+    else {
+        const GeneratedAssembly* g = nullptr;
+        if (const Part* p = ctl_->findPart(sid, &g)) buildPart(*p, *g);
+        else {
+            bool found = false;
+            for (const auto& o : prj.imported)
+                if (o.id == sid) { buildImported(o); found = true; }
+            if (!found) { id_.clear(); buildProject(); }
+        }
+    }
+    lay_->addStretch(1);
+}
+
+static QLabel* title(const QString& t, const QString& sub = {}) {
+    auto* l = new QLabel("<b style='font-size:13pt'>" + t.toHtmlEscaped() + "</b>" +
+                         (sub.isEmpty() ? QString() : "<br><span style='color:gray'>" + sub.toHtmlEscaped() + "</span>"));
+    l->setTextFormat(Qt::RichText);
+    l->setWordWrap(true);
+    l->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    return l;
+}
+
+void PropertyPanel::buildProject() {
+    const Project& prj = ctl_->project();
+    lay_->addWidget(title(Q(prj.info.name), "Проект"));
+    auto* box = new QGroupBox("Сводка");
+    auto* f = new QFormLayout(box);
+    size_t parts = 0, ops = 0;
+    for (const auto& g : ctl_->generated()) {
+        parts += g.parts.size();
+        for (const auto& p : g.parts) ops += p.ops.size();
+    }
+    f->addRow("Изделий:", new QLabel(QString::number(prj.assemblies.size())));
+    f->addRow("Деталей:", new QLabel(QString::number(parts)));
+    f->addRow("Операций присадки:", new QLabel(QString::number(ops)));
+    f->addRow("Импортировано:", new QLabel(QString::number(prj.imported.size())));
+    f->addRow("Материалов:", new QLabel(QString::number(prj.materials.size())));
+    f->addRow("Ошибок / предупр.:", new QLabel(QString("%1 / %2")
+                                                     .arg(ctl_->diagnostics().count(Severity::Error))
+                                                     .arg(ctl_->diagnostics().count(Severity::Warning))));
+    lay_->addWidget(box);
+    auto* hint = new QLabel("Выберите объект в дереве проекта или в 3D, чтобы увидеть его свойства.");
+    hint->setWordWrap(true);
+    hint->setStyleSheet("color: gray");
+    lay_->addWidget(hint);
+}
+
+QWidget* PropertyPanel::placementEditor(const Id& id, const Placement& pl, bool locked) {
+    auto* box = new QGroupBox("Размещение");
+    auto* f = new QFormLayout(box);
+    auto spin = [&](double v, double lo, double hi, const char* suffix) {
+        auto* s = new QDoubleSpinBox;
+        s->setRange(lo, hi);
+        s->setDecimals(1);
+        s->setSingleStep(10);
+        s->setSuffix(suffix);
+        s->setValue(v);
+        s->setKeyboardTracking(false);
+        s->setEnabled(!locked);
+        return s;
+    };
+    auto* x = spin(pl.x, -1e6, 1e6, " мм");
+    auto* y = spin(pl.y, -1e6, 1e6, " мм");
+    auto* z = spin(pl.z, -1e6, 1e6, " мм");
+    auto* r = spin(pl.rotZ, -360, 360, "°");
+    r->setSingleStep(90);
+    f->addRow("X:", x);
+    f->addRow("Y:", y);
+    f->addRow("Z:", z);
+    f->addRow("Поворот:", r);
+    auto apply = [this, id, x, y, z, r] {
+        Placement p{x->value(), y->value(), z->value(), r->value()};
+        QTimer::singleShot(0, this, [this, id, p] { ctl_->setPlacement(id, p); });
+    };
+    for (auto* s : {x, y, z, r}) connect(s, &QDoubleSpinBox::valueChanged, this, apply);
+    return box;
+}
+
+void PropertyPanel::buildAssembly(const Assembly& a) {
+    const Project& prj = ctl_->project();
+    lay_->addWidget(title(Q(a.name), "Шкаф · ID " + Q(a.id).left(8) + (a.locked ? " · заблокирован" : "")));
+
+    auto* nameEdit = new QLineEdit(Q(a.name));
+    nameEdit->setEnabled(!a.locked);
+    const Id id = a.id;
+    connect(nameEdit, &QLineEdit::editingFinished, this, [this, id, nameEdit] {
+        const std::string n = nameEdit->text().trimmed().toStdString();
+        const Assembly* cur = ctl_->project().assembly(id);
+        if (!n.empty() && cur && cur->name != n) QTimer::singleShot(0, this, [this, id, n] { ctl_->rename(id, n); });
+    });
+    lay_->addWidget(nameEdit);
+
+    // Параметры с формулами
+    auto* pbox = new QGroupBox("Параметры");
+    auto* pl = new QVBoxLayout(pbox);
+    auto* phint = new QLabel("Значение или формула: W/2 − rule.door.gap, max(1; round(W/600)). Enter — пересчёт.");
+    phint->setWordWrap(true);
+    phint->setStyleSheet("color: gray; font-weight: normal");
+    pl->addWidget(phint);
+    auto* table = new QTableWidget(int(a.params.all().size()), 3);
+    table->setHorizontalHeaderLabels({"Параметр", "Формула", "Значение"});
+    table->verticalHeader()->hide();
+    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Interactive);
+    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    table->setColumnWidth(0, 130);
+    table->setWordWrap(false);
+    table->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    int row = 0;
+    for (const auto& p : a.params.all()) {
+        auto* n = new QTableWidgetItem(Q(p.label.empty() ? p.name : p.label));
+        n->setToolTip("Имя в формулах: " + Q(p.name));
+        n->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+        n->setData(Qt::UserRole, Q(p.name));
+        auto* f = new QTableWidgetItem(Q(p.formula));
+        if (a.locked) f->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+        auto* v = new QTableWidgetItem(p.valid ? mm(p.value) + " " + Q(p.unit) : "ошибка");
+        v->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+        if (!p.valid) v->setForeground(QColor(200, 40, 40));
+        table->setItem(row, 0, n);
+        table->setItem(row, 1, f);
+        table->setItem(row, 2, v);
+        ++row;
+    }
+    table->setMinimumHeight(table->verticalHeader()->length() + table->horizontalHeader()->height() + 6);
+    connect(table, &QTableWidget::cellChanged, this, [this, table, id](int r, int c) {
+        if (c != 1) return;
+        const std::string name = table->item(r, 0)->data(Qt::UserRole).toString().toStdString();
+        const std::string formula = table->item(r, 1)->text().trimmed().toStdString();
+        QTimer::singleShot(0, this, [this, id, name, formula] { ctl_->setParameterFormula(id, name, formula); });
+    });
+    pl->addWidget(table);
+    auto* deps = new QLabel;
+    deps->setWordWrap(true);
+    deps->setStyleSheet("color: gray");
+    connect(table, &QTableWidget::currentCellChanged, this, [this, table, deps, id](int r, int, int, int) {
+        const Assembly* cur = ctl_->project().assembly(id);
+        if (!cur || r < 0 || !table->item(r, 0)) return;
+        const std::string name = table->item(r, 0)->data(Qt::UserRole).toString().toStdString();
+        QStringList up, down;
+        for (const auto& s : cur->params.dependenciesOf(name)) up << Q(s);
+        for (const auto& s : cur->params.dependentsOf(name)) down << Q(s);
+        deps->setText("Зависит от: " + (up.isEmpty() ? "—" : up.join(", ")) + "\nВлияет на: " + (down.isEmpty() ? "—" : down.join(", ")));
+    });
+    pl->addWidget(deps);
+    lay_->addWidget(pbox);
+
+    // Материалы и кромки
+    auto* mbox = new QGroupBox("Материалы и кромка");
+    auto* mf = new QFormLayout(mbox);
+    static const std::pair<const char*, const char*> mslots[] = {
+        {"body", "Корпус"}, {"back", "Задняя стенка"}, {"facade", "Фасады"}, {"drawerBox", "Короб ящика"}, {"drawerBottom", "Дно ящика"}};
+    for (const auto& [slot, label] : mslots) {
+        auto* cb = new QComboBox;
+        cb->setEnabled(!a.locked);
+        for (const auto& m : prj.materials) cb->addItem(Q(m.name) + QString(" (%1 мм)").arg(mm(m.thickness)), Q(m.id));
+        auto it = a.materialSlots.find(slot);
+        if (it != a.materialSlots.end()) cb->setCurrentIndex(cb->findData(Q(it->second)));
+        const std::string s = slot;
+        connect(cb, &QComboBox::activated, this, [this, cb, id, s](int) {
+            const Id mid = cb->currentData().toString().toStdString();
+            QTimer::singleShot(0, this, [this, id, s, mid] { ctl_->setMaterialSlot(id, s, mid); });
+        });
+        mf->addRow(QString(label) + ":", cb);
+    }
+    static const std::pair<const char*, const char*> eslots[] = {
+        {"bodyFront", "Кромка лицевая"}, {"bodyHidden", "Кромка скрытая"}, {"facade", "Кромка фасадов"}};
+    for (const auto& [slot, label] : eslots) {
+        auto* cb = new QComboBox;
+        cb->setEnabled(!a.locked);
+        cb->addItem("— без кромки —", QString());
+        for (const auto& e : prj.edges) cb->addItem(Q(e.name), Q(e.id));
+        auto it = a.edgeSlots.find(slot);
+        cb->setCurrentIndex(std::max(0, cb->findData(it == a.edgeSlots.end() ? QString() : Q(it->second))));
+        const std::string s = slot;
+        connect(cb, &QComboBox::activated, this, [this, cb, id, s](int) {
+            const Id eid = cb->currentData().toString().toStdString();
+            QTimer::singleShot(0, this, [this, id, s, eid] { ctl_->setEdgeSlot(id, s, eid); });
+        });
+        mf->addRow(QString(label) + ":", cb);
+    }
+    lay_->addWidget(mbox);
+    lay_->addWidget(placementEditor(a.id, a.placement, a.locked));
+
+    // Что сделал пересчёт
+    if (const GeneratedAssembly* g = ctl_->generatedFor(a.id)) {
+        auto* nbox = new QGroupBox("Результат пересчёта");
+        auto* nl = new QVBoxLayout(nbox);
+        QStringList notes;
+        for (const auto& n : g->notes) notes << "• " + Q(n);
+        int hinges = 0, runners = 0;
+        for (const auto& h : g->hardware) {
+            if (h.kind == HardwareKind::Hinge) hinges += h.quantity;
+            if (h.kind == HardwareKind::Runner) runners += h.quantity;
+        }
+        notes << QString("• Деталей: %1, петель: %2, комплектов направляющих: %3").arg(g->parts.size()).arg(hinges).arg(runners);
+        auto* lbl = new QLabel(notes.join("\n"));
+        lbl->setWordWrap(true);
+        nl->addWidget(lbl);
+        lay_->addWidget(nbox);
+    }
+}
+
+void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
+    const Project& prj = ctl_->project();
+    const Assembly* a = prj.assembly(g.assemblyId);
+    lay_->addWidget(title(Q(p.name), QString(roleName(p.role)) + " · " + (a ? Q(a->name) : QString()) + " · ID " + Q(p.id).left(8)));
+    auto* box = new QGroupBox("Деталь");
+    auto* f = new QFormLayout(box);
+    const Material* m = prj.material(p.materialId);
+    f->addRow("Материал:", new QLabel(m ? Q(m->name) : "— не назначен —"));
+    f->addRow("Ориентация:", new QLabel(orientName(p.orient)));
+    f->addRow("Размер (Д×Ш×Т):", new QLabel(mm(p.length) + " × " + mm(p.width) + " × " + mm(p.thickness) + " мм"));
+    const CutSize cs = cutSize(prj, p);
+    f->addRow("Заготовка:", new QLabel(mm(cs.length) + " × " + mm(cs.width) + " мм"));
+    QStringList edges;
+    static const char* sides[4] = {"U−", "U+", "V−", "V+"};
+    for (int i = 0; i < 4; ++i)
+        if (const EdgeBand* e = prj.edge(p.edges[i])) edges << QString(sides[i]) + ": " + Q(e->name);
+    auto* el = new QLabel(edges.isEmpty() ? "нет" : edges.join("\n"));
+    el->setWordWrap(true);
+    f->addRow("Кромка:", el);
+    f->addRow("Положение в изделии:", new QLabel(mm(p.x0) + "; " + mm(p.y0) + "; " + mm(p.z0)));
+    f->addRow("Текстура:", new QLabel(m && m->hasGrain ? (p.grainAlongLength ? "вдоль длины" : "поперёк") : "без направления"));
+    lay_->addWidget(box);
+
+    // фурнитура детали
+    QStringList hw;
+    for (const auto& h : g.hardware)
+        if (h.hostPartId == p.id) hw << QString("%1 × %2 (%3)").arg(Q(h.name)).arg(h.quantity).arg(Q(h.article));
+    if (!hw.isEmpty()) {
+        auto* hb = new QGroupBox("Фурнитура");
+        auto* hl = new QVBoxLayout(hb);
+        hl->addWidget(new QLabel(hw.join("\n")));
+        lay_->addWidget(hb);
+    }
+
+    auto* obox = new QGroupBox(QString("Операции (%1)").arg(p.ops.size()));
+    auto* ol = new QVBoxLayout(obox);
+    auto* t = new QTableWidget(int(p.ops.size()), 6);
+    t->setHorizontalHeaderLabels({"Назначение", "Грань", "X", "Y", "Ø / ширина", "Глубина"});
+    t->verticalHeader()->hide();
+    t->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    t->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    int r = 0;
+    for (const auto& op : p.ops) {
+        t->setItem(r, 0, new QTableWidgetItem(Q(op.purpose)));
+        t->setItem(r, 1, new QTableWidgetItem(faceName(op.face)));
+        if (op.type == OpType::Hole) {
+            t->setItem(r, 2, new QTableWidgetItem(mm(op.p1)));
+            t->setItem(r, 3, new QTableWidgetItem(mm(op.p2)));
+            t->setItem(r, 4, new QTableWidgetItem(mm(op.diameter)));
+            t->setItem(r, 5, new QTableWidgetItem(op.through ? "насквозь" : mm(op.depth)));
+        } else {
+            t->setItem(r, 2, new QTableWidgetItem(op.alongU ? mm(op.start) + "…" + mm(op.end) : mm(op.offset)));
+            t->setItem(r, 3, new QTableWidgetItem(op.alongU ? mm(op.offset) : mm(op.start) + "…" + mm(op.end)));
+            t->setItem(r, 4, new QTableWidgetItem(mm(op.width)));
+            t->setItem(r, 5, new QTableWidgetItem(mm(op.depth)));
+        }
+        ++r;
+    }
+    t->setMinimumHeight(std::min(320, t->verticalHeader()->length() + t->horizontalHeader()->height() + 6));
+    ol->addWidget(t);
+    lay_->addWidget(obox);
+
+    auto* goAsm = new QLabel(QString("<a href='#'>Перейти к изделию «%1»</a>").arg(a ? Q(a->name).toHtmlEscaped() : ""));
+    const QString aid = Q(g.assemblyId);
+    connect(goAsm, &QLabel::linkActivated, this, [this, aid] { emit selectRequested(aid); });
+    lay_->addWidget(goAsm);
+    auto* note = new QLabel("Размеры детали задаются правилами изделия. Измените параметры шкафа или правила — деталь пересчитается.");
+    note->setWordWrap(true);
+    note->setStyleSheet("color: gray");
+    lay_->addWidget(note);
+}
+
+void PropertyPanel::buildImported(const ImportedObject& o) {
+    lay_->addWidget(title(Q(o.name), "Импортированный объект · ID " + Q(o.id).left(8)));
+    auto* f = new QFormLayout;
+    auto* src = new QLabel(Q(o.sourceFile));
+    src->setWordWrap(true);
+    f->addRow("Файл:", src);
+    f->addRow("Данные:", new QLabel(QString("%1 КБ (BREP, встроено в проект)").arg(o.brepData.size() / 1024)));
+    auto* w = new QWidget;
+    w->setLayout(f);
+    lay_->addWidget(w);
+    lay_->addWidget(placementEditor(o.id, o.placement, o.locked));
+}
+
+}  // namespace f3d

@@ -1,0 +1,15 @@
+{
+  "$comment": "Зависимости C++ для Windows. Qt ставится отдельно (install-qt-action), здесь — OCCT. Версия OCCT закреплена: 7.9.3, переход на 8.x — после проверки.",
+  "name": "furni3d",
+  "version-string": "0.1.0",
+  "builtin-baseline": "d07e37a8b507a250a09696253b41e1a82df0240e",
+  "dependencies": [
+    {
+      "name": "opencascade",
+      "features": ["freetype", "rapidjson"]
+    }
+  ],
+  "overrides": [
+    { "name": "opencascade", "version": "7.9.3", "port-version": 1 }
+  ]
+}

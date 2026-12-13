@@ -1,0 +1,303 @@
+#include "Checks.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+#include "CabinetGenerator.h"
+
+namespace f3d {
+
+namespace {
+std::string mm(double v) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%.1f", v);
+    std::string s = b;
+    if (s.size() > 2 && s.compare(s.size() - 2, 2, ".0") == 0) s.resize(s.size() - 2);
+    for (auto& c : s) if (c == '.') c = ',';
+    return s;
+}
+
+// Локальные (u, v, w) → координаты сборки
+std::array<double, 3> localToAsm(const Part& p, double u, double v, double w) {
+    switch (p.orient) {
+        case PanelOrient::Horizontal: return {p.x0 + u, p.y0 + v, p.z0 + w};
+        case PanelOrient::Frontal: return {p.x0 + u, p.y0 + p.thickness - w, p.z0 + v};
+        case PanelOrient::Vertical: return {p.x0 + w, p.y0 + u, p.z0 + v};
+    }
+    return {0, 0, 0};
+}
+
+Box3 localBoxToAsm(const Part& p, double u0, double u1, double v0, double v1, double w0, double w1) {
+    auto a = localToAsm(p, u0, v0, w0), b = localToAsm(p, u1, v1, w1);
+    Box3 r;
+    for (int i = 0; i < 3; ++i) { r.lo[i] = std::min(a[i], b[i]); r.hi[i] = std::max(a[i], b[i]); }
+    return r;
+}
+
+double rule(const Project& prj, const char* k, double def = 0) {
+    auto it = prj.rules.find(k);
+    return it == prj.rules.end() ? def : it->second.value;
+}
+}  // namespace
+
+bool Box3::intersects(const Box3& o, double tol) const {
+    for (int i = 0; i < 3; ++i)
+        if (hi[i] <= o.lo[i] + tol || o.hi[i] <= lo[i] + tol) return false;
+    return true;
+}
+Box3 Box3::intersection(const Box3& o) const {
+    Box3 r;
+    for (int i = 0; i < 3; ++i) { r.lo[i] = std::max(lo[i], o.lo[i]); r.hi[i] = std::min(hi[i], o.hi[i]); }
+    return r;
+}
+double Box3::overlapVolume(const Box3& o) const {
+    double v = 1;
+    for (int i = 0; i < 3; ++i) v *= std::max(0.0, std::min(hi[i], o.hi[i]) - std::max(lo[i], o.lo[i]));
+    return v;
+}
+bool Box3::contains(const Box3& o, double tol) const {
+    for (int i = 0; i < 3; ++i)
+        if (o.lo[i] < lo[i] - tol || o.hi[i] > hi[i] + tol) return false;
+    return true;
+}
+
+Box3 partBox(const Part& p) {
+    auto e = p.extent();
+    Box3 b;
+    b.lo = {p.x0, p.y0, p.z0};
+    b.hi = {p.x0 + e[0], p.y0 + e[1], p.z0 + e[2]};
+    return b;
+}
+
+Box3 toWorld(const Placement& pl, const Box3& b) {
+    const double a = pl.rotZ * M_PI / 180.0, c = std::cos(a), s = std::sin(a);
+    Box3 r;
+    r.lo = {1e300, 1e300, b.lo[2] + pl.z};
+    r.hi = {-1e300, -1e300, b.hi[2] + pl.z};
+    for (int i = 0; i < 4; ++i) {
+        const double x = (i & 1) ? b.hi[0] : b.lo[0], y = (i & 2) ? b.hi[1] : b.lo[1];
+        const double X = pl.x + c * x - s * y, Y = pl.y + s * x + c * y;
+        r.lo[0] = std::min(r.lo[0], X); r.hi[0] = std::max(r.hi[0], X);
+        r.lo[1] = std::min(r.lo[1], Y); r.hi[1] = std::max(r.hi[1], Y);
+    }
+    return r;
+}
+
+Box3 operationBox(const Part& p, const Operation& op) {
+    const double L = p.length, W = p.width, T = p.thickness;
+    const double r = op.diameter / 2;
+    const double dep = op.through ? 1e9 : op.depth;
+    if (op.type == OpType::Groove) {
+        double w0 = op.face == PartFace::A ? T - op.depth : 0, w1 = op.face == PartFace::A ? T : op.depth;
+        if (op.alongU) return localBoxToAsm(p, op.start, op.end, op.offset - op.width / 2, op.offset + op.width / 2, w0, w1);
+        return localBoxToAsm(p, op.offset - op.width / 2, op.offset + op.width / 2, op.start, op.end, w0, w1);
+    }
+    switch (op.face) {
+        case PartFace::A: return localBoxToAsm(p, op.p1 - r, op.p1 + r, op.p2 - r, op.p2 + r, std::max(0.0, T - dep), T);
+        case PartFace::B: return localBoxToAsm(p, op.p1 - r, op.p1 + r, op.p2 - r, op.p2 + r, 0, std::min(T, dep));
+        case PartFace::UMin: return localBoxToAsm(p, 0, std::min(L, dep), op.p1 - r, op.p1 + r, op.p2 - r, op.p2 + r);
+        case PartFace::UMax: return localBoxToAsm(p, std::max(0.0, L - dep), L, op.p1 - r, op.p1 + r, op.p2 - r, op.p2 + r);
+        case PartFace::VMin: return localBoxToAsm(p, op.p1 - r, op.p1 + r, 0, std::min(W, dep), op.p2 - r, op.p2 + r);
+        case PartFace::VMax: return localBoxToAsm(p, op.p1 - r, op.p1 + r, std::max(0.0, W - dep), W, op.p2 - r, op.p2 + r);
+    }
+    return {};
+}
+
+static void checkOperations(const Project& prj, const Part& p, Diagnostics& d) {
+    const double minEdge = rule(prj, "hole.minEdgeDistance", 3), minRem = rule(prj, "hole.minRemaining", 3),
+                 minSp = rule(prj, "hole.minSpacing", 2);
+    const double L = p.length, W = p.width, T = p.thickness;
+    for (size_t i = 0; i < p.ops.size(); ++i) {
+        const Operation& op = p.ops[i];
+        if (op.type != OpType::Hole) {
+            if (op.depth >= T - minRem)
+                d.add(Severity::Error, "ops.grooveDepth", p.name + ": паз глубиной " + mm(op.depth) + " мм в детали толщиной " + mm(T) + " мм", p.id);
+            continue;
+        }
+        const double r = op.diameter / 2;
+        const bool flat = op.face == PartFace::A || op.face == PartFace::B;
+        if (flat) {
+            if (!op.through && op.depth > T - minRem)
+                d.add(Severity::Error, "ops.depth",
+                      p.name + ": глухое отверстие Ø" + mm(op.diameter) + " глубиной " + mm(op.depth) + " мм оставляет меньше " +
+                          mm(minRem) + " мм материала (толщина " + mm(T) + ")",
+                      p.id);
+            if (op.p1 - r < minEdge - 1e-6 || op.p1 + r > L - minEdge + 1e-6 || op.p2 - r < minEdge - 1e-6 ||
+                op.p2 + r > W - minEdge + 1e-6)
+                d.add(Severity::Error, "ops.edgeDistance",
+                      p.name + ": " + op.purpose + " Ø" + mm(op.diameter) + " ближе " + mm(minEdge) + " мм к краю детали", p.id);
+        } else {
+            const double span = (op.face == PartFace::UMin || op.face == PartFace::UMax) ? W : L;
+            if (op.p2 - r < 1 - 1e-6 || op.p2 + r > T - 1 + 1e-6)
+                d.add(Severity::Error, "ops.edgeHoleThickness",
+                      p.name + ": торцевое отверстие Ø" + mm(op.diameter) + " не помещается в толщину " + mm(T) + " мм", p.id);
+            if (op.p1 - r < minEdge - 1e-6 || op.p1 + r > span - minEdge + 1e-6)
+                d.add(Severity::Error, "ops.edgeDistance", p.name + ": торцевое отверстие ближе " + mm(minEdge) + " мм к краю", p.id);
+            const double len = (op.face == PartFace::UMin || op.face == PartFace::UMax) ? L : W;
+            if (op.depth > len - minRem)
+                d.add(Severity::Error, "ops.depth", p.name + ": торцевое отверстие глубже детали", p.id);
+        }
+        // пересечения отверстий между собой
+        for (size_t j = i + 1; j < p.ops.size(); ++j) {
+            const Operation& o2 = p.ops[j];
+            if (o2.type != OpType::Hole) continue;
+            Box3 a = operationBox(p, op), b = operationBox(p, o2);
+            const bool sameFace = op.face == o2.face;
+            const double dist = std::hypot(op.p1 - o2.p1, op.p2 - o2.p2);
+            if (sameFace && dist < r + o2.diameter / 2 + minSp - 1e-6) {
+                d.add(Severity::Error, "ops.holeConflict",
+                      p.name + ": отверстия «" + op.purpose + "» и «" + o2.purpose + "» на одной грани ближе " + mm(minSp) +
+                          " мм друг к другу",
+                      p.id);
+            } else if (!sameFace && a.intersects(b)) {
+                d.add(Severity::Error, "ops.holeConflict",
+                      p.name + ": отверстия «" + op.purpose + "» (" + faceName(op.face) + ") и «" + o2.purpose + "» (" +
+                          faceName(o2.face) + ") пересекаются в теле детали",
+                      p.id);
+            }
+        }
+    }
+}
+
+Diagnostics runChecks(const Project& prj, const std::vector<GeneratedAssembly>& gen,
+                      const std::vector<ExternalObject>& external, const CheckOptions& opt) {
+    Diagnostics d;
+    for (const auto& g : gen) d.append(g.diag);
+
+    std::vector<std::pair<const Assembly*, Box3>> asmBoxes;
+    for (const auto& g : gen) {
+        const Assembly* a = prj.assembly(g.assemblyId);
+        if (!a) continue;
+        Box3 bb{{1e300, 1e300, 1e300}, {-1e300, -1e300, -1e300}};
+        for (const auto& p : g.parts) {
+            Box3 b = partBox(p);
+            for (int i = 0; i < 3; ++i) { bb.lo[i] = std::min(bb.lo[i], b.lo[i]); bb.hi[i] = std::max(bb.hi[i], b.hi[i]); }
+        }
+        if (!g.parts.empty()) asmBoxes.push_back({a, toWorld(a->placement, bb)});
+
+        // ---- пересечения деталей внутри сборки ----
+        if (opt.geometry) {
+            const size_t n = g.parts.size();
+            std::vector<Box3> boxes(n);
+            for (size_t i = 0; i < n; ++i) boxes[i] = partBox(g.parts[i]);
+            for (size_t i = 0; i < n; ++i)
+                for (size_t j = i + 1; j < n; ++j) {
+                    if (!boxes[i].intersects(boxes[j], 1e-4)) continue;
+                    // допустимое зацепление: деталь входит в паз другой детали
+                    const Box3 ov = boxes[i].intersection(boxes[j]);
+                    bool inGroove = false;
+                    for (auto [host, guest] : {std::pair<size_t, size_t>{i, j}, {j, i}}) {
+                        (void)guest;
+                        for (const auto& op : g.parts[host].ops)
+                            if (op.type == OpType::Groove && operationBox(g.parts[host], op).contains(ov, 0.05)) inGroove = true;
+                    }
+                    if (inGroove) continue;
+                    d.add(Severity::Error, "geom.overlap",
+                          "Пересечение деталей «" + g.parts[i].name + "» и «" + g.parts[j].name + "» (" +
+                              mm(ov.size()[0]) + "×" + mm(ov.size()[1]) + "×" + mm(ov.size()[2]) + " мм)",
+                          g.parts[i].id, g.parts[j].id);
+                }
+            // зазоры между фасадами
+            const double minGap = rule(prj, "door.minGap", 1);
+            for (size_t i = 0; i < n; ++i)
+                for (size_t j = i + 1; j < n; ++j) {
+                    auto isF = [](PartRole r) { return r == PartRole::Door || r == PartRole::DrawerFront; };
+                    if (!isF(g.parts[i].role) || !isF(g.parts[j].role)) continue;
+                    const Box3 &a = boxes[i], &b = boxes[j];
+                    const bool overlapZ = a.lo[2] < b.hi[2] && b.lo[2] < a.hi[2];
+                    const bool overlapX = a.lo[0] < b.hi[0] && b.lo[0] < a.hi[0];
+                    double gap = 1e9;
+                    if (overlapZ) gap = std::max(a.lo[0] - b.hi[0], b.lo[0] - a.hi[0]);
+                    else if (overlapX) gap = std::max(a.lo[2] - b.hi[2], b.lo[2] - a.hi[2]);
+                    if (gap >= 0 && gap < minGap - 1e-6)
+                        d.add(Severity::Warning, "geom.facadeGap",
+                              "Зазор между «" + g.parts[i].name + "» и «" + g.parts[j].name + "» " + mm(gap) + " мм меньше " + mm(minGap) + " мм",
+                              g.parts[i].id, g.parts[j].id);
+                }
+        }
+
+        for (const auto& p : g.parts) {
+            if (opt.operations) checkOperations(prj, p, d);
+            if (opt.machine) {
+                const Material* m = prj.material(p.materialId);
+                const CutSize cs = cutSize(prj, p);
+                const double minSize = rule(prj, "part.minSize", 40);
+                if (cs.length < minSize || cs.width < minSize)
+                    d.add(Severity::Error, "machine.minSize",
+                          p.name + ": заготовка " + mm(cs.length) + "×" + mm(cs.width) + " мм меньше минимума " + mm(minSize) + " мм", p.id);
+                if (m) {
+                    const double trim = rule(prj, "cut.trim", 10);
+                    const double SL = m->sheetLength - 2 * trim, SW = m->sheetWidth - 2 * trim;
+                    const bool fits = (cs.length <= SL && cs.width <= SW) ||
+                                      (!(m->hasGrain) && cs.length <= SW && cs.width <= SL);
+                    if (!fits)
+                        d.add(Severity::Error, "machine.sheet",
+                              p.name + ": заготовка " + mm(cs.length) + "×" + mm(cs.width) + " мм не помещается в лист " +
+                                  mm(m->sheetLength) + "×" + mm(m->sheetWidth) + " (поле " + mm(trim) + " мм" +
+                                  (m->hasGrain ? ", поворот запрещён текстурой" : "") + ")",
+                          p.id);
+                }
+            }
+            if (opt.completeness) {
+                const Material* m = prj.material(p.materialId);
+                if (!m) d.add(Severity::Error, "data.partMaterial", p.name + ": нет материала", p.id);
+                else if (m->pricePerM2 <= 0)
+                    d.add(Severity::Warning, "data.price", "Материал «" + m->name + "» без цены — смета будет неполной", p.id);
+                for (const auto& e : p.edges)
+                    if (!e.empty() && !prj.edge(e)) d.add(Severity::Error, "data.edge", p.name + ": ссылка на несуществующую кромку", p.id);
+            }
+        }
+    }
+
+    // ---- пересечения сборок и внешних объектов ----
+    if (opt.geometry) {
+        for (size_t i = 0; i < asmBoxes.size(); ++i) {
+            for (size_t j = i + 1; j < asmBoxes.size(); ++j)
+                if (asmBoxes[i].second.intersects(asmBoxes[j].second, 0.5))
+                    d.add(Severity::Error, "geom.asmOverlap",
+                          "Изделия «" + asmBoxes[i].first->name + "» и «" + asmBoxes[j].first->name + "» пересекаются",
+                          asmBoxes[i].first->id, asmBoxes[j].first->id);
+            for (const auto& e : external)
+                if (asmBoxes[i].second.intersects(e.worldBox, 0.5))
+                    d.add(Severity::Warning, "geom.external",
+                          "Изделие «" + asmBoxes[i].first->name + "» пересекается с объектом «" + e.name + "»",
+                          asmBoxes[i].first->id, e.id);
+        }
+    }
+
+    // ---- открывание дверей и ящиков (консервативный габарит траектории) ----
+    if (opt.opening) {
+        for (const auto& g : gen) {
+            const Assembly* a = prj.assembly(g.assemblyId);
+            if (!a) continue;
+            for (const auto& p : g.parts) {
+                Box3 sweep;
+                if (p.role == PartRole::Door) {
+                    // дверь поворачивается на 90° наружу: занимает квадрат length × length перед корпусом
+                    Box3 b = partBox(p);
+                    sweep.lo = {b.lo[0], b.lo[1] - p.length, b.lo[2]};
+                    sweep.hi = {b.hi[0], b.lo[1], b.hi[2]};
+                } else if (p.role == PartRole::DrawerFront) {
+                    Box3 b = partBox(p);
+                    double runner = 0;
+                    for (const auto& h : g.hardware) if (h.kind == HardwareKind::Runner) runner = std::max(runner, h.length);
+                    sweep.lo = {b.lo[0], b.lo[1] - runner, b.lo[2]};
+                    sweep.hi = {b.hi[0], b.lo[1], b.hi[2]};
+                } else continue;
+                const Box3 w = toWorld(a->placement, sweep);
+                for (const auto& [other, ob] : asmBoxes)
+                    if (other->id != a->id && w.intersects(ob, 0.5))
+                        d.add(Severity::Warning, "open.collision",
+                              "«" + p.name + "» («" + a->name + "») при открывании задевает изделие «" + other->name + "»", p.id, other->id);
+                for (const auto& e : external)
+                    if (w.intersects(e.worldBox, 0.5))
+                        d.add(Severity::Warning, "open.collision",
+                              "«" + p.name + "» («" + a->name + "») при открывании задевает объект «" + e.name + "»", p.id, e.id);
+            }
+        }
+    }
+    return d;
+}
+
+}  // namespace f3d

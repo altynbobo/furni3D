@@ -1,0 +1,176 @@
+#include "ShapeBuilder.h"
+
+#include <BRepAlgoAPI_Common.hxx>
+#include <BRepAlgoAPI_Cut.hxx>
+#include <BRepBndLib.hxx>
+#include <BRepBuilderAPI_Transform.hxx>
+#include <BRepGProp.hxx>
+#include <BRepMesh_IncrementalMesh.hxx>
+#include <BRepPrimAPI_MakeBox.hxx>
+#include <BRepPrimAPI_MakeCylinder.hxx>
+#include <BRepTools.hxx>
+#include <BRep_Builder.hxx>
+#include <Bnd_Box.hxx>
+#include <GProp_GProps.hxx>
+#include <OSD_Parallel.hxx>
+#include <TopTools_ListOfShape.hxx>
+#include <TopLoc_Location.hxx>
+#include <Standard_Failure.hxx>
+#include <gp_Ax2.hxx>
+#include <cmath>
+#include <sstream>
+
+namespace f3d {
+
+gp_Trsf assemblyTrsf(const Placement& pl) {
+    gp_Trsf r;
+    r.SetRotation(gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), pl.rotZ * M_PI / 180.0);
+    gp_Trsf t;
+    t.SetTranslation(gp_Vec(pl.x, pl.y, pl.z));
+    return t.Multiplied(r);
+}
+
+gp_Trsf partLocalTrsf(const Part& p) {
+    gp_Trsf t;
+    switch (p.orient) {
+        case PanelOrient::Horizontal:
+            t.SetValues(1, 0, 0, p.x0, 0, 1, 0, p.y0, 0, 0, 1, p.z0);
+            break;
+        case PanelOrient::Frontal:  // u→X, v→Z, w→−Y
+            t.SetValues(1, 0, 0, p.x0, 0, 0, -1, p.y0 + p.thickness, 0, 1, 0, p.z0);
+            break;
+        case PanelOrient::Vertical:  // u→Y, v→Z, w→X
+            t.SetValues(0, 0, 1, p.x0, 1, 0, 0, p.y0, 0, 1, 0, p.z0);
+            break;
+    }
+    return t;
+}
+
+static TopoDS_Shape holeTool(const Part& p, const Operation& op) {
+    const double L = p.length, W = p.width, T = p.thickness, r = op.diameter / 2;
+    const double ext = 0.5;  // выход инструмента за поверхность, чтобы булева операция была устойчивой
+    if (op.type == OpType::Groove) {
+        double w0 = op.face == PartFace::A ? T - op.depth : -ext;
+        double w1 = op.face == PartFace::A ? T + ext : op.depth;
+        double u0, u1, v0, v1;
+        if (op.alongU) { u0 = op.start - ext; u1 = op.end + ext; v0 = op.offset - op.width / 2; v1 = op.offset + op.width / 2; }
+        else { v0 = op.start - ext; v1 = op.end + ext; u0 = op.offset - op.width / 2; u1 = op.offset + op.width / 2; }
+        return BRepPrimAPI_MakeBox(gp_Pnt(u0, v0, w0), gp_Pnt(u1, v1, w1)).Shape();
+    }
+    const double dep = op.through ? 1e6 : op.depth;
+    gp_Pnt base;
+    gp_Dir dir;
+    double h;
+    switch (op.face) {
+        case PartFace::A: base = gp_Pnt(op.p1, op.p2, T + ext); dir = gp_Dir(0, 0, -1); h = std::min(dep, T + ext) + ext; break;
+        case PartFace::B: base = gp_Pnt(op.p1, op.p2, -ext); dir = gp_Dir(0, 0, 1); h = std::min(dep, T + ext) + ext; break;
+        case PartFace::UMin: base = gp_Pnt(-ext, op.p1, op.p2); dir = gp_Dir(1, 0, 0); h = std::min(dep, L) + ext; break;
+        case PartFace::UMax: base = gp_Pnt(L + ext, op.p1, op.p2); dir = gp_Dir(-1, 0, 0); h = std::min(dep, L) + ext; break;
+        case PartFace::VMin: base = gp_Pnt(op.p1, -ext, op.p2); dir = gp_Dir(0, 1, 0); h = std::min(dep, W) + ext; break;
+        case PartFace::VMax: base = gp_Pnt(op.p1, W + ext, op.p2); dir = gp_Dir(0, -1, 0); h = std::min(dep, W) + ext; break;
+        default: return {};
+    }
+    return BRepPrimAPI_MakeCylinder(gp_Ax2(base, dir), r, h).Shape();
+}
+
+TopoDS_Shape buildPartLocal(const Part& p, bool withOps, bool* opsFailed) {
+    if (opsFailed) *opsFailed = false;
+    TopoDS_Shape box = BRepPrimAPI_MakeBox(gp_Pnt(0, 0, 0), gp_Pnt(p.length, p.width, p.thickness)).Shape();
+    if (!withOps || p.ops.empty()) return box;
+    try {
+        TopTools_ListOfShape args, tools;
+        args.Append(box);
+        for (const auto& op : p.ops) {
+            TopoDS_Shape t = holeTool(p, op);
+            if (!t.IsNull()) tools.Append(t);
+        }
+        BRepAlgoAPI_Cut cut;
+        cut.SetArguments(args);
+        cut.SetTools(tools);
+        cut.SetRunParallel(false);  // параллелим на уровне деталей
+        cut.SetUseOBB(Standard_True);  // ориентированные габариты — быстрее отсечение лишних пар
+        cut.SetNonDestructive(Standard_True);
+        cut.Build();
+        if (cut.IsDone() && !cut.HasErrors()) return cut.Shape();
+    } catch (const Standard_Failure&) {
+    }
+    if (opsFailed) *opsFailed = true;
+    return box;  // без присадки, но с флагом — пользователь увидит предупреждение
+}
+
+std::vector<PartShape> buildShapes(const Project& prj, const std::vector<GeneratedAssembly>& gen, const BuildOptions& opt) {
+    std::vector<PartShape> out;
+    std::vector<const Part*> parts;
+    std::vector<gp_Trsf> asmTr;
+    for (const auto& g : gen) {
+        const Assembly* a = prj.assembly(g.assemblyId);
+        if (!a || !a->visible) continue;
+        const gp_Trsf at = assemblyTrsf(a->placement);
+        for (const auto& p : g.parts) {
+            PartShape ps;
+            ps.partId = p.id; ps.assemblyId = a->id; ps.role = p.role; ps.name = p.name; ps.materialId = p.materialId;
+            out.push_back(ps);
+            parts.push_back(&p);
+            asmTr.push_back(at);
+        }
+    }
+    auto work = [&](int i) {
+        bool failed = false;
+        TopoDS_Shape local = buildPartLocal(*parts[i], opt.operations, &failed);
+        gp_Trsf tr = asmTr[i].Multiplied(partLocalTrsf(*parts[i]));
+        out[i].shape = local.Moved(TopLoc_Location(tr));
+        out[i].opsFailed = failed;
+    };
+    if (opt.parallel) OSD_Parallel::For(0, int(out.size()), work);
+    else for (int i = 0; i < int(out.size()); ++i) work(i);
+    return out;
+}
+
+TopoDS_Shape importedWorldShape(const ImportedObject& o) {
+    if (o.brepData.empty()) return {};
+    TopoDS_Shape s;
+    std::istringstream in(o.brepData);
+    BRep_Builder b;
+    try {
+        BRepTools::Read(s, in, b);
+    } catch (const Standard_Failure&) {
+        return {};
+    }
+    if (s.IsNull()) return s;
+    return s.Moved(TopLoc_Location(assemblyTrsf(o.placement)));
+}
+
+std::vector<ExternalObject> externalObjects(const Project& prj) {
+    std::vector<ExternalObject> out;
+    for (const auto& o : prj.imported) {
+        if (!o.visible) continue;
+        TopoDS_Shape s = importedWorldShape(o);
+        if (s.IsNull()) continue;
+        Bnd_Box bb;
+        BRepBndLib::Add(s, bb, true);
+        if (bb.IsVoid()) continue;
+        double x0, y0, z0, x1, y1, z1;
+        bb.Get(x0, y0, z0, x1, y1, z1);
+        out.push_back({o.id, o.name, Box3{{x0, y0, z0}, {x1, y1, z1}}});
+    }
+    return out;
+}
+
+double exactOverlapVolume(const TopoDS_Shape& a, const TopoDS_Shape& b) {
+    try {
+        BRepAlgoAPI_Common c(a, b);
+        if (!c.IsDone()) return 0;
+        GProp_GProps g;
+        BRepGProp::VolumeProperties(c.Shape(), g);
+        return std::fabs(g.Mass());
+    } catch (const Standard_Failure&) {
+        return 0;
+    }
+}
+
+void meshShape(const TopoDS_Shape& s, double lin, double ang) {
+    BRepMesh_IncrementalMesh m(s, lin, Standard_False, ang, Standard_True);
+    (void)m;
+}
+
+}  // namespace f3d

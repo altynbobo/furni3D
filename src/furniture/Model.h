@@ -1,0 +1,211 @@
+// Единая модель проекта (ТЗ, разд. 2, 6, 13).
+// Исходные данные (Project) хранят то, что задаёт пользователь: материалы,
+// кромки, правила, сборки с параметрами, импортированные объекты.
+// Детали, операции и фурнитура — производные: их строит генератор по правилам
+// (Generated*). 2D, 3D, спецификация, раскрой и рендер читают одну и ту же
+// производную модель; копий геометрии между режимами нет.
+#pragma once
+#include <array>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "core/Diagnostics.h"
+#include "core/Id.h"
+#include "core/Parameters.h"
+
+namespace f3d {
+
+// ---------- справочники ----------
+
+enum class MaterialKind { Chipboard, MDF, HDF, Plywood, Solid, HPL, Veneer, Glass, Metal, Plastic };
+const char* materialKindName(MaterialKind k);
+
+struct Material {
+    Id id;
+    std::string name;          // «ЛДСП Белый 16»
+    MaterialKind kind = MaterialKind::Chipboard;
+    double thickness = 16;     // мм
+    std::string decor;         // название декора
+    std::string color = "#d8d4cc";  // базовый цвет для визуализации (PBR albedo)
+    double roughness = 0.6;    // PBR
+    double metallic = 0.0;     // PBR
+    bool hasGrain = false;     // есть направление текстуры
+    double density = 650;      // кг/м³
+    double pricePerM2 = 0;     // цена листа за м²
+    double sheetLength = 2800; // формат листа, мм
+    double sheetWidth = 2070;
+};
+
+struct EdgeBand {
+    Id id;
+    std::string name;          // «ПВХ 2 мм белая»
+    double thickness = 2;      // мм — влияет на размер заготовки
+    double width = 22;
+    double pricePerM = 0;
+};
+
+// Редактируемые инженерные правила (ТЗ, разд. 7): зазоры, отступы, диаметры,
+// глубины, шаги крепежа, схемы петель. Ключ — имя вида «door.gap».
+struct Rule {
+    double value = 0;
+    std::string unit;
+    std::string group;
+    std::string description;
+};
+using RuleSet = std::map<std::string, Rule>;
+RuleSet defaultRules();
+
+// ---------- исходные объекты ----------
+
+struct Placement {
+    double x = 0, y = 0, z = 0;  // мм, мировые координаты левого-переднего-нижнего угла
+    double rotZ = 0;             // поворот вокруг вертикали, градусы
+};
+
+enum class AssemblyType { Cabinet };
+
+struct Assembly {
+    Id id;
+    std::string name;
+    AssemblyType type = AssemblyType::Cabinet;
+    Placement placement;
+    ParameterSet params;                       // W, H, D, sections ...
+    std::map<std::string, Id> materialSlots;   // body, back, facade, drawerBox, drawerBottom
+    std::map<std::string, Id> edgeSlots;       // bodyFront, bodyHidden, facade
+    bool visible = true;
+    bool locked = false;
+};
+
+struct ImportedObject {     // справочная геометрия: техника, мойка, интерьер
+    Id id;
+    std::string name;
+    std::string sourceFile;   // исходный файл (для истории)
+    std::string brepData;     // геометрия в формате BREP OCCT (встраивается в проект)
+    Placement placement;
+    std::string color = "#9aa3ad";
+    bool visible = true;
+    bool locked = false;
+};
+
+struct CameraView {
+    std::string name;
+    std::array<double, 3> eye{0, 0, 0}, center{0, 0, 0}, up{0, 0, 1};
+    double fovDeg = 45;
+    bool perspective = true;
+};
+
+struct RenderSettings {
+    int quality = 1;          // 0 черновой, 1 стандартный, 2 высокий, 3 максимальный
+    double exposure = 0;      // EV
+    bool shadows = true;
+    int outWidth = 1920, outHeight = 1080;
+};
+
+struct ProjectInfo {
+    Id id;
+    std::string name = "Новый проект";
+    std::string customer;
+    std::string author;
+    std::string created;  // ISO 8601
+    std::string modified;
+    std::string units = "mm";
+};
+
+struct Project {
+    ProjectInfo info;
+    std::vector<Material> materials;
+    std::vector<EdgeBand> edges;
+    RuleSet rules;
+    std::vector<Assembly> assemblies;
+    std::vector<ImportedObject> imported;
+    std::vector<CameraView> cameras;
+    RenderSettings render;
+
+    const Material* material(const Id& id) const;
+    const EdgeBand* edge(const Id& id) const;
+    Assembly* assembly(const Id& id);
+    const Assembly* assembly(const Id& id) const;
+};
+
+// Проект с библиотекой по умолчанию (материалы ТЗ: ЛДСП 16, ХДФ 3, МДФ 19 и др.).
+Project makeDefaultProject();
+// Шкаф по умолчанию — контрольное изделие ТЗ: 1800 × 2400 × 600, 3 двери.
+Assembly makeDefaultCabinet(const Project& prj, const std::string& name = "Шкаф");
+
+// ---------- производная модель ----------
+
+// Ориентация плиты (как в Базисе): горизонтальная, фронтальная, вертикальная.
+// Локальные оси детали: u — длина, v — ширина, w — толщина.
+enum class PanelOrient { Horizontal, Frontal, Vertical };
+const char* orientName(PanelOrient o);
+
+// Грани детали: A — лицевая пласть (w = T), B — тыльная (w = 0), торцы по u/v.
+enum class PartFace { A, B, UMin, UMax, VMin, VMax };
+const char* faceName(PartFace f);
+
+enum class OpType { Hole, Groove };
+
+struct Operation {
+    Id id;
+    OpType type = OpType::Hole;
+    PartFace face = PartFace::A;
+    // Отверстие: (p1, p2) — координаты центра в системе грани (для пласти: u, v;
+    // для торца UMin/UMax: v, w; для VMin/VMax: u, w). diameter, depth, through.
+    double p1 = 0, p2 = 0;
+    double diameter = 0, depth = 0;
+    bool through = false;
+    // Паз (на пласти): вдоль оси u (alongU) или v, смещение центра offset,
+    // ширина width, глубина depth, от start до end по длине.
+    bool alongU = true;
+    double offset = 0, width = 0, start = 0, end = 0;
+    std::string purpose;  // «конфирмат», «полкодержатель», «чашка петли», «паз под дно»
+};
+
+enum class PartRole { Side, Top, Bottom, Partition, Shelf, Divider, Back, Plinth, Door,
+                      DrawerFront, DrawerSide, DrawerBack, DrawerBottom };
+const char* roleName(PartRole r);
+
+struct Part {
+    Id id;            // стабильный: derivedId(assemblyId, roleKey)
+    std::string roleKey;  // «side.L», «shelf.s2.n1», «door.s1.L»
+    PartRole role = PartRole::Side;
+    std::string name;     // «Бок левый»
+    Id assemblyId;
+    Id materialId;
+    PanelOrient orient = PanelOrient::Horizontal;
+    double x0 = 0, y0 = 0, z0 = 0;   // мин. угол в координатах сборки, мм
+    double length = 0, width = 0, thickness = 0;  // u, v, w
+    bool grainAlongLength = true;
+    // Кромка по торцам: UMin, UMax, VMin, VMax (пустой ID — без кромки)
+    std::array<Id, 4> edges;
+    std::vector<Operation> ops;
+
+    // Габарит в координатах сборки (dx, dy, dz)
+    std::array<double, 3> extent() const;
+};
+
+enum class HardwareKind { Hinge, Runner, Handle, Confirmat, ShelfPin, Leg };
+const char* hardwareName(HardwareKind k);
+
+struct HardwareItem {
+    Id id;
+    HardwareKind kind = HardwareKind::Hinge;
+    std::string article;   // артикул/модель
+    std::string name;
+    Id hostPartId;         // деталь, на которую ставится
+    double length = 0;     // для направляющих
+    int quantity = 1;
+};
+
+struct GeneratedAssembly {
+    Id assemblyId;
+    std::vector<Part> parts;
+    std::vector<HardwareItem> hardware;
+    Diagnostics diag;
+    // Описание «как пересчиталось» — для показа пользователю
+    std::vector<std::string> notes;
+    const Part* part(const Id& id) const;
+};
+
+}  // namespace f3d

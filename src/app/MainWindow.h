@@ -1,0 +1,95 @@
+// Главное окно (ТЗ, разд. 8): верхнее меню, дерево проекта слева, 3D в
+// центре, контекстные свойства справа, журнал и строка состояния снизу.
+// Панели перетаскиваются и скрываются; раскладка сохраняется.
+#pragma once
+#include <QMainWindow>
+#include <QTimer>
+
+#include "OcctView.h"
+#include "SceneController.h"
+#include "geom/Exchange.h"
+
+class QTreeWidget;
+class QTreeWidgetItem;
+class QTableWidget;
+class QLineEdit;
+class QLabel;
+class QComboBox;
+class QDoubleSpinBox;
+class QActionGroup;
+class QToolBar;
+
+namespace f3d {
+
+class PropertyPanel;
+
+class MainWindow : public QMainWindow {
+    Q_OBJECT
+public:
+    explicit MainWindow(QWidget* parent = nullptr);
+    bool openFile(const QString& path);
+    // Служебная проверка рендера: изображения всех уровней качества в папку, затем выход
+    void runRenderTest(const QString& dir);
+
+protected:
+    void closeEvent(QCloseEvent* e) override;
+
+private:
+    void buildActions();
+    void buildDocks();
+    void buildStatusBar();
+    void rebuildTree();
+    void rebuildJournal();
+    void rebuildLibrary();
+    void selectId(const QString& id, bool fromView);
+    void applyFilter(const QString& text);
+    void updateTitle();
+    void updateUndoActions();
+    void setMode(WorkMode m);
+
+    bool maybeSave();
+    void newProject();
+    void openDialog();
+    bool saveProjectAs();
+    bool saveProjectFile();
+    void importGeometry();
+    void exportGeometry(ExportFormat f);
+    void exportSpecification();
+    void exportHardware();
+    void exportImage();
+    void saveCamera();
+    void runChecks();
+    void showPerformance();
+    void showAbout();
+    void autosave();
+    QString autosavePath() const;
+    void addRecent(const QString& path);
+
+    SceneController* ctl_;
+    OcctView* view_;
+    PropertyPanel* props_;
+    QTreeWidget* tree_;
+    QLineEdit* search_;
+    QTreeWidget* journal_;
+    QTreeWidget* changes_;
+    QTableWidget* matTable_;
+    QTableWidget* edgeTable_;
+    QTableWidget* ruleTable_;
+    QLabel* coordLabel_;
+    QLabel* stateLabel_;
+    QLabel* diagLabel_;
+    QLabel* docsLabel_;
+    QToolBar* renderBar_;
+    QComboBox* qualityBox_;
+    QDoubleSpinBox* exposureBox_;
+    QActionGroup* modeGroup_;
+    QAction *actUndo_, *actRedo_, *actShowOps_, *actDark_, *act2D_, *act3D_, *actRender_;
+    QMenu* camerasMenu_;
+    QMenu* recentMenu_;
+    QString selected_;
+    bool updating_ = false;
+    bool firstShapes_ = true;
+    QTimer autosaveTimer_;
+};
+
+}  // namespace f3d

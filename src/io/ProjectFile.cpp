@@ -1,0 +1,401 @@
+#include "ProjectFile.h"
+
+#include <QDateTime>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QSaveFile>
+#include <set>
+
+namespace f3d {
+
+namespace {
+
+QString qs(const std::string& s) { return QString::fromStdString(s); }
+std::string ss(const QJsonValue& v) { return v.toString().toStdString(); }
+
+const char* kindKey(MaterialKind k) {
+    switch (k) {
+        case MaterialKind::Chipboard: return "chipboard";
+        case MaterialKind::MDF: return "mdf";
+        case MaterialKind::HDF: return "hdf";
+        case MaterialKind::Plywood: return "plywood";
+        case MaterialKind::Solid: return "solid";
+        case MaterialKind::HPL: return "hpl";
+        case MaterialKind::Veneer: return "veneer";
+        case MaterialKind::Glass: return "glass";
+        case MaterialKind::Metal: return "metal";
+        case MaterialKind::Plastic: return "plastic";
+    }
+    return "chipboard";
+}
+MaterialKind kindFromKey(const std::string& s) {
+    for (int i = 0; i <= int(MaterialKind::Plastic); ++i)
+        if (s == kindKey(MaterialKind(i))) return MaterialKind(i);
+    return MaterialKind::Chipboard;
+}
+
+QJsonObject placementToJson(const Placement& p) {
+    return {{"x", p.x}, {"y", p.y}, {"z", p.z}, {"rotZ", p.rotZ}};
+}
+Placement placementFromJson(const QJsonObject& o) {
+    Placement p;
+    p.x = o["x"].toDouble(); p.y = o["y"].toDouble(); p.z = o["z"].toDouble(); p.rotZ = o["rotZ"].toDouble();
+    return p;
+}
+QJsonObject mapToJson(const std::map<std::string, Id>& m) {
+    QJsonObject o;
+    for (const auto& [k, v] : m) o[qs(k)] = qs(v);
+    return o;
+}
+std::map<std::string, Id> mapFromJson(const QJsonObject& o) {
+    std::map<std::string, Id> m;
+    for (auto it = o.begin(); it != o.end(); ++it) m[it.key().toStdString()] = it.value().toString().toStdString();
+    return m;
+}
+
+// FNV-1a 64 по каноническому JSON (без блока integrity) — для обнаружения повреждений.
+QString checksum(QJsonObject root) {
+    root.remove("integrity");
+    const QByteArray data = QJsonDocument(root).toJson(QJsonDocument::Compact);
+    quint64 h = 1469598103934665603ULL;
+    for (char c : data) { h ^= quint8(c); h *= 1099511628211ULL; }
+    return QString::number(h, 16).rightJustified(16, '0');
+}
+
+}  // namespace
+
+QJsonObject projectToJson(const Project& p) {
+    QJsonObject root;
+    root["format"] = kFormatName;
+    root["schemaVersion"] = kSchemaVersion;
+    root["app"] = "Furni3D 0.1.0";
+
+    QJsonObject info{{"id", qs(p.info.id)}, {"name", qs(p.info.name)}, {"customer", qs(p.info.customer)},
+                     {"author", qs(p.info.author)}, {"created", qs(p.info.created)}, {"modified", qs(p.info.modified)},
+                     {"units", qs(p.info.units)}};
+    root["info"] = info;
+
+    QJsonArray mats;
+    for (const auto& m : p.materials)
+        mats.append(QJsonObject{{"id", qs(m.id)}, {"name", qs(m.name)}, {"kind", kindKey(m.kind)}, {"thickness", m.thickness},
+                                {"decor", qs(m.decor)}, {"color", qs(m.color)}, {"roughness", m.roughness},
+                                {"metallic", m.metallic}, {"hasGrain", m.hasGrain}, {"density", m.density},
+                                {"pricePerM2", m.pricePerM2}, {"sheetLength", m.sheetLength}, {"sheetWidth", m.sheetWidth}});
+    root["materials"] = mats;
+
+    QJsonArray edges;
+    for (const auto& e : p.edges)
+        edges.append(QJsonObject{{"id", qs(e.id)}, {"name", qs(e.name)}, {"thickness", e.thickness}, {"width", e.width},
+                                 {"pricePerM", e.pricePerM}});
+    root["edges"] = edges;
+
+    QJsonObject rules;
+    for (const auto& [k, r] : p.rules)
+        rules[qs(k)] = QJsonObject{{"value", r.value}, {"unit", qs(r.unit)}, {"group", qs(r.group)}, {"description", qs(r.description)}};
+    root["rules"] = rules;
+
+    QJsonArray asms;
+    for (const auto& a : p.assemblies) {
+        QJsonArray params;
+        for (const auto& pr : a.params.all())
+            params.append(QJsonObject{{"name", qs(pr.name)}, {"formula", qs(pr.formula)}, {"unit", qs(pr.unit)},
+                                      {"label", qs(pr.label)}, {"min", pr.minValue}, {"max", pr.maxValue}});
+        asms.append(QJsonObject{{"id", qs(a.id)}, {"name", qs(a.name)}, {"type", "cabinet"},
+                                {"placement", placementToJson(a.placement)}, {"params", params},
+                                {"materialSlots", mapToJson(a.materialSlots)}, {"edgeSlots", mapToJson(a.edgeSlots)},
+                                {"visible", a.visible}, {"locked", a.locked}});
+    }
+    root["assemblies"] = asms;
+
+    QJsonArray imp;
+    for (const auto& o : p.imported)
+        imp.append(QJsonObject{{"id", qs(o.id)}, {"name", qs(o.name)}, {"sourceFile", qs(o.sourceFile)},
+                               {"placement", placementToJson(o.placement)}, {"color", qs(o.color)}, {"visible", o.visible},
+                               {"locked", o.locked}, {"brep", qs(o.brepData)}});
+    root["imported"] = imp;
+
+    QJsonArray cams;
+    for (const auto& c : p.cameras)
+        cams.append(QJsonObject{{"name", qs(c.name)},
+                                {"eye", QJsonArray{c.eye[0], c.eye[1], c.eye[2]}},
+                                {"center", QJsonArray{c.center[0], c.center[1], c.center[2]}},
+                                {"up", QJsonArray{c.up[0], c.up[1], c.up[2]}},
+                                {"fov", c.fovDeg}, {"perspective", c.perspective}});
+    root["cameras"] = cams;
+    root["render"] = QJsonObject{{"quality", p.render.quality}, {"exposure", p.render.exposure},
+                                 {"shadows", p.render.shadows}, {"width", p.render.outWidth}, {"height", p.render.outHeight}};
+
+    root["integrity"] = QJsonObject{{"assemblies", int(p.assemblies.size())}, {"checksum", checksum(root)}};
+    return root;
+}
+
+bool migrateProjectJson(QJsonObject& root, Diagnostics& diag) {
+    int v = root.contains("schemaVersion") ? root["schemaVersion"].toInt() : 0;
+    if (v > kSchemaVersion) {
+        diag.add(Severity::Error, "file.newer",
+                 "Файл создан более новой версией программы (схема " + std::to_string(v) + ", поддерживается до " +
+                     std::to_string(kSchemaVersion) + ")");
+        return false;
+    }
+    // Схема 0 — формат первого черновика: параметры сборки — объект «имя: значение»,
+    // правила — «имя: число», нет блока integrity.
+    if (v == 0) {
+        QJsonArray asms = root["assemblies"].toArray();
+        for (int i = 0; i < asms.size(); ++i) {
+            QJsonObject a = asms[i].toObject();
+            if (a["params"].isObject()) {
+                QJsonArray params;
+                const QJsonObject po = a["params"].toObject();
+                for (auto it = po.begin(); it != po.end(); ++it)
+                    params.append(QJsonObject{{"name", it.key()},
+                                              {"formula", it.value().isString() ? it.value().toString()
+                                                                                : QString::number(it.value().toDouble(), 'g', 12)},
+                                              {"unit", ""}, {"label", it.key()}, {"min", -1e12}, {"max", 1e12}});
+                a["params"] = params;
+            }
+            if (!a.contains("type")) a["type"] = "cabinet";
+            asms[i] = a;
+        }
+        root["assemblies"] = asms;
+        QJsonObject rules = root["rules"].toObject();
+        for (auto it = rules.begin(); it != rules.end(); ++it)
+            if (it.value().isDouble()) it.value() = QJsonObject{{"value", it.value().toDouble()}};
+        root["rules"] = rules;
+        root["schemaVersion"] = 1;
+        diag.add(Severity::Info, "file.migrated", "Проект преобразован из схемы 0 в схему 1");
+        v = 1;
+    }
+    return true;
+}
+
+bool projectFromJson(QJsonObject root, Project& out, Diagnostics& diag) {
+    if (root["format"].toString() != kFormatName && root.contains("format")) {
+        diag.add(Severity::Error, "file.format", "Это не файл проекта Furni3D");
+        return false;
+    }
+    if (root.contains("integrity")) {
+        const QString stored = root["integrity"].toObject()["checksum"].toString();
+        if (!stored.isEmpty() && stored != checksum(root))
+            diag.add(Severity::Warning, "file.checksum",
+                     "Контрольная сумма не совпадает: файл изменён вне программы или повреждён. Проверьте проект.");
+    }
+    if (!migrateProjectJson(root, diag)) return false;
+
+    Project p;
+    const QJsonObject info = root["info"].toObject();
+    p.info.id = ss(info["id"]); p.info.name = ss(info["name"]); p.info.customer = ss(info["customer"]);
+    p.info.author = ss(info["author"]); p.info.created = ss(info["created"]); p.info.modified = ss(info["modified"]);
+    p.info.units = info.contains("units") ? ss(info["units"]) : "mm";
+    if (p.info.id.empty()) p.info.id = newId();
+
+    for (const auto& v : root["materials"].toArray()) {
+        const QJsonObject o = v.toObject();
+        Material m;
+        m.id = ss(o["id"]); m.name = ss(o["name"]); m.kind = kindFromKey(ss(o["kind"]));
+        m.thickness = o["thickness"].toDouble(16); m.decor = ss(o["decor"]); m.color = o["color"].toString("#d8d4cc").toStdString();
+        m.roughness = o["roughness"].toDouble(0.6); m.metallic = o["metallic"].toDouble(0); m.hasGrain = o["hasGrain"].toBool();
+        m.density = o["density"].toDouble(650); m.pricePerM2 = o["pricePerM2"].toDouble();
+        m.sheetLength = o["sheetLength"].toDouble(2800); m.sheetWidth = o["sheetWidth"].toDouble(2070);
+        p.materials.push_back(m);
+    }
+    for (const auto& v : root["edges"].toArray()) {
+        const QJsonObject o = v.toObject();
+        EdgeBand e;
+        e.id = ss(o["id"]); e.name = ss(o["name"]); e.thickness = o["thickness"].toDouble(); e.width = o["width"].toDouble(22);
+        e.pricePerM = o["pricePerM"].toDouble();
+        p.edges.push_back(e);
+    }
+    // Правила: значения по умолчанию + сохранённые (новые правила программы добавляются при открытии старых проектов)
+    p.rules = defaultRules();
+    const QJsonObject rules = root["rules"].toObject();
+    for (auto it = rules.begin(); it != rules.end(); ++it) {
+        const QJsonObject o = it.value().toObject();
+        Rule& r = p.rules[it.key().toStdString()];
+        r.value = o["value"].toDouble();
+        if (o.contains("unit")) r.unit = ss(o["unit"]);
+        if (o.contains("group")) r.group = ss(o["group"]);
+        if (o.contains("description")) r.description = ss(o["description"]);
+    }
+    for (const auto& v : root["assemblies"].toArray()) {
+        const QJsonObject o = v.toObject();
+        Assembly a;
+        a.id = ss(o["id"]); a.name = ss(o["name"]);
+        if (o["type"].toString() != "cabinet")
+            diag.add(Severity::Warning, "file.asmType", "Неизвестный тип изделия «" + ss(o["type"]) + "» — открыт как шкаф", a.id);
+        a.placement = placementFromJson(o["placement"].toObject());
+        for (const auto& pv : o["params"].toArray()) {
+            const QJsonObject po = pv.toObject();
+            Parameter pr;
+            pr.name = ss(po["name"]); pr.formula = ss(po["formula"]); pr.unit = ss(po["unit"]); pr.label = ss(po["label"]);
+            pr.minValue = po["min"].toDouble(-1e12); pr.maxValue = po["max"].toDouble(1e12);
+            a.params.add(pr);
+        }
+        a.materialSlots = mapFromJson(o["materialSlots"].toObject());
+        a.edgeSlots = mapFromJson(o["edgeSlots"].toObject());
+        a.visible = o["visible"].toBool(true); a.locked = o["locked"].toBool(false);
+        p.assemblies.push_back(std::move(a));
+    }
+    for (const auto& v : root["imported"].toArray()) {
+        const QJsonObject o = v.toObject();
+        ImportedObject io;
+        io.id = ss(o["id"]); io.name = ss(o["name"]); io.sourceFile = ss(o["sourceFile"]);
+        io.placement = placementFromJson(o["placement"].toObject()); io.color = o["color"].toString("#9aa3ad").toStdString();
+        io.visible = o["visible"].toBool(true); io.locked = o["locked"].toBool(false); io.brepData = ss(o["brep"]);
+        p.imported.push_back(std::move(io));
+    }
+    for (const auto& v : root["cameras"].toArray()) {
+        const QJsonObject o = v.toObject();
+        CameraView c;
+        c.name = ss(o["name"]);
+        auto arr = [](const QJsonValue& x, std::array<double, 3>& t) {
+            const QJsonArray a = x.toArray();
+            for (int i = 0; i < 3 && i < a.size(); ++i) t[i] = a[i].toDouble();
+        };
+        arr(o["eye"], c.eye); arr(o["center"], c.center); arr(o["up"], c.up);
+        c.fovDeg = o["fov"].toDouble(45); c.perspective = o["perspective"].toBool(true);
+        p.cameras.push_back(c);
+    }
+    const QJsonObject r = root["render"].toObject();
+    p.render.quality = r["quality"].toInt(1); p.render.exposure = r["exposure"].toDouble(0);
+    p.render.shadows = r["shadows"].toBool(true); p.render.outWidth = r["width"].toInt(1920); p.render.outHeight = r["height"].toInt(1080);
+
+    validateProject(p, diag);
+    out = std::move(p);
+    return !diag.hasErrors();
+}
+
+void validateProject(const Project& p, Diagnostics& diag) {
+    std::set<Id> ids;
+    auto uniq = [&](const Id& id, const std::string& what) {
+        if (!isValidId(id)) diag.add(Severity::Error, "file.badId", what + ": неверный ID «" + id + "»", id);
+        else if (!ids.insert(id).second) diag.add(Severity::Error, "file.dupId", what + ": повторяющийся ID " + id, id);
+    };
+    for (const auto& m : p.materials) uniq(m.id, "Материал «" + m.name + "»");
+    for (const auto& e : p.edges) uniq(e.id, "Кромка «" + e.name + "»");
+    for (const auto& a : p.assemblies) {
+        uniq(a.id, "Изделие «" + a.name + "»");
+        for (const auto& [slot, mid] : a.materialSlots)
+            if (!p.material(mid))
+                diag.add(Severity::Error, "file.ref", "Изделие «" + a.name + "»: материал «" + slot + "» ссылается на отсутствующий объект", a.id);
+        for (const auto& [slot, eid] : a.edgeSlots)
+            if (!eid.empty() && !p.edge(eid))
+                diag.add(Severity::Error, "file.ref", "Изделие «" + a.name + "»: кромка «" + slot + "» ссылается на отсутствующий объект", a.id);
+    }
+    for (const auto& o : p.imported) uniq(o.id, "Объект «" + o.name + "»");
+}
+
+QByteArray serializeProject(const Project& p, bool compact) {
+    return QJsonDocument(projectToJson(p)).toJson(compact ? QJsonDocument::Compact : QJsonDocument::Indented);
+}
+
+bool deserializeProject(const QByteArray& data, Project& out, Diagnostics& diag) {
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(data, &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        diag.add(Severity::Error, "file.json", "Файл повреждён: " + err.errorString().toStdString());
+        return false;
+    }
+    return projectFromJson(doc.object(), out, diag);
+}
+
+bool saveProject(const Project& p0, const QString& path, QString* error) {
+    Project p = p0;
+    p.info.modified = QDateTime::currentDateTimeUtc().toString(Qt::ISODate).toStdString();
+    if (p.info.created.empty()) p.info.created = p.info.modified;
+    QSaveFile f(path);  // атомарная запись: при сбое старый файл не портится
+    if (!f.open(QIODevice::WriteOnly)) {
+        if (error) *error = f.errorString();
+        return false;
+    }
+    f.write(serializeProject(p));
+    if (!f.commit()) {
+        if (error) *error = f.errorString();
+        return false;
+    }
+    return true;
+}
+
+bool loadProject(const QString& path, Project& out, Diagnostics& diag, QString* error) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        if (error) *error = f.errorString();
+        return false;
+    }
+    return deserializeProject(f.readAll(), out, diag);
+}
+
+std::vector<std::string> compareProjects(const Project& a, const Project& b) {
+    std::vector<std::string> out;
+    std::map<Id, const Assembly*> am;
+    for (const auto& x : a.assemblies) am[x.id] = &x;
+    for (const auto& y : b.assemblies) {
+        auto it = am.find(y.id);
+        if (it == am.end()) { out.push_back("Добавлено изделие «" + y.name + "»"); continue; }
+        const Assembly& x = *it->second;
+        if (x.name != y.name) out.push_back("Изделие «" + x.name + "» переименовано в «" + y.name + "»");
+        for (const auto& py : y.params.all()) {
+            const Parameter* px = x.params.find(py.name);
+            if (!px) out.push_back("«" + y.name + "»: добавлен параметр " + py.name + " = " + py.formula);
+            else if (px->formula != py.formula)
+                out.push_back("«" + y.name + "»: " + py.name + " " + px->formula + " → " + py.formula);
+        }
+        if (x.materialSlots != y.materialSlots) out.push_back("«" + y.name + "»: изменены материалы");
+        if (x.edgeSlots != y.edgeSlots) out.push_back("«" + y.name + "»: изменены кромки");
+        if (x.placement.x != y.placement.x || x.placement.y != y.placement.y || x.placement.z != y.placement.z ||
+            x.placement.rotZ != y.placement.rotZ)
+            out.push_back("«" + y.name + "»: перемещено");
+        am.erase(it);
+    }
+    for (const auto& [id, x] : am) out.push_back("Удалено изделие «" + x->name + "»");
+    for (const auto& [k, r] : b.rules) {
+        auto it = a.rules.find(k);
+        if (it == a.rules.end()) out.push_back("Добавлено правило " + k);
+        else if (it->second.value != r.value)
+            out.push_back("Правило " + k + ": " + std::to_string(it->second.value) + " → " + std::to_string(r.value));
+    }
+    if (a.materials.size() != b.materials.size()) out.push_back("Изменена библиотека материалов");
+    if (a.imported.size() != b.imported.size()) out.push_back("Изменены импортированные объекты");
+    return out;
+}
+
+// ---------- History ----------
+
+void History::reset(const Project& p) {
+    states_.clear();
+    states_.push_back({serializeProject(p, true), "Открытие"});
+    pos_ = 0;
+    savedPos_ = 0;
+}
+
+void History::commit(const Project& p, const std::string& label) {
+    QByteArray data = serializeProject(p, true);
+    if (pos_ >= 0 && states_[pos_].data == data) return;  // ничего не изменилось
+    states_.resize(pos_ + 1);
+    states_.push_back({std::move(data), label});
+    ++pos_;
+    if (int(states_.size()) > limit_) {
+        states_.erase(states_.begin());
+        --pos_;
+        --savedPos_;
+    }
+}
+
+bool History::undo(Project& p) {
+    if (!canUndo()) return false;
+    Diagnostics d;
+    --pos_;
+    return deserializeProject(states_[pos_].data, p, d);
+}
+
+bool History::redo(Project& p) {
+    if (!canRedo()) return false;
+    Diagnostics d;
+    ++pos_;
+    return deserializeProject(states_[pos_].data, p, d);
+}
+
+std::string History::undoLabel() const { return canUndo() ? states_[pos_].label : ""; }
+std::string History::redoLabel() const { return canRedo() ? states_[pos_ + 1].label : ""; }
+
+}  // namespace f3d

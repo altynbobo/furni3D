@@ -1,0 +1,1053 @@
+#include "MainWindow.h"
+
+#include <QAction>
+#include <QActionGroup>
+#include <QApplication>
+#include <QCheckBox>
+#include <QCloseEvent>
+#include <QColorDialog>
+#include <QComboBox>
+#include <QDateTime>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QDir>
+#include <QDockWidget>
+#include <QDoubleSpinBox>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QFormLayout>
+#include <QHeaderView>
+#include <QInputDialog>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMenuBar>
+#include <QMessageBox>
+#include <QSettings>
+#include <QSpinBox>
+#include <QStandardPaths>
+#include <QStatusBar>
+#include <QStyle>
+#include <QTabWidget>
+#include <QTableWidget>
+#include <QTextStream>
+#include <QToolBar>
+#include <QTreeWidget>
+#include <QVBoxLayout>
+#include <Standard_Version.hxx>
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <memory>
+
+#include "CommandPalette.h"
+#include "PropertyPanel.h"
+#include "Theme.h"
+#include "geom/Exchange.h"
+#include "io/Specification.h"
+
+namespace f3d {
+
+static QString Q(const std::string& s) { return QString::fromStdString(s); }
+static QString num(double v) { return QString::number(v, 'f', 1).replace('.', ','); }
+
+MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
+    setObjectName("MainWindow");
+    resize(1500, 920);
+    ctl_ = new SceneController(this);
+    view_ = new OcctView(this);
+    view_->setContextMenuPolicy(Qt::CustomContextMenu);
+    setCentralWidget(view_);
+
+    buildDocks();
+    buildActions();
+    buildStatusBar();
+
+    connect(ctl_, &SceneController::structureChanged, this, [this] {
+        rebuildTree();
+        rebuildLibrary();
+        props_->showObject(selected_);
+        updateTitle();
+        updateUndoActions();
+    });
+    connect(ctl_, &SceneController::shapesReady, this,
+            [this](const std::vector<PartShape>& changed, const std::vector<Id>& removed, bool full) {
+                if (full) view_->setPartShapes(ctl_->project(), changed, true);
+                else view_->updatePartShapes(ctl_->project(), changed, removed);
+                if (firstShapes_ && !changed.empty()) { view_->fitAll(); firstShapes_ = false; }
+                if (!selected_.isEmpty() && !changed.empty()) view_->selectObject(selected_.toStdString());  // новые детали изделия
+            });
+    connect(ctl_, &SceneController::importedChanged, this, [this] { view_->setImported(ctl_->project()); });
+    connect(ctl_, &SceneController::diagnosticsChanged, this, [this] {
+        rebuildJournal();
+        const QStringList out = ctl_->outdatedDocuments();
+        docsLabel_->setText(out.isEmpty() ? QString() : "Требуют проверки: " + out.join(", "));
+        docsLabel_->setVisible(!out.isEmpty());
+    });
+    connect(ctl_, &SceneController::recomputeState, this, [this](const QString& t, bool busy) {
+        stateLabel_->setText((busy ? "⏳ " : "✓ ") + t);
+    });
+    connect(ctl_, &SceneController::modelChanged, this, [this](const QString& what) {
+        auto* it = new QTreeWidgetItem({QTime::currentTime().toString("HH:mm:ss"), what});
+        changes_->insertTopLevelItem(0, it);
+        statusBar()->showMessage(what, 5000);
+        props_->showObject(selected_);
+        updateTitle();
+        updateUndoActions();
+    });
+    connect(view_, &OcctView::objectSelected, this, [this](const QString& id) { selectId(id, true); });
+    connect(view_, &OcctView::cursorWorld, this, [this](double x, double y, double, bool ok) {
+        coordLabel_->setText(ok ? QString("X %1   Y %2 мм").arg(num(x), num(y)) : QString("X —   Y —"));
+    });
+    connect(view_, &OcctView::progressiveFrame, this, [this](int n) {
+        if (n % 16 == 0) stateLabel_->setText(QString("Трассировка путей: %1 проходов").arg(n));
+    });
+    connect(view_, &QWidget::customContextMenuRequested, this, [this](const QPoint& p) {
+        QMenu m(this);
+        m.addAction("Показать всё", view_, &OcctView::fitAll);
+        m.addAction("Фокус на выбранном", view_, &OcctView::focusSelection);
+        if (!selected_.isEmpty()) {
+            m.addSeparator();
+            const Id id = selected_.toStdString();
+            QString asmId = selected_;
+            if (const Part* part = ctl_->findPart(id)) asmId = Q(part->assemblyId);
+            m.addAction("Скрыть изделие", this, [this, asmId] { ctl_->setVisible(asmId.toStdString(), false); });
+            m.addAction("Удалить изделие", this, [this, asmId] { ctl_->removeObject(asmId.toStdString()); });
+        }
+        m.exec(view_->mapToGlobal(p));
+    });
+    connect(props_, &PropertyPanel::selectRequested, this, [this](const QString& id) {
+        selectId(id, true);
+        view_->selectObject(id.toStdString());
+    });
+
+    autosaveTimer_.setInterval(3 * 60 * 1000);
+    connect(&autosaveTimer_, &QTimer::timeout, this, &MainWindow::autosave);
+    autosaveTimer_.start();
+
+    QSettings s;
+    restoreGeometry(s.value("ui/geometry").toByteArray());
+    restoreState(s.value("ui/state").toByteArray());
+    setMode(WorkMode::Model3D);
+
+    ctl_->newProject(true);
+    // Восстановление после сбоя: безымянный проект из автосохранения
+    const QString as = autosavePath();
+    if (QFileInfo::exists(as)) {
+        if (QMessageBox::question(this, "Восстановление",
+                                  "Найдено автосохранение несохранённого проекта от " +
+                                      QFileInfo(as).lastModified().toString("dd.MM.yyyy HH:mm") + ". Восстановить?") ==
+            QMessageBox::Yes) {
+            Diagnostics d;
+            QString err;
+            if (ctl_->open(as, d, &err)) {
+                statusBar()->showMessage("Проект восстановлен из автосохранения", 8000);
+                ctl_->setFilePath({});
+            }
+        }
+        QFile::remove(as);
+    }
+    updateTitle();
+}
+
+// ---------- панели ----------
+
+void MainWindow::buildDocks() {
+    setDockNestingEnabled(true);
+    setCorner(Qt::BottomLeftCorner, Qt::LeftDockWidgetArea);
+    setCorner(Qt::BottomRightCorner, Qt::RightDockWidgetArea);
+
+    // Слева: дерево проекта с поиском, скрытием и блокировкой
+    auto* left = new QDockWidget("Проект", this);
+    left->setObjectName("dockProject");
+    auto* lw = new QWidget;
+    auto* ll = new QVBoxLayout(lw);
+    ll->setContentsMargins(4, 4, 4, 4);
+    search_ = new QLineEdit;
+    search_->setPlaceholderText("Поиск по проекту…");
+    search_->setClearButtonEnabled(true);
+    tree_ = new QTreeWidget;
+    tree_->setHeaderLabels({"Объект", "Размер"});
+    tree_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    tree_->header()->setSectionResizeMode(1, QHeaderView::Interactive);
+    tree_->header()->setStretchLastSection(false);
+    tree_->setColumnWidth(1, 105);
+    tree_->setContextMenuPolicy(Qt::CustomContextMenu);
+    ll->addWidget(search_);
+    ll->addWidget(tree_);
+    left->setWidget(lw);
+    left->setMinimumWidth(290);
+    addDockWidget(Qt::LeftDockWidgetArea, left);
+    connect(search_, &QLineEdit::textChanged, this, &MainWindow::applyFilter);
+    connect(tree_, &QTreeWidget::itemSelectionChanged, this, [this] {
+        if (updating_) return;
+        auto items = tree_->selectedItems();
+        if (items.isEmpty()) return;
+        const QString id = items.first()->data(0, Qt::UserRole).toString();
+        if (id.isEmpty()) return;
+        selectId(id, false);
+        view_->selectObject(id.toStdString());
+    });
+    connect(tree_, &QTreeWidget::itemChanged, this, [this](QTreeWidgetItem* it, int col) {
+        if (updating_ || col != 0 || !(it->flags() & Qt::ItemIsUserCheckable)) return;
+        const Id id = it->data(0, Qt::UserRole).toString().toStdString();
+        const bool vis = it->checkState(0) == Qt::Checked;
+        QTimer::singleShot(0, this, [this, id, vis] { ctl_->setVisible(id, vis); });
+    });
+    connect(tree_, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem* it) {
+        const int cam = it->data(0, Qt::UserRole + 1).toInt();
+        if (cam > 0 && cam <= int(ctl_->project().cameras.size())) view_->applyCamera(ctl_->project().cameras[cam - 1]);
+        else view_->focusSelection();
+    });
+    connect(tree_, &QTreeWidget::customContextMenuRequested, this, [this](const QPoint& p) {
+        auto* it = tree_->itemAt(p);
+        if (!it) return;
+        const Id id = it->data(0, Qt::UserRole).toString().toStdString();
+        if (id.empty()) return;
+        bool locked = false;
+        bool isTop = false;
+        if (const Assembly* a = ctl_->project().assembly(id)) { locked = a->locked; isTop = true; }
+        for (const auto& o : ctl_->project().imported) if (o.id == id) { locked = o.locked; isTop = true; }
+        QMenu m(this);
+        m.addAction("Фокус", view_, &OcctView::focusSelection);
+        if (isTop) {
+            m.addAction(locked ? "Разблокировать" : "Заблокировать", this, [this, id, locked] { ctl_->setLocked(id, !locked); });
+            m.addAction("Переименовать…", this, [this, id, it] {
+                bool ok = false;
+                const QString n = QInputDialog::getText(this, "Переименовать", "Название:", QLineEdit::Normal, it->text(0), &ok);
+                if (ok && !n.trimmed().isEmpty()) ctl_->rename(id, n.trimmed().toStdString());
+            });
+            m.addAction("Удалить", this, [this, id] { ctl_->removeObject(id); });
+        }
+        m.exec(tree_->viewport()->mapToGlobal(p));
+    });
+
+    // Справа: контекстные свойства
+    auto* right = new QDockWidget("Свойства", this);
+    right->setObjectName("dockProps");
+    props_ = new PropertyPanel(ctl_);
+    right->setWidget(props_);
+    right->setMinimumWidth(340);
+    addDockWidget(Qt::RightDockWidgetArea, right);
+
+    // Справа (вкладкой): библиотека материалов, кромок и правил
+    auto* lib = new QDockWidget("Библиотека и правила", this);
+    lib->setObjectName("dockLibrary");
+    auto* tabs = new QTabWidget;
+    matTable_ = new QTableWidget;
+    edgeTable_ = new QTableWidget;
+    ruleTable_ = new QTableWidget;
+    tabs->addTab(matTable_, "Материалы");
+    tabs->addTab(edgeTable_, "Кромка");
+    tabs->addTab(ruleTable_, "Правила");
+    lib->setWidget(tabs);
+    addDockWidget(Qt::RightDockWidgetArea, lib);
+    tabifyDockWidget(right, lib);
+    right->raise();
+
+    connect(matTable_, &QTableWidget::cellChanged, this, [this](int r, int c) {
+        if (updating_) return;
+        const auto& mats = ctl_->project().materials;
+        if (r < 0 || r >= int(mats.size())) return;
+        Material m = mats[r];
+        const QString t = matTable_->item(r, c)->text();
+        bool ok = true;
+        auto d = [&](double& v) { double x = QString(t).replace(',', '.').toDouble(&ok); if (ok) v = x; };
+        switch (c) {
+            case 0: m.name = t.toStdString(); break;
+            case 2: d(m.thickness); break;
+            case 3: if (QColor(t).isValid()) m.color = QColor(t).name().toStdString(); break;
+            case 4: d(m.roughness); break;
+            case 5: m.hasGrain = matTable_->item(r, c)->checkState() == Qt::Checked; break;
+            case 6: d(m.pricePerM2); break;
+            case 7: d(m.sheetLength); break;
+            case 8: d(m.sheetWidth); break;
+            default: return;
+        }
+        QTimer::singleShot(0, this, [this, m] { ctl_->setMaterial(m); });
+    });
+    connect(edgeTable_, &QTableWidget::cellChanged, this, [this](int r, int c) {
+        if (updating_) return;
+        const auto& es = ctl_->project().edges;
+        if (r < 0 || r >= int(es.size())) return;
+        EdgeBand e = es[r];
+        QString t = edgeTable_->item(r, c)->text();
+        const double v = t.replace(',', '.').toDouble();
+        switch (c) {
+            case 0: e.name = edgeTable_->item(r, c)->text().toStdString(); break;
+            case 1: e.thickness = v; break;
+            case 2: e.width = v; break;
+            case 3: e.pricePerM = v; break;
+            default: return;
+        }
+        QTimer::singleShot(0, this, [this, e] { ctl_->setEdge(e); });
+    });
+    connect(ruleTable_, &QTableWidget::cellChanged, this, [this](int r, int c) {
+        if (updating_ || c != 2) return;
+        const std::string key = ruleTable_->item(r, 1)->text().toStdString();
+        bool ok = false;
+        const double v = ruleTable_->item(r, 2)->text().replace(',', '.').toDouble(&ok);
+        if (!ok) { rebuildLibrary(); return; }
+        QTimer::singleShot(0, this, [this, key, v] { ctl_->setRule(key, v); });
+    });
+
+    // Снизу: журнал проверок и история изменений
+    auto* bottom = new QDockWidget("Журнал", this);
+    bottom->setObjectName("dockJournal");
+    auto* btabs = new QTabWidget;
+    journal_ = new QTreeWidget;
+    journal_->setHeaderLabels({"Тип", "Сообщение", "Объект"});
+    journal_->setRootIsDecorated(false);
+    journal_->header()->setSectionResizeMode(1, QHeaderView::Stretch);
+    changes_ = new QTreeWidget;
+    changes_->setHeaderLabels({"Время", "Изменение"});
+    changes_->setRootIsDecorated(false);
+    changes_->header()->setSectionResizeMode(1, QHeaderView::Stretch);
+    btabs->addTab(journal_, "Проверки и предупреждения");
+    btabs->addTab(changes_, "История изменений");
+    bottom->setWidget(btabs);
+    addDockWidget(Qt::BottomDockWidgetArea, bottom);
+    connect(journal_, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem* it) {
+        const QString id = it->data(0, Qt::UserRole).toString();
+        if (id.isEmpty()) return;
+        selectId(id, false);
+        view_->selectObject(id.toStdString());
+        view_->focusSelection();
+    });
+}
+
+void MainWindow::buildActions() {
+    auto* st = style();
+    auto act = [this](QMenu* m, const QString& text, const QKeySequence& ks, auto slot, const QString& tip = {}) {
+        QAction* a = m->addAction(text);
+        if (!ks.isEmpty()) a->setShortcut(ks);
+        if (!tip.isEmpty()) { a->setToolTip(tip); a->setStatusTip(tip); }
+        connect(a, &QAction::triggered, this, slot);
+        return a;
+    };
+
+    // Файл
+    QMenu* file = menuBar()->addMenu("&Файл");
+    QAction* aNew = act(file, "Новый проект", QKeySequence::New, [this] { newProject(); });
+    aNew->setIcon(st->standardIcon(QStyle::SP_FileIcon));
+    QAction* aOpen = act(file, "Открыть…", QKeySequence::Open, [this] { openDialog(); });
+    aOpen->setIcon(st->standardIcon(QStyle::SP_DialogOpenButton));
+    recentMenu_ = file->addMenu("Последние проекты");
+    QAction* aSave = act(file, "Сохранить", QKeySequence::Save, [this] { saveProjectFile(); });
+    aSave->setIcon(st->standardIcon(QStyle::SP_DialogSaveButton));
+    act(file, "Сохранить как…", QKeySequence::SaveAs, [this] { saveProjectAs(); });
+    file->addSeparator();
+    act(file, "Импорт геометрии (STEP, IGES, STL, OBJ, glTF)…", QKeySequence("Ctrl+I"), [this] { importGeometry(); },
+        "Импорт справочной геометрии: техника, мойка, интерьер");
+    file->addSeparator();
+    act(file, "Выход", QKeySequence::Quit, [this] { close(); });
+    auto refreshRecent = [this] {
+        recentMenu_->clear();
+        for (const QString& p : QSettings().value("recent").toStringList())
+            recentMenu_->addAction(p, this, [this, p] { if (maybeSave()) openFile(p); });
+        recentMenu_->setEnabled(!recentMenu_->isEmpty());
+    };
+    connect(recentMenu_, &QMenu::aboutToShow, this, refreshRecent);
+    refreshRecent();
+
+    // Правка
+    QMenu* edit = menuBar()->addMenu("&Правка");
+    actUndo_ = act(edit, "Отменить", QKeySequence::Undo, [this] { ctl_->undo(); });
+    actUndo_->setIcon(st->standardIcon(QStyle::SP_ArrowBack));
+    actRedo_ = act(edit, "Повторить", QKeySequence::Redo, [this] { ctl_->redo(); });
+    actRedo_->setIcon(st->standardIcon(QStyle::SP_ArrowForward));
+    edit->addSeparator();
+    QAction* aDel = act(edit, "Удалить выбранное изделие", QKeySequence::Delete, [this] {
+        if (selected_.isEmpty()) return;
+        Id id = selected_.toStdString();
+        if (const Part* p = ctl_->findPart(id)) id = p->assemblyId;
+        ctl_->removeObject(id);
+    });
+    aDel->setIcon(st->standardIcon(QStyle::SP_TrashIcon));
+
+    // Инструменты
+    QMenu* tools = menuBar()->addMenu("&Инструменты");
+    QAction* aCab = act(tools, "Добавить шкаф", QKeySequence("Ctrl+Shift+N"), [this] {
+        const Id id = ctl_->addCabinet();
+        selectId(Q(id), false);
+        view_->selectObject(id);
+    }, "Корпусный шкаф по правилам (параметрический)");
+    aCab->setIcon(st->standardIcon(QStyle::SP_FileDialogNewFolder));
+    act(tools, "Проверить проект", QKeySequence("F7"), [this] { runChecks(); },
+        "Пересечения, зазоры, открывание, присадка, ограничения станка, полнота данных");
+    actShowOps_ = act(tools, "Показывать присадку (тела с отверстиями)", QKeySequence("Ctrl+H"), [this] {
+        ctl_->setShowOperations(actShowOps_->isChecked());
+    }, "Точные тела с отверстиями и пазами (булевы операции OCCT) — медленнее");
+    actShowOps_->setCheckable(true);
+    tools->addSeparator();
+    act(tools, "Поиск команд…", QKeySequence("Ctrl+K"), [this] {
+        CommandPalette p(findChildren<QAction*>(), this);
+        p.move(geometry().center() - QPoint(260, 260));
+        p.exec();
+    });
+
+    // Материалы, фурнитура, чертежи
+    QMenu* mats = menuBar()->addMenu("&Материалы");
+    act(mats, "Библиотека материалов и правил", QKeySequence("F8"), [this] {
+        if (auto* d = findChild<QDockWidget*>("dockLibrary")) { d->show(); d->raise(); }
+    });
+    act(mats, "Добавить материал", QKeySequence(), [this] {
+        Material m;
+        m.id = newId();
+        m.name = "Новый материал";
+        ctl_->setMaterial(m);
+    });
+    act(mats, "Добавить кромку", QKeySequence(), [this] {
+        EdgeBand e;
+        e.id = newId();
+        e.name = "Новая кромка";
+        ctl_->setEdge(e);
+    });
+    QMenu* hw = menuBar()->addMenu("Ф&урнитура");
+    act(hw, "Ведомость фурнитуры (CSV)…", QKeySequence(), [this] { exportHardware(); });
+    QMenu* drw = menuBar()->addMenu("&Чертежи");
+    QAction* drwInfo = drw->addAction("Чертежи и деталировка — этап «Производство» (модуль 16)");
+    drwInfo->setEnabled(false);
+    act(drw, "Спецификация деталей (CSV)…", QKeySequence("Ctrl+E"), [this] { exportSpecification(); });
+
+    // Рендер
+    QMenu* rnd = menuBar()->addMenu("&Рендер");
+    modeGroup_ = new QActionGroup(this);
+    act2D_ = act(rnd, "Режим 2D — план", QKeySequence("Ctrl+1"), [this] { setMode(WorkMode::Plan2D); });
+    act3D_ = act(rnd, "Режим 3D — конструирование", QKeySequence("Ctrl+2"), [this] { setMode(WorkMode::Model3D); });
+    actRender_ = act(rnd, "Режим Render — материалы, свет, камеры", QKeySequence("Ctrl+3"), [this] { setMode(WorkMode::Render); });
+    for (QAction* a : {act2D_, act3D_, actRender_}) { a->setCheckable(true); modeGroup_->addAction(a); }
+    act3D_->setChecked(true);
+    rnd->addSeparator();
+    act(rnd, "Сохранить изображение…", QKeySequence("Ctrl+Shift+R"), [this] { exportImage(); });
+    act(rnd, "Сохранить ракурс камеры…", QKeySequence("Ctrl+Shift+C"), [this] { saveCamera(); });
+    camerasMenu_ = rnd->addMenu("Камеры");
+    connect(camerasMenu_, &QMenu::aboutToShow, this, [this] {
+        camerasMenu_->clear();
+        const auto& cams = ctl_->project().cameras;
+        for (size_t i = 0; i < cams.size(); ++i)
+            camerasMenu_->addAction(Q(cams[i].name), this, [this, i] { view_->applyCamera(ctl_->project().cameras[i]); });
+        if (cams.empty()) camerasMenu_->addAction("нет сохранённых камер")->setEnabled(false);
+    });
+
+    // Экспорт
+    QMenu* exp = menuBar()->addMenu("&Экспорт");
+    for (ExportFormat f : {ExportFormat::STEP, ExportFormat::IGES, ExportFormat::STL, ExportFormat::OBJ, ExportFormat::GLTF,
+                           ExportFormat::GLB, ExportFormat::BREP})
+        act(exp, QString("Геометрия %1…").arg(exportFormatName(f)), QKeySequence(), [this, f] { exportGeometry(f); });
+    exp->addSeparator();
+    act(exp, "Спецификация деталей (CSV)…", QKeySequence(), [this] { exportSpecification(); });
+    act(exp, "Ведомость фурнитуры (CSV)…", QKeySequence(), [this] { exportHardware(); });
+    act(exp, "Изображение (PNG, JPG, TIFF)…", QKeySequence(), [this] { exportImage(); });
+
+    // Вид
+    QMenu* vw = menuBar()->addMenu("&Вид");
+    act(vw, "Показать всё", QKeySequence("F"), [this] { view_->fitAll(); });
+    act(vw, "Фокус на выбранном", QKeySequence("Shift+F"), [this] { view_->focusSelection(); });
+    QMenu* std = vw->addMenu("Стандартные виды");
+    struct V { const char* n; V3d_TypeOfOrientation o; const char* k; };
+    for (const V& v : {V{"Спереди", V3d_Yneg, "Ctrl+Alt+1"}, V{"Сзади", V3d_Ypos, "Ctrl+Alt+2"}, V{"Слева", V3d_Xneg, "Ctrl+Alt+3"},
+                       V{"Справа", V3d_Xpos, "Ctrl+Alt+4"}, V{"Сверху", V3d_Zpos, "Ctrl+Alt+5"},
+                       V{"Изометрия", V3d_XposYnegZpos, "Ctrl+Alt+0"}})
+        act(std, v.n, QKeySequence(v.k), [this, o = v.o] { view_->setStandardView(o); });
+    QAction* persp = act(vw, "Перспектива", QKeySequence("P"), [this] {});
+    persp->setCheckable(true);
+    connect(persp, &QAction::toggled, view_, &OcctView::setPerspective);
+    vw->addSeparator();
+    actDark_ = act(vw, "Тёмная тема", QKeySequence("Ctrl+Shift+T"), [this] {
+        const bool d = actDark_->isChecked();
+        applyTheme(*qApp, d);
+        view_->setDarkBackground(d);
+        QSettings().setValue("ui/dark", d);
+    });
+    actDark_->setCheckable(true);
+    actDark_->setChecked(QSettings().value("ui/dark", false).toBool());
+    view_->setDarkBackground(actDark_->isChecked());
+    QMenu* panels = vw->addMenu("Панели");
+    for (QDockWidget* d : findChildren<QDockWidget*>()) panels->addAction(d->toggleViewAction());
+    act(vw, "Сохранить рабочее пространство", QKeySequence(), [this] {
+        QSettings().setValue("ui/workspace", saveState());
+        statusBar()->showMessage("Рабочее пространство сохранено", 3000);
+    });
+    act(vw, "Загрузить рабочее пространство", QKeySequence(), [this] {
+        restoreState(QSettings().value("ui/workspace").toByteArray());
+    });
+
+    // Справка
+    QMenu* help = menuBar()->addMenu("Сп&равка");
+    act(help, "Замер производительности просмотра", QKeySequence(), [this] { showPerformance(); });
+    act(help, "О программе", QKeySequence(), [this] { showAbout(); });
+
+    // Панель инструментов
+    QToolBar* tb = addToolBar("Основные");
+    tb->setObjectName("tbMain");
+    tb->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    tb->addAction(aNew);
+    tb->addAction(aOpen);
+    tb->addAction(aSave);
+    tb->addSeparator();
+    tb->addAction(actUndo_);
+    tb->addAction(actRedo_);
+    tb->addSeparator();
+    tb->addAction(aCab);
+    tb->addSeparator();
+    for (QAction* a : {act2D_, act3D_, actRender_}) tb->addAction(a);
+    act2D_->setIconText("2D");
+    act3D_->setIconText("3D");
+    actRender_->setIconText("Render");
+
+    renderBar_ = addToolBar("Рендер");
+    renderBar_->setObjectName("tbRender");
+    renderBar_->addWidget(new QLabel(" Качество: "));
+    qualityBox_ = new QComboBox;
+    qualityBox_->addItems({"Черновой", "Стандартный (PBR, тени)", "Высокий (трассировка лучей)", "Максимальный (трассировка путей)"});
+    qualityBox_->setCurrentIndex(1);
+    renderBar_->addWidget(qualityBox_);
+    renderBar_->addWidget(new QLabel("  Экспозиция: "));
+    exposureBox_ = new QDoubleSpinBox;
+    exposureBox_->setRange(-5, 5);
+    exposureBox_->setSingleStep(0.25);
+    exposureBox_->setSuffix(" EV");
+    renderBar_->addWidget(exposureBox_);
+    auto* shadows = new QCheckBox("Тени");
+    shadows->setChecked(true);
+    renderBar_->addWidget(shadows);
+    renderBar_->addAction("Изображение…", this, [this] { exportImage(); });
+    connect(qualityBox_, &QComboBox::currentIndexChanged, view_, &OcctView::setRenderQuality);
+    connect(exposureBox_, &QDoubleSpinBox::valueChanged, view_, &OcctView::setExposure);
+    connect(shadows, &QCheckBox::toggled, view_, &OcctView::setShadows);
+    view_->setRenderQuality(1);
+}
+
+void MainWindow::buildStatusBar() {
+    coordLabel_ = new QLabel("X —   Y —");
+    coordLabel_->setMinimumWidth(220);
+    auto* units = new QLabel("Единицы: мм");
+    stateLabel_ = new QLabel;
+    diagLabel_ = new QLabel;
+    diagLabel_->setTextFormat(Qt::RichText);
+    docsLabel_ = new QLabel;
+    docsLabel_->setStyleSheet("color: #c77700");
+    docsLabel_->hide();
+    statusBar()->addPermanentWidget(docsLabel_);
+    statusBar()->addPermanentWidget(diagLabel_);
+    statusBar()->addPermanentWidget(stateLabel_);
+    statusBar()->addPermanentWidget(units);
+    statusBar()->addPermanentWidget(coordLabel_);
+}
+
+void MainWindow::setMode(WorkMode m) {
+    view_->setWorkMode(m);
+    renderBar_->setVisible(m == WorkMode::Render);
+    act2D_->setChecked(m == WorkMode::Plan2D);
+    act3D_->setChecked(m == WorkMode::Model3D);
+    actRender_->setChecked(m == WorkMode::Render);
+    static const char* names[] = {"2D — план (ЛКМ — сдвиг, колесо — масштаб)", "3D — конструирование (ЛКМ — вращение, СКМ — сдвиг)",
+                                  "Render — материалы, свет, камеры"};
+    statusBar()->showMessage(QString("Режим ") + names[int(m)], 4000);
+}
+
+// ---------- дерево, журнал, библиотека ----------
+
+void MainWindow::rebuildTree() {
+    updating_ = true;
+    tree_->clear();
+    const Project& prj = ctl_->project();
+    auto* root = new QTreeWidgetItem(tree_, {Q(prj.info.name)});
+    root->setFont(0, [&] { QFont f = tree_->font(); f.setBold(true); return f; }());
+    auto* asms = new QTreeWidgetItem(root, {QString("Изделия (%1)").arg(prj.assemblies.size())});
+    for (const auto& a : prj.assemblies) {
+        const Parameter* W = a.params.find("W");
+        const Parameter* H = a.params.find("H");
+        const Parameter* D = a.params.find("D");
+        auto* ai = new QTreeWidgetItem(asms, {Q(a.name) + (a.locked ? "  🔒" : ""),
+                                             W && H && D ? QString("%1×%2×%3").arg(W->value).arg(H->value).arg(D->value) : QString()});
+        ai->setData(0, Qt::UserRole, Q(a.id));
+        ai->setFlags(ai->flags() | Qt::ItemIsUserCheckable);
+        ai->setCheckState(0, a.visible ? Qt::Checked : Qt::Unchecked);
+        if (const GeneratedAssembly* g = ctl_->generatedFor(a.id)) {
+            std::map<int, QTreeWidgetItem*> groups;
+            for (const auto& p : g->parts) {
+                QTreeWidgetItem*& grp = groups[int(p.role)];
+                if (!grp) grp = new QTreeWidgetItem(ai, {roleName(p.role)});
+                auto* pi = new QTreeWidgetItem(grp, {Q(p.name), QString("%1×%2×%3").arg(p.length, 0, 'f', 0).arg(p.width, 0, 'f', 0).arg(p.thickness, 0, 'f', 0)});
+                pi->setData(0, Qt::UserRole, Q(p.id));
+            }
+            for (auto& [r, grp] : groups) grp->setText(1, QString("%1 шт").arg(grp->childCount()));
+        }
+    }
+    auto* imp = new QTreeWidgetItem(root, {QString("Импорт (%1)").arg(prj.imported.size())});
+    for (const auto& o : prj.imported) {
+        auto* it = new QTreeWidgetItem(imp, {Q(o.name) + (o.locked ? "  🔒" : "")});
+        it->setData(0, Qt::UserRole, Q(o.id));
+        it->setFlags(it->flags() | Qt::ItemIsUserCheckable);
+        it->setCheckState(0, o.visible ? Qt::Checked : Qt::Unchecked);
+    }
+    auto* cams = new QTreeWidgetItem(root, {QString("Камеры (%1)").arg(prj.cameras.size())});
+    for (size_t i = 0; i < prj.cameras.size(); ++i) {
+        auto* it = new QTreeWidgetItem(cams, {Q(prj.cameras[i].name)});
+        it->setData(0, Qt::UserRole + 1, int(i + 1));
+        it->setToolTip(0, "Двойной щелчок — применить ракурс");
+    }
+    root->setExpanded(true);
+    asms->setExpanded(true);
+    imp->setExpanded(true);
+    if (!search_->text().isEmpty()) applyFilter(search_->text());
+    // восстановить выделение
+    if (!selected_.isEmpty()) {
+        QTreeWidgetItemIterator it(tree_);
+        for (; *it; ++it)
+            if ((*it)->data(0, Qt::UserRole).toString() == selected_) {
+                (*it)->setSelected(true);
+                tree_->scrollToItem(*it);
+                break;
+            }
+    }
+    updating_ = false;
+}
+
+void MainWindow::applyFilter(const QString& text) {
+    const QString t = text.trimmed().toLower();
+    std::function<bool(QTreeWidgetItem*)> walk = [&](QTreeWidgetItem* it) {
+        bool any = t.isEmpty() || it->text(0).toLower().contains(t) || it->text(1).toLower().contains(t);
+        bool child = false;
+        for (int i = 0; i < it->childCount(); ++i) child = walk(it->child(i)) || child;
+        const bool show = any || child;
+        it->setHidden(!show);
+        if (!t.isEmpty() && child) it->setExpanded(true);
+        return show;
+    };
+    for (int i = 0; i < tree_->topLevelItemCount(); ++i) walk(tree_->topLevelItem(i));
+}
+
+void MainWindow::rebuildJournal() {
+    journal_->clear();
+    const Diagnostics& d = ctl_->diagnostics();
+    auto nameOf = [this](const Id& id) -> QString {
+        if (id.empty()) return {};
+        if (const Assembly* a = ctl_->project().assembly(id)) return Q(a->name);
+        if (const Part* p = ctl_->findPart(id)) return Q(p->name);
+        for (const auto& o : ctl_->project().imported) if (o.id == id) return Q(o.name);
+        return {};
+    };
+    for (const auto& x : d.items) {
+        auto* it = new QTreeWidgetItem(journal_, {severityName(x.severity), Q(x.message), nameOf(x.objectId)});
+        it->setData(0, Qt::UserRole, Q(x.objectId));
+        it->setToolTip(1, Q(x.message) + "\nКод: " + Q(x.code));
+        const QColor c = x.severity == Severity::Error ? QColor(210, 50, 50) : x.severity == Severity::Warning ? QColor(200, 130, 0) : QColor(80, 130, 200);
+        it->setForeground(0, c);
+    }
+    for (const auto& n : ctl_->lastNotes()) {
+        auto* it = new QTreeWidgetItem(journal_, {"Пересчёт", Q(n), {}});
+        it->setForeground(0, QColor(80, 130, 200));
+    }
+    const int e = d.count(Severity::Error), w = d.count(Severity::Warning);
+    diagLabel_->setText(e ? QString("<span style='color:#d23232'>● Ошибок: %1</span>  Предупр.: %2").arg(e).arg(w)
+                          : w ? QString("<span style='color:#c88200'>● Предупреждений: %1</span>").arg(w)
+                              : QString("<span style='color:#2a9d4b'>● Проверки пройдены</span>"));
+}
+
+void MainWindow::rebuildLibrary() {
+    updating_ = true;
+    const Project& prj = ctl_->project();
+    matTable_->clear();
+    matTable_->setColumnCount(9);
+    matTable_->setHorizontalHeaderLabels({"Название", "Тип", "Толщина", "Цвет", "Шерох.", "Текстура", "Цена/м²", "Лист Д", "Лист Ш"});
+    matTable_->setRowCount(int(prj.materials.size()));
+    for (int r = 0; r < int(prj.materials.size()); ++r) {
+        const Material& m = prj.materials[r];
+        auto ro = [](QTableWidgetItem* i) { i->setFlags(i->flags() & ~Qt::ItemIsEditable); return i; };
+        matTable_->setItem(r, 0, new QTableWidgetItem(Q(m.name)));
+        matTable_->setItem(r, 1, ro(new QTableWidgetItem(materialKindName(m.kind))));
+        matTable_->setItem(r, 2, new QTableWidgetItem(num(m.thickness)));
+        auto* col = new QTableWidgetItem(Q(m.color));
+        col->setBackground(QColor(Q(m.color)));
+        col->setForeground(QColor(Q(m.color)).lightness() > 128 ? Qt::black : Qt::white);
+        matTable_->setItem(r, 3, col);
+        matTable_->setItem(r, 4, new QTableWidgetItem(QString::number(m.roughness, 'f', 2)));
+        auto* gr = new QTableWidgetItem;
+        gr->setFlags(Qt::ItemIsEnabled | Qt::ItemIsUserCheckable);
+        gr->setCheckState(m.hasGrain ? Qt::Checked : Qt::Unchecked);
+        matTable_->setItem(r, 5, gr);
+        matTable_->setItem(r, 6, new QTableWidgetItem(num(m.pricePerM2)));
+        matTable_->setItem(r, 7, new QTableWidgetItem(num(m.sheetLength)));
+        matTable_->setItem(r, 8, new QTableWidgetItem(num(m.sheetWidth)));
+    }
+    matTable_->resizeColumnsToContents();
+
+    edgeTable_->clear();
+    edgeTable_->setColumnCount(4);
+    edgeTable_->setHorizontalHeaderLabels({"Название", "Толщина", "Ширина", "Цена/м"});
+    edgeTable_->setRowCount(int(prj.edges.size()));
+    for (int r = 0; r < int(prj.edges.size()); ++r) {
+        const EdgeBand& e = prj.edges[r];
+        edgeTable_->setItem(r, 0, new QTableWidgetItem(Q(e.name)));
+        edgeTable_->setItem(r, 1, new QTableWidgetItem(num(e.thickness)));
+        edgeTable_->setItem(r, 2, new QTableWidgetItem(num(e.width)));
+        edgeTable_->setItem(r, 3, new QTableWidgetItem(num(e.pricePerM)));
+    }
+    edgeTable_->resizeColumnsToContents();
+
+    ruleTable_->clear();
+    ruleTable_->setColumnCount(5);
+    ruleTable_->setHorizontalHeaderLabels({"Группа", "Правило", "Значение", "Ед.", "Описание"});
+    std::vector<std::pair<std::string, Rule>> rules(prj.rules.begin(), prj.rules.end());
+    std::stable_sort(rules.begin(), rules.end(), [](const auto& a, const auto& b) { return a.second.group < b.second.group; });
+    ruleTable_->setRowCount(int(rules.size()));
+    for (int r = 0; r < int(rules.size()); ++r) {
+        auto ro = [](QTableWidgetItem* i) { i->setFlags(i->flags() & ~Qt::ItemIsEditable); return i; };
+        ruleTable_->setItem(r, 0, ro(new QTableWidgetItem(Q(rules[r].second.group))));
+        ruleTable_->setItem(r, 1, ro(new QTableWidgetItem(Q(rules[r].first))));
+        ruleTable_->setItem(r, 2, new QTableWidgetItem(QString::number(rules[r].second.value).replace('.', ',')));
+        ruleTable_->setItem(r, 3, ro(new QTableWidgetItem(Q(rules[r].second.unit))));
+        ruleTable_->setItem(r, 4, ro(new QTableWidgetItem(Q(rules[r].second.description))));
+    }
+    ruleTable_->resizeColumnsToContents();
+    ruleTable_->horizontalHeader()->setStretchLastSection(true);
+    updating_ = false;
+}
+
+void MainWindow::selectId(const QString& id, bool fromView) {
+    selected_ = id;
+    props_->showObject(id);
+    if (fromView) {
+        updating_ = true;
+        tree_->clearSelection();
+        QTreeWidgetItemIterator it(tree_);
+        for (; *it; ++it)
+            if (!id.isEmpty() && (*it)->data(0, Qt::UserRole).toString() == id) {
+                (*it)->setSelected(true);
+                tree_->scrollToItem(*it);
+                break;
+            }
+        updating_ = false;
+    }
+}
+
+void MainWindow::updateTitle() {
+    const QString name = ctl_->filePath().isEmpty() ? Q(ctl_->project().info.name) : QFileInfo(ctl_->filePath()).fileName();
+    setWindowTitle(name + (ctl_->isModified() ? " *" : "") + " — Furni3D");
+}
+
+void MainWindow::updateUndoActions() {
+    actUndo_->setEnabled(ctl_->history().canUndo());
+    actRedo_->setEnabled(ctl_->history().canRedo());
+    actUndo_->setToolTip(ctl_->history().canUndo() ? "Отменить: " + Q(ctl_->history().undoLabel()) : "Отменить");
+    actRedo_->setToolTip(ctl_->history().canRedo() ? "Повторить: " + Q(ctl_->history().redoLabel()) : "Повторить");
+}
+
+// ---------- файлы ----------
+
+bool MainWindow::maybeSave() {
+    if (!ctl_->isModified()) return true;
+    auto r = QMessageBox::question(this, "Несохранённые изменения", "Сохранить изменения в проекте?",
+                                   QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
+    if (r == QMessageBox::Cancel) return false;
+    if (r == QMessageBox::Save) return saveProjectFile();
+    return true;
+}
+
+void MainWindow::newProject() {
+    if (!maybeSave()) return;
+    selected_.clear();
+    changes_->clear();
+    firstShapes_ = true;
+    ctl_->newProject(true);
+    updateTitle();
+}
+
+void MainWindow::openDialog() {
+    if (!maybeSave()) return;
+    const QString p = QFileDialog::getOpenFileName(this, "Открыть проект", QSettings().value("lastDir").toString(),
+                                                   QString("Проект Furni3D (*.%1)").arg(kFileSuffix));
+    if (!p.isEmpty()) openFile(p);
+}
+
+bool MainWindow::openFile(const QString& path0) {
+    QString path = path0;
+    const QString as = path + ".autosave";
+    if (QFileInfo::exists(as) && QFileInfo(as).lastModified() > QFileInfo(path).lastModified()) {
+        if (QMessageBox::question(this, "Автосохранение",
+                                  "Есть автосохранение новее файла (вероятно, после сбоя). Открыть автосохранение?") == QMessageBox::Yes)
+            path = as;
+    }
+    Diagnostics d;
+    QString err;
+    selected_.clear();
+    firstShapes_ = true;
+    if (!ctl_->open(path, d, &err)) {
+        QStringList msgs;
+        for (const auto& x : d.items) msgs << Q(x.message);
+        QMessageBox::critical(this, "Открытие проекта", "Не удалось открыть проект.\n" + err + "\n" + msgs.join("\n"));
+        return false;
+    }
+    if (path != path0) {
+        ctl_->setFilePath(path0);
+        QFile::remove(as);
+    }
+    if (!d.items.empty()) {
+        QStringList msgs;
+        for (const auto& x : d.items) msgs << QString(severityName(x.severity)) + ": " + Q(x.message);
+        QMessageBox::warning(this, "Проверка целостности", msgs.join("\n"));
+    }
+    changes_->clear();
+    addRecent(path0);
+    QSettings().setValue("lastDir", QFileInfo(path0).absolutePath());
+    updateTitle();
+    return true;
+}
+
+bool MainWindow::saveProjectFile() {
+    if (ctl_->filePath().isEmpty()) return saveProjectAs();
+    QString err;
+    if (!ctl_->save(ctl_->filePath(), &err)) {
+        QMessageBox::critical(this, "Сохранение", "Не удалось сохранить: " + err);
+        return false;
+    }
+    QFile::remove(ctl_->filePath() + ".autosave");
+    QFile::remove(autosavePath());
+    statusBar()->showMessage("Сохранено: " + ctl_->filePath(), 4000);
+    updateTitle();
+    return true;
+}
+
+bool MainWindow::saveProjectAs() {
+    QString p = QFileDialog::getSaveFileName(this, "Сохранить проект",
+                                             QSettings().value("lastDir").toString() + "/" + Q(ctl_->project().info.name) + "." + kFileSuffix,
+                                             QString("Проект Furni3D (*.%1)").arg(kFileSuffix));
+    if (p.isEmpty()) return false;
+    if (!p.endsWith(QString(".") + kFileSuffix)) p += QString(".") + kFileSuffix;
+    QString err;
+    if (!ctl_->save(p, &err)) {
+        QMessageBox::critical(this, "Сохранение", "Не удалось сохранить: " + err);
+        return false;
+    }
+    addRecent(p);
+    QSettings().setValue("lastDir", QFileInfo(p).absolutePath());
+    QFile::remove(autosavePath());
+    updateTitle();
+    return true;
+}
+
+void MainWindow::addRecent(const QString& path) {
+    QSettings s;
+    QStringList r = s.value("recent").toStringList();
+    r.removeAll(path);
+    r.prepend(path);
+    while (r.size() > 10) r.removeLast();
+    s.setValue("recent", r);
+}
+
+QString MainWindow::autosavePath() const {
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    QDir().mkpath(dir);
+    return dir + "/untitled.furni3d.autosave";
+}
+
+void MainWindow::autosave() {
+    if (!ctl_->isModified()) return;
+    const QString p = ctl_->filePath().isEmpty() ? autosavePath() : ctl_->filePath() + ".autosave";
+    if (ctl_->writeAutosave(p)) statusBar()->showMessage("Автосохранение: " + QTime::currentTime().toString("HH:mm"), 3000);
+}
+
+void MainWindow::closeEvent(QCloseEvent* e) {
+    if (!maybeSave()) { e->ignore(); return; }
+    QSettings s;
+    s.setValue("ui/geometry", saveGeometry());
+    s.setValue("ui/state", saveState());
+    if (!ctl_->filePath().isEmpty()) QFile::remove(ctl_->filePath() + ".autosave");
+    QFile::remove(autosavePath());
+    e->accept();
+}
+
+// ---------- импорт / экспорт ----------
+
+void MainWindow::importGeometry() {
+    const QString p = QFileDialog::getOpenFileName(this, "Импорт геометрии", QSettings().value("lastDir").toString(),
+                                                   "Геометрия (*.step *.stp *.iges *.igs *.stl *.obj *.gltf *.glb *.brep);;Все файлы (*)");
+    if (p.isEmpty()) return;
+    ImportedObject o;
+    Diagnostics d;
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const bool ok = importFile(p.toStdString(), o, d);
+    QApplication::restoreOverrideCursor();
+    QStringList msgs;
+    for (const auto& x : d.items) msgs << QString(severityName(x.severity)) + ": " + Q(x.message);
+    if (!ok) {
+        QMessageBox::critical(this, "Импорт", "Не удалось импортировать файл.\n" + msgs.join("\n"));
+        return;
+    }
+    if (!msgs.isEmpty()) QMessageBox::information(this, "Импорт: проверка единиц и масштаба", msgs.join("\n"));
+    ctl_->addImported(o);
+    selectId(Q(o.id), false);
+}
+
+void MainWindow::exportGeometry(ExportFormat f) {
+    if (ctl_->diagnostics().hasErrors() &&
+        QMessageBox::question(this, "Экспорт", "В проекте есть ошибки проверок. Экспортировать всё равно?") != QMessageBox::Yes)
+        return;
+    const QString suffix = exportFormatSuffix(f);
+    QString p = QFileDialog::getSaveFileName(this, QString("Экспорт %1").arg(exportFormatName(f)),
+                                             QSettings().value("lastDir").toString() + "/" + Q(ctl_->project().info.name) + "." + suffix,
+                                             QString("%1 (*.%2)").arg(exportFormatName(f), suffix));
+    if (p.isEmpty()) return;
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    QElapsedTimer t;
+    t.start();
+    auto shapes = ctl_->productionShapes();
+    ExportResult r = exportScene(ctl_->project(), shapes, p.toStdString(), f);
+    QApplication::restoreOverrideCursor();
+    if (!r.ok) QMessageBox::critical(this, "Экспорт", Q(r.error));
+    else {
+        ctl_->markDocumentIssued(QString("Геометрия %1").arg(exportFormatName(f)));
+        statusBar()->showMessage(QString("Экспортировано %1 деталей за %2 с: %3").arg(r.parts).arg(t.elapsed() / 1000.0, 0, 'f', 1).arg(p), 8000);
+    }
+}
+
+static bool writeText(QWidget* parent, const QString& path, const QString& text) {
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly)) {
+        QMessageBox::critical(parent, "Запись файла", f.errorString());
+        return false;
+    }
+    f.write(text.toUtf8());
+    return true;
+}
+
+void MainWindow::exportSpecification() {
+    if (ctl_->diagnostics().count(Severity::Error) &&
+        QMessageBox::question(this, "Спецификация",
+                              "Проверка полноты данных нашла ошибки. Сформировать спецификацию всё равно?") != QMessageBox::Yes)
+        return;
+    const QString p = QFileDialog::getSaveFileName(this, "Спецификация деталей",
+                                                   QSettings().value("lastDir").toString() + "/Спецификация.csv", "CSV (*.csv)");
+    if (p.isEmpty()) return;
+    if (writeText(this, p, specificationCsv(ctl_->project(), ctl_->generated()))) {
+        ctl_->markDocumentIssued("Спецификация");
+        statusBar()->showMessage("Спецификация сохранена: " + p, 5000);
+    }
+}
+
+void MainWindow::exportHardware() {
+    const QString p = QFileDialog::getSaveFileName(this, "Ведомость фурнитуры",
+                                                   QSettings().value("lastDir").toString() + "/Фурнитура.csv", "CSV (*.csv)");
+    if (p.isEmpty()) return;
+    if (writeText(this, p, hardwareCsv(ctl_->project(), ctl_->generated()))) {
+        ctl_->markDocumentIssued("Ведомость фурнитуры");
+        statusBar()->showMessage("Ведомость фурнитуры сохранена: " + p, 5000);
+    }
+}
+
+void MainWindow::exportImage() {
+    QDialog dlg(this);
+    dlg.setWindowTitle("Сохранить изображение");
+    auto* f = new QFormLayout(&dlg);
+    auto* w = new QSpinBox;
+    auto* h = new QSpinBox;
+    w->setRange(64, 8192);
+    h->setRange(64, 8192);
+    w->setValue(ctl_->project().render.outWidth);
+    h->setValue(ctl_->project().render.outHeight);
+    f->addRow("Ширина, px:", w);
+    f->addRow("Высота, px:", h);
+    f->addRow(new QLabel("Качество — как выбрано на панели «Рендер».\nФорматы: PNG, JPG, TIFF (по расширению файла)."));
+    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    f->addRow(bb);
+    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted) return;
+    QString p = QFileDialog::getSaveFileName(this, "Сохранить изображение", QSettings().value("lastDir").toString() + "/Рендер.png",
+                                             "PNG (*.png);;JPEG (*.jpg *.jpeg);;TIFF (*.tif *.tiff)");
+    if (p.isEmpty()) return;
+    RenderSettings rs = ctl_->project().render;
+    rs.outWidth = w->value();
+    rs.outHeight = h->value();
+    rs.quality = qualityBox_->currentIndex();
+    rs.exposure = exposureBox_->value();
+    ctl_->setRenderSettings(rs);
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    QString err;
+    QImage img = view_->renderImage(w->value(), h->value(), &err);
+    QApplication::restoreOverrideCursor();
+    if (img.isNull() || !img.save(p, nullptr, 95)) {
+        QMessageBox::critical(this, "Изображение", err.isEmpty() ? "Не удалось сохранить изображение (формат не поддерживается?)" : err);
+        return;
+    }
+    statusBar()->showMessage("Изображение сохранено: " + p, 5000);
+}
+
+void MainWindow::saveCamera() {
+    bool ok = false;
+    const QString n = QInputDialog::getText(this, "Сохранить ракурс", "Название камеры:", QLineEdit::Normal,
+                                            QString("Камера %1").arg(ctl_->project().cameras.size() + 1), &ok);
+    if (!ok || n.trimmed().isEmpty()) return;
+    ctl_->addCamera(view_->currentCamera(n.trimmed().toStdString()));
+}
+
+void MainWindow::runChecks() {
+    if (auto* d = findChild<QDockWidget*>("dockJournal")) { d->show(); d->raise(); }
+    const Diagnostics& d = ctl_->diagnostics();
+    statusBar()->showMessage(QString("Проверка: ошибок %1, предупреждений %2").arg(d.count(Severity::Error)).arg(d.count(Severity::Warning)), 6000);
+}
+
+void MainWindow::showPerformance() {
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const double ms = view_->measureRedraw(60);
+    QApplication::restoreOverrideCursor();
+    size_t parts = 0;
+    for (const auto& g : ctl_->generated()) parts += g.parts.size();
+    QMessageBox::information(this, "Замер производительности просмотра",
+                             QString("Объектов в сцене: %1 (деталей %2)\nПерерисовка кадра: %3 мс (≈ %4 кадров/с)\n"
+                                     "Присадка в отображении: %5\n\n%6")
+                                 .arg(view_->displayedCount())
+                                 .arg(parts)
+                                 .arg(ms, 0, 'f', 2)
+                                 .arg(ms > 0 ? 1000.0 / ms : 0, 0, 'f', 0)
+                                 .arg(ctl_->showOperations() ? "включена" : "выключена (бруски)")
+                                 .arg(view_->glInfo()));
+}
+
+void MainWindow::runRenderTest(const QString& dir) {
+    QDir().mkpath(dir);
+    auto* t = new QTimer(this);
+    auto step = std::make_shared<int>(0);
+    connect(t, &QTimer::timeout, this, [this, t, step, dir] {
+        const int q = *step;
+        if (q == 0) { setMode(WorkMode::Model3D); view_->setStandardView(V3d_XposYnegZpos); }
+        if (q >= 1 && q <= 4) {
+            setMode(WorkMode::Render);
+            qualityBox_->setCurrentIndex(q - 1);
+        }
+        QElapsedTimer et;
+        et.start();
+        QString err;
+        if (q == 4) {  // накопление: 1 проход против 64
+            view_->setRenderPasses(1);
+            view_->renderImage(960, 600, &err).save(dir + "/render_q3_1pass.png");
+            view_->setRenderPasses(128);
+        }
+        const QImage img = view_->renderImage(960, 600, &err);
+        const QString name = q == 0 ? "model3d" : QString("render_q%1").arg(q - 1);
+        img.save(dir + "/" + name + ".png");
+        std::printf("%s: %s, %lld мс %s\n", name.toUtf8().constData(), img.isNull() ? "ОШИБКА" : "ok", et.elapsed(),
+                    err.toUtf8().constData());
+        std::fflush(stdout);
+        if (++*step > 4) {
+            t->stop();
+            std::printf("%s\nКадр 3D: %.2f мс\n", view_->glInfo().toUtf8().constData(), view_->measureRedraw(30));
+            qApp->exit(0);
+        }
+    });
+    QTimer::singleShot(4000, t, [t] { t->start(1500); });
+}
+
+void MainWindow::showAbout() {
+    QMessageBox::about(this, "О программе",
+                       QString("<b>Furni3D</b> 0.1.0 — технический прототип (этап 1 ТЗ FURNITURE CAD PRO)<br><br>"
+                               "Геометрическое ядро: Open CASCADE Technology %1<br>Интерфейс: Qt %2<br><br>"
+                               "Одна модель → пересчёт по правилам → проверки → тела OCCT → 3D, рендер, спецификация, экспорт.")
+                           .arg(OCC_VERSION_COMPLETE, qVersion()));
+}
+
+}  // namespace f3d

@@ -53,6 +53,7 @@ if(F3D_BUILD_APP)
     src/app/main.cpp
     src/app/MainWindow.cpp src/app/MainWindow.h
     src/app/OcctView.cpp src/app/OcctView.h
+    src/app/OffscreenWindow.cpp src/app/OffscreenWindow.h
     src/app/SceneController.cpp src/app/SceneController.h
     src/app/PropertyPanel.cpp src/app/PropertyPanel.h
     src/app/CommandPalette.cpp src/app/CommandPalette.h

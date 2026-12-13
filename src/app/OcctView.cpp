@@ -28,9 +28,9 @@
 #include <cmath>
 #include <cstdio>
 
+#include "OffscreenWindow.h"
+
 #ifdef _WIN32
-#include <windows.h>
-#include <WNT_WClass.hxx>
 #include <WNT_Window.hxx>
 #else
 #include <Xw_Window.hxx>
@@ -506,14 +506,8 @@ QImage OcctView::renderImage(int width, int height, QString* error) {
 // создаём скрытое окно нужного размера, рисуем в нём renderPasses_ кадров и
 // забираем накопленный буфер.
 QImage OcctView::renderAccumulated(int width, int height, QString* error) {
-#ifdef _WIN32
-    static Handle(WNT_WClass) cls = new WNT_WClass("Furni3DOffscreen", (Standard_Address)DefWindowProcW, CS_OWNDC);
-    Handle(WNT_Window) wnd = new WNT_Window("Furni3D", cls, WS_POPUP, 0, 0, width, height, Quantity_NOC_BLACK);
-#else
     Handle(OpenGl_GraphicDriver) drv = Handle(OpenGl_GraphicDriver)::DownCast(viewer_->Driver());
-    Handle(Xw_Window) wnd = new Xw_Window(drv->GetDisplayConnection(), "Furni3D", 0, 0, width, height);
-#endif
-    wnd->SetVirtual(true);
+    Handle(Aspect_Window) wnd = createOffscreenWindow(drv->GetDisplayConnection(), width, height);
     Handle(V3d_View) off = viewer_->CreateView();
     off->SetWindow(wnd);
     off->SetImmediateUpdate(false);

@@ -4,6 +4,7 @@
 #include <Aspect_DisplayConnection.hxx>
 #include <Aspect_ScrollDelta.hxx>
 #include <BRepBndLib.hxx>
+#include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <Bnd_Box.hxx>
 #include <Graphic3d_BSDF.hxx>
@@ -630,7 +631,94 @@ void OcctView::cancelDrag() {
     if (dragging_) applyDragPreview(0, 0);
     dragging_ = dragCandidate_ = false;
     dragIds_.clear();
+    typed_.clear();
+    clearGuides();
     emit dragInfo(QString());
+}
+
+void OcctView::finishDrag(double dx, double dy) {
+    const QStringList ids = dragIds_;
+    dragging_ = dragCandidate_ = false;
+    dragIds_.clear();
+    typed_.clear();
+    clearGuides();
+    emit dragInfo(QString());
+    if (std::fabs(dx) < 0.05 && std::fabs(dy) < 0.05) applyDragPreview(0, 0);
+    else {
+        applyDragPreview(dx, dy);
+        emit moveFinished(ids, dx, dy);  // предпросмотр снимется, когда придут новые тела
+    }
+}
+
+// Габариты перемещаемой группы и всех остальных объектов — один раз в начале перетаскивания
+void OcctView::collectDragBoxes() {
+    QHash<QString, Bnd_Box> boxes;
+    for (auto it = shapes_.cbegin(); it != shapes_.cend(); ++it) {
+        if (it.value() == ground_) continue;
+        Bnd_Box& b = boxes[topOf(it.key())];
+        BRepBndLib::AddOptimal(it.value()->Shape(), b, false, false);
+    }
+    auto toBox = [](const Bnd_Box& b) {
+        double x0, y0, z0, x1, y1, z1;
+        b.Get(x0, y0, z0, x1, y1, z1);
+        return Box3{{x0, y0, z0}, {x1, y1, z1}};
+    };
+    Bnd_Box mv;
+    otherBoxes_.clear();
+    otherIds_.clear();
+    for (auto it = boxes.cbegin(); it != boxes.cend(); ++it) {
+        if (it.value().IsVoid()) continue;
+        if (dragIds_.contains(it.key())) mv.Add(it.value());
+        else {
+            otherBoxes_.push_back(toBox(it.value()));
+            otherIds_ << it.key();
+        }
+    }
+    movingBox_ = mv.IsVoid() ? Box3{} : toBox(mv);
+}
+
+QString OcctView::snapText(const SnapAxis& a, const char* axis) const {
+    if (a.kind == SnapKind::None) return {};
+    QString t = QString("%1: %2").arg(axis, snapKindName(a.kind));
+    if (a.target >= 0 && a.target < otherIds_.size()) {
+        const QString n = names_.value(otherIds_[a.target]);
+        if (!n.isEmpty()) t += (a.kind == SnapKind::Touch ? " к «" : " с «") + n + "»";
+    }
+    return t;
+}
+
+void OcctView::clearGuides() {
+    for (auto& g : guides_) ctx_->Remove(g, false);
+    guides_.clear();
+}
+
+// Бирюзовые линии привязки на полу
+void OcctView::showGuides(const SnapResult& r) {
+    clearGuides();
+    auto line = [&](const gp_Pnt& a, const gp_Pnt& b) {
+        if (a.Distance(b) < 1) return;
+        Handle(AIS_Shape) s = new AIS_Shape(BRepBuilderAPI_MakeEdge(a, b).Edge());
+        s->SetColor(Quantity_Color(0.13, 0.76, 0.90, Quantity_TOC_sRGB));
+        s->SetWidth(2.5);
+        s->SetZLayer(Graphic3d_ZLayerId_Topmost);
+        ctx_->Display(s, AIS_WireFrame, -1, false);
+        guides_.push_back(s);
+    };
+    const double z = 2;
+    for (int axis = 0; axis < 2; ++axis) {
+        const SnapAxis& a = axis == 0 ? r.x : r.y;
+        if (a.kind == SnapKind::None || a.kind == SnapKind::Grid) continue;
+        const int o = 1 - axis;
+        double lo = movingBox_.lo[o] + (o == 0 ? r.dx : r.dy), hi = movingBox_.hi[o] + (o == 0 ? r.dx : r.dy);
+        if (a.target >= 0 && a.target < int(otherBoxes_.size())) {
+            lo = std::min(lo, otherBoxes_[a.target].lo[o]);
+            hi = std::max(hi, otherBoxes_[a.target].hi[o]);
+        }
+        lo -= 150;
+        hi += 150;
+        if (axis == 0) line(gp_Pnt(a.line, lo, z), gp_Pnt(a.line, hi, z));
+        else line(gp_Pnt(lo, a.line, z), gp_Pnt(hi, a.line, z));
+    }
 }
 
 void OcctView::mousePressEvent(QMouseEvent* e) {
@@ -664,12 +752,7 @@ void OcctView::mouseReleaseEvent(QMouseEvent* e) {
     if (dragCandidate_ && e->button() == Qt::LeftButton) {
         dragCandidate_ = false;
         if (dragging_) {
-            dragging_ = false;
-            const QStringList ids = dragIds_;
-            emit dragInfo(QString());
-            if (std::fabs(dragDx_) < 0.05 && std::fabs(dragDy_) < 0.05) applyDragPreview(0, 0);
-            else emit moveFinished(ids, dragDx_, dragDy_);  // предпросмотр снимется, когда придут новые тела
-            dragIds_.clear();
+            finishDrag(dragDx_, dragDy_);
         } else {
             // обычный щелчок: выбор (Shift — добавить/убрать из выбора)
             ctx_->SelectDetected(pressShift_ ? AIS_SelectionScheme_XOR : AIS_SelectionScheme_Replace);
@@ -684,6 +767,29 @@ void OcctView::mouseReleaseEvent(QMouseEvent* e) {
 
 void OcctView::keyPressEvent(QKeyEvent* e) {
     if (e->key() == Qt::Key_Escape && (dragging_ || dragCandidate_)) { cancelDrag(); return; }
+    if (dragging_) {
+        // точный ввод: набрать расстояние и Enter — сдвиг ровно на это значение вдоль направления движения
+        const QString t = e->text();
+        if (!t.isEmpty() && (t[0].isDigit() || t == "," || t == "." || t == "-")) {
+            typed_ += (t == "," ? QString(".") : t);
+        } else if (e->key() == Qt::Key_Backspace) {
+            typed_.chop(1);
+        } else if ((e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) && !typed_.isEmpty()) {
+            bool ok = false;
+            const double v = typed_.toDouble(&ok);
+            if (ok) {
+                const bool alongX = std::fabs(dragDx_) >= std::fabs(dragDy_);
+                const double sign = (alongX ? dragDx_ : dragDy_) < 0 ? -1.0 : 1.0;
+                finishDrag(alongX ? sign * v : 0, alongX ? 0 : sign * v);
+            }
+            return;
+        } else {
+            return;
+        }
+        emit dragInfo(QString("Точный сдвиг: %1 мм вдоль %2 — Enter применить, Esc отмена")
+                          .arg(typed_, std::fabs(dragDx_) >= std::fabs(dragDy_) ? "X" : "Y"));
+        return;
+    }
     const double step = (e->modifiers() & Qt::ShiftModifier) ? 100.0 : 10.0;
     switch (e->key()) {
         case Qt::Key_Left: emit nudgeRequested(-step, 0); return;
@@ -722,18 +828,33 @@ void OcctView::mouseMoveEvent(QMouseEvent* e) {
                 return;
             }
             dragging_ = true;
+            typed_.clear();
+            collectDragBoxes();
         }
         gp_Pnt p;
         if (floorPoint(pos, dragZ_, p)) {
             dragDx_ = p.X() - dragStart_.X();
             dragDy_ = p.Y() - dragStart_.Y();
-            if (e->modifiers() & Qt::ShiftModifier) {  // Shift — только вдоль одной оси
-                if (std::fabs(dragDx_) >= std::fabs(dragDy_)) dragDy_ = 0;
-                else dragDx_ = 0;
-            }
+            int lockAxis = -1;  // Shift — только вдоль одной оси
+            if (e->modifiers() & Qt::ShiftModifier) lockAxis = std::fabs(dragDx_) >= std::fabs(dragDy_) ? 0 : 1;
+            if (lockAxis == 0) dragDy_ = 0;
+            if (lockAxis == 1) dragDx_ = 0;
+            // Alt — временно без привязок
+            SnapOptions so = snapOpt_;
+            if (e->modifiers() & Qt::AltModifier) { so.objects = false; so.grid = 0; }
+            so.tolerance = std::max(5.0, view_->Convert(12));  // 12 пикселей экрана в мм модели
+            SnapResult sr = snapMove(movingBox_, otherBoxes_, dragDx_, dragDy_, so);
+            if (lockAxis == 0) { sr.dy = 0; sr.y = {}; }
+            if (lockAxis == 1) { sr.dx = 0; sr.x = {}; }
+            dragDx_ = sr.dx;
+            dragDy_ = sr.dy;
             applyDragPreview(dragDx_, dragDy_);
-            emit dragInfo(QString("Перемещение: ΔX %1  ΔY %2 мм  ·  Shift — по оси, Esc — отмена")
-                              .arg(QString::number(dragDx_, 'f', 0), QString::number(dragDy_, 'f', 0)));
+            showGuides(sr);
+            QStringList snaps;
+            for (const QString& s : {snapText(sr.x, "X"), snapText(sr.y, "Y")}) if (!s.isEmpty()) snaps << s;
+            emit dragInfo(QString("ΔX %1  ΔY %2 мм%3  ·  число+Enter — точно, Shift — по оси, Alt — без привязок, Esc — отмена")
+                              .arg(QString::number(dragDx_, 'f', 0), QString::number(dragDy_, 'f', 0),
+                                   snaps.isEmpty() ? QString() : "  ·  " + snaps.join(", ")));
         }
         return;
     }

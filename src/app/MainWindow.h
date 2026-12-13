@@ -18,6 +18,7 @@ class QComboBox;
 class QDoubleSpinBox;
 class QActionGroup;
 class QToolBar;
+class QToolButton;
 
 namespace f3d {
 
@@ -80,6 +81,12 @@ private:
     QLabel* stateLabel_;
     QLabel* diagLabel_;
     QLabel* docsLabel_;
+    QToolButton* snapBtn_ = nullptr;
+    QToolButton* gridBtn_ = nullptr;
+    QAction* actSnap_ = nullptr;
+    QAction* actGrid_ = nullptr;
+    double gridStep_ = 10;
+    void updateSnapButtons();
     QToolBar* renderBar_;
     QComboBox* qualityBox_;
     QDoubleSpinBox* exposureBox_;

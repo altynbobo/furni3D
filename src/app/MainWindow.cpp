@@ -72,6 +72,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         for (const auto& a : ctl_->project().assemblies) if (a.locked) locked.insert(Q(a.id));
         for (const auto& o : ctl_->project().imported) if (o.locked) locked.insert(Q(o.id));
         view_->setLockedIds(locked);
+        QHash<QString, QString> names;
+        for (const auto& a : ctl_->project().assemblies) names.insert(Q(a.id), Q(a.name));
+        for (const auto& o : ctl_->project().imported) names.insert(Q(o.id), Q(o.name));
+        view_->setObjectNames(names);
         rebuildTree();
         rebuildLibrary();
         props_->showObject(selected_);
@@ -398,6 +402,25 @@ void MainWindow::buildActions() {
         ctl_->removeObjects(ids);
     });
     edit->addSeparator();
+    act(edit, "Переместить на…", QKeySequence("M"), [this] {
+        const auto ids = targets();
+        if (ids.empty()) { statusBar()->showMessage("Сначала выберите изделие", 3000); return; }
+        QDialog dlg(this);
+        dlg.setWindowTitle("Переместить на");
+        auto* f = new QFormLayout(&dlg);
+        auto* dx = new QDoubleSpinBox;
+        auto* dy = new QDoubleSpinBox;
+        for (auto* s : {dx, dy}) { s->setRange(-100000, 100000); s->setDecimals(1); s->setSuffix(" мм"); }
+        f->addRow("Сдвиг по X (вправо +):", dx);
+        f->addRow("Сдвиг по Y (вглубь +):", dy);
+        auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        f->addRow(bb);
+        connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+        connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+        dx->setFocus();
+        dx->selectAll();
+        if (dlg.exec() == QDialog::Accepted) ctl_->moveObjects(ids, dx->value(), dy->value());
+    }, "Точный сдвиг выбранного с клавиатуры");
     QAction* aRot = act(edit, "Повернуть на 90°", QKeySequence("R"), [this] { ctl_->rotateObjects(targets(), 90); },
                         "Повернуть выбранное на 90° против часовой стрелки вокруг своего центра");
     act(edit, "Повернуть на −90°", QKeySequence("Shift+R"), [this] { ctl_->rotateObjects(targets(), -90); });
@@ -513,6 +536,20 @@ void MainWindow::buildActions() {
                        V{"Справа", V3d_Xpos, "Ctrl+Alt+4"}, V{"Сверху", V3d_Zpos, "Ctrl+Alt+5"},
                        V{"Изометрия", V3d_XposYnegZpos, "Ctrl+Alt+0"}})
         act(std, v.n, QKeySequence(v.k), [this, o = v.o] { view_->setStandardView(o); });
+    QSettings st0;
+    gridStep_ = st0.value("snap/gridStep", 10.0).toDouble();
+    actSnap_ = act(vw, "Привязки к изделиям", QKeySequence("F3"), [this] {
+        QSettings().setValue("snap/objects", actSnap_->isChecked());
+        updateSnapButtons();
+    }, "Вплотную, по краю, по центру других изделий при перемещении (Alt при перетаскивании — временно выключить)");
+    actSnap_->setCheckable(true);
+    actSnap_->setChecked(st0.value("snap/objects", true).toBool());
+    actGrid_ = act(vw, "Привязка к сетке", QKeySequence("F9"), [this] {
+        QSettings().setValue("snap/grid", actGrid_->isChecked());
+        updateSnapButtons();
+    }, "Край изделия встаёт на узел сетки (шаг — в меню кнопки в строке состояния)");
+    actGrid_->setCheckable(true);
+    actGrid_->setChecked(st0.value("snap/grid", false).toBool());
     act(vw, "Показать все скрытые", QKeySequence("Ctrl+Shift+H"), [this] {
         if (ctl_->showAllHidden() == 0) statusBar()->showMessage("Скрытых объектов нет", 3000);
     }, "Вернуть видимость всем скрытым изделиям и импортированным объектам");
@@ -625,8 +662,24 @@ void MainWindow::buildStatusBar() {
     coordLabel_ = new QLabel("X —   Y —");
     coordLabel_->setMinimumWidth(220);
     auto* units = new QLabel("Единицы: мм");
-    auto* snaps = new QLabel("Привязки: —");
-    snaps->setToolTip("Привязки появятся вместе с перемещением мышью (этап 2)");
+    // Привязки и сетка — переключатели прямо в строке состояния
+    snapBtn_ = new QToolButton;
+    snapBtn_->setAutoRaise(true);
+    snapBtn_->setDefaultAction(actSnap_);
+    gridBtn_ = new QToolButton;
+    gridBtn_->setAutoRaise(true);
+    gridBtn_->setPopupMode(QToolButton::MenuButtonPopup);
+    gridBtn_->setDefaultAction(actGrid_);
+    auto* gm = new QMenu(gridBtn_);
+    for (double st : {1.0, 5.0, 10.0, 50.0, 100.0})
+        gm->addAction(QString("Шаг %1 мм").arg(st), this, [this, st] {
+            gridStep_ = st;
+            actGrid_->setChecked(true);
+            QSettings().setValue("snap/gridStep", st);
+            updateSnapButtons();
+        });
+    gridBtn_->setMenu(gm);
+    updateSnapButtons();
     stateLabel_ = new QLabel;
     diagLabel_ = new QLabel;
     diagLabel_->setTextFormat(Qt::RichText);
@@ -637,8 +690,17 @@ void MainWindow::buildStatusBar() {
     statusBar()->addPermanentWidget(diagLabel_);
     statusBar()->addPermanentWidget(stateLabel_);
     statusBar()->addPermanentWidget(units);
-    statusBar()->addPermanentWidget(snaps);
+    statusBar()->addPermanentWidget(snapBtn_);
+    statusBar()->addPermanentWidget(gridBtn_);
     statusBar()->addPermanentWidget(coordLabel_);
+}
+
+void MainWindow::updateSnapButtons() {
+    if (!actSnap_ || !actGrid_) return;
+    view_->setSnapObjects(actSnap_->isChecked());
+    view_->setGridStep(actGrid_->isChecked() ? gridStep_ : 0);
+    actSnap_->setText(actSnap_->isChecked() ? "Привязки: вкл" : "Привязки: выкл");
+    actGrid_->setText(actGrid_->isChecked() ? QString("Сетка: %1 мм").arg(gridStep_) : "Сетка: выкл");
 }
 
 std::vector<Id> MainWindow::targets() const {

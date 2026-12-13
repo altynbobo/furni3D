@@ -15,6 +15,7 @@
 #include <QTimer>
 #include <QWidget>
 
+#include "furniture/Snap.h"
 #include "geom/ShapeBuilder.h"
 
 namespace f3d {
@@ -51,6 +52,11 @@ public:
     // Выбранные изделия и импортированные объекты (верхний уровень, без повторов)
     std::vector<Id> selectedObjects() const;
     void setLockedIds(const QSet<QString>& ids) { lockedIds_ = ids; }
+    void setObjectNames(const QHash<QString, QString>& names) { names_ = names; }
+    // Привязки при перемещении: к изделиям и к сетке (шаг, мм; 0 — выкл)
+    void setSnapObjects(bool on) { snapOpt_.objects = on; }
+    void setGridStep(double mm) { snapOpt_.grid = mm; }
+    const SnapOptions& snapOptions() const { return snapOpt_; }
     void cancelDrag();
     void setObjectVisible(const Id& id, bool visible);
     void setAssemblyVisible(const Id& asmId, bool visible);
@@ -100,6 +106,11 @@ private:
     QString topOf(const QString& id) const { return partAssembly_.value(id, id); }
     bool floorPoint(const Graphic3d_Vec2i& px, double z, gp_Pnt& out) const;
     void applyDragPreview(double dx, double dy);
+    void collectDragBoxes();
+    void showGuides(const SnapResult& r);
+    void clearGuides();
+    void finishDrag(double dx, double dy);
+    QString snapText(const SnapAxis& a, const char* axis) const;
     QImage renderAccumulated(int width, int height, QString* error);
 
     Handle(V3d_Viewer) viewer_;
@@ -126,6 +137,13 @@ private:
     gp_Pnt dragStart_;
     double dragZ_ = 0, dragDx_ = 0, dragDy_ = 0;
     QSet<QString> lockedIds_;
+    QHash<QString, QString> names_;
+    SnapOptions snapOpt_;
+    Box3 movingBox_;
+    std::vector<Box3> otherBoxes_;
+    QStringList otherIds_;
+    std::vector<Handle(AIS_Shape)> guides_;
+    QString typed_;  // число, набранное во время перетаскивания
     int renderPasses_ = 256;
     QTimer progressive_;
 };

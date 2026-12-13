@@ -1,6 +1,7 @@
 #include "OcctView.h"
 
 #include <AIS_InteractiveObject.hxx>
+#include <AIS_TextLabel.hxx>
 #include <Aspect_DisplayConnection.hxx>
 #include <Aspect_Grid.hxx>
 #include <Aspect_ScrollDelta.hxx>
@@ -310,6 +311,8 @@ void OcctView::setRooms(const Project& prj) {
     floorKeys_.clear();
     wallNormal_.clear();
     hiddenWalls_.clear();
+    for (auto& l : wallLabels_) ctx_->Remove(l, false);
+    wallLabels_.clear();
     for (const auto& r : prj.rooms) {
         if (!r.visible) continue;
         for (const auto& w : roomWalls(r)) {
@@ -318,13 +321,37 @@ void OcctView::setRooms(const Project& prj) {
             if (std::hypot(nx, ny) > 1e-9)
                 wallNormal_.insert(QString::fromStdString(derivedId(r.id, "wall." + std::to_string(w.index))), gp_Vec(nx, ny, 0).Normalized());
         }
+        // подписи стен: «Стена N · длина» у внутренней стороны, посередине
+        for (const auto& w : roomWalls(r)) {
+            const double mx = (w.quad[0][0] + w.quad[1][0]) / 2, my = (w.quad[0][1] + w.quad[1][1]) / 2;
+            const double nx = (w.quad[3][0] + w.quad[2][0] - w.quad[0][0] - w.quad[1][0]) / 2,
+                         ny = (w.quad[3][1] + w.quad[2][1] - w.quad[0][1] - w.quad[1][1]) / 2;
+            const double nl = std::max(1e-9, std::hypot(nx, ny));
+            Handle(AIS_TextLabel) lbl = new AIS_TextLabel();
+            const QString txt = QString("Стена %1 · %2").arg(w.index + 1).arg(qRound(w.length));
+            lbl->SetText(TCollection_ExtendedString(txt.toUtf8().constData(), Standard_True));
+            lbl->SetPosition(gp_Pnt(mx - nx / nl * 250, my - ny / nl * 250, 5));
+            lbl->SetColor(Quantity_Color(0.13, 0.76, 0.90, Quantity_TOC_sRGB));
+            lbl->SetHeight(13);
+            lbl->SetHJustification(Graphic3d_HTA_CENTER);
+            lbl->SetVJustification(Graphic3d_VTA_CENTER);
+            lbl->SetZLayer(Graphic3d_ZLayerId_Topmost);
+            ctx_->Display(lbl, 0, -1, false);
+            wallLabels_.push_back(lbl);
+        }
+        for (const auto& o : r.openings)  // стекло скрывается вместе со своей стеной
+            if (o.kind == OpeningKind::Window) {
+                const OpeningFrame f = openingFrame(r, o);
+                if (f.valid) wallNormal_.insert(QString::fromStdString(derivedId(r.id, "glass." + o.id)), gp_Vec(f.nx, f.ny, 0));
+            }
         for (const auto& rs : buildRoomShapes(r)) {
             Handle(AIS_Shape) a = new AIS_Shape(rs.shape);
             const QString key = QString::fromStdString(rs.id);
             a->SetOwner(new TCollection_HAsciiString(rs.id.c_str()));
             Material m;
-            m.color = rs.floor ? "#b9a080" : "#e6e2da";
+            m.color = rs.floor ? "#b9a080" : rs.column ? "#d9d5cc" : "#e6e2da";
             m.roughness = rs.floor ? 0.65 : 0.9;
+            if (rs.glass) { m.kind = MaterialKind::Glass; m.color = "#bfe3ee"; m.roughness = 0.05; }
             applyMaterial(a, &m, true);
             roomOf_.insert(key, QString::fromStdString(r.id));
             if (rs.floor) floorKeys_.insert(key);

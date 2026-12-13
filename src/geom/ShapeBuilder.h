@@ -52,6 +52,8 @@ struct RoomShape {
     Id roomId;
     std::string name;
     bool floor = false;
+    bool glass = false;
+    bool column = false;
     TopoDS_Shape shape;
 };
 std::vector<RoomShape> buildRoomShapes(const Room& r);

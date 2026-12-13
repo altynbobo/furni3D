@@ -20,6 +20,15 @@ const char* materialKindName(MaterialKind k) {
     return "";
 }
 
+const char* openingKindName(OpeningKind k) {
+    switch (k) {
+        case OpeningKind::Window: return "Окно";
+        case OpeningKind::Door: return "Дверь";
+        case OpeningKind::Passage: return "Проём";
+    }
+    return "";
+}
+
 const char* guidePlaneName(GuidePlane p) {
     switch (p) {
         case GuidePlane::XY: return "план";

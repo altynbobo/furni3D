@@ -1,5 +1,7 @@
 #include "Room.h"
 
+#include "core/Diagnostics.h"
+
 #include <algorithm>
 #include <cmath>
 
@@ -40,6 +42,57 @@ bool isRectRoom(const Room& r, double* width, double* length) {
     if (width) *width = x1 - x0;
     if (length) *length = y1 - y0;
     return true;
+}
+
+OpeningFrame openingFrame(const Room& r0, const RoomOpening& o) {
+    OpeningFrame f;
+    Room r = r0;
+    const bool flipped = signedArea(r) < 0;
+    normalizeRoom(r);
+    const size_t n = r.points.size();
+    if (n < 3 || o.wall < 0 || o.wall >= int(n)) return f;
+    // номер стены задан для исходного обхода; при развороте контура — пересчитываем
+    const int wi = flipped ? int(n) - 2 - o.wall < 0 ? int(n) - 1 : int(n) - 2 - o.wall : o.wall;
+    const auto& a = r.points[wi];
+    const auto& b = r.points[(wi + 1) % n];
+    const double dx = b[0] - a[0], dy = b[1] - a[1], len = std::hypot(dx, dy);
+    if (len < 1e-9) return f;
+    f.ux = dx / len; f.uy = dy / len;
+    f.nx = f.uy; f.ny = -f.ux;  // наружу (контур против часовой)
+    f.ox = a[0] + f.ux * o.offset;
+    f.oy = a[1] + f.uy * o.offset;
+    const double z0 = o.kind == OpeningKind::Window ? o.sill : 0.0, z1 = z0 + o.height;
+    auto box = [&](double nearOff, double farOff) {  // от nearOff до farOff по нормали (наружу +)
+        Box3 bb{{1e300, 1e300, z0}, {-1e300, -1e300, z1}};
+        for (double s : {0.0, o.width})
+            for (double t : {nearOff, farOff}) {
+                const double x = f.ox + f.ux * s + f.nx * t, y = f.oy + f.uy * s + f.ny * t;
+                bb.lo[0] = std::min(bb.lo[0], x); bb.hi[0] = std::max(bb.hi[0], x);
+                bb.lo[1] = std::min(bb.lo[1], y); bb.hi[1] = std::max(bb.hi[1], y);
+            }
+        return bb;
+    };
+    f.hole = box(0, r.thickness);
+    f.clearance = box(-(o.kind == OpeningKind::Window ? 100.0 : std::min(o.width, 900.0)), 0);
+    f.valid = true;
+    return f;
+}
+
+Box3 columnBox(const Room& r, const RoomColumn& c) { return Box3{{c.x, c.y, 0}, {c.x + c.w, c.y + c.d, r.height}}; }
+
+void validateRoom(const Room& r0, Diagnostics& d) {
+    Room r = r0;
+    normalizeRoom(r);
+    const auto walls = roomWalls(r0);
+    for (const auto& o : r0.openings) {
+        const std::string nm = std::string(openingKindName(o.kind)) + " на стене " + std::to_string(o.wall + 1) + " («" + r0.name + "»)";
+        if (o.wall < 0 || o.wall >= int(walls.size())) { d.add(Severity::Error, "room.opening", nm + ": нет такой стены", r0.id); continue; }
+        const double len = walls[o.wall].length;
+        if (o.offset < 0 || o.offset + o.width > len + 1e-6)
+            d.add(Severity::Error, "room.opening", nm + ": выходит за пределы стены (длина " + std::to_string(int(len)) + " мм)", r0.id);
+        const double top = (o.kind == OpeningKind::Window ? o.sill : 0) + o.height;
+        if (top > r0.height + 1e-6) d.add(Severity::Error, "room.opening", nm + ": выше потолка", r0.id);
+    }
 }
 
 double signedArea(const Room& r) {

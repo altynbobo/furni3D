@@ -103,6 +103,27 @@ const char* guidePlaneName(GuidePlane p);
 bool guideFloorConstraint(const GuideLine& g, int& axis, double& value);
 
 // Помещение: внутренний контур комнаты, стены наружу от контура (функции — furniture/Room.h)
+// Проём в стене помещения
+enum class OpeningKind { Window, Door, Passage };
+struct RoomOpening {
+    Id id;
+    OpeningKind kind = OpeningKind::Window;
+    int wall = 0;          // номер стены (сторона контура i → i+1)
+    double offset = 500;   // от начала стены (внутренний угол) до края проёма, мм
+    double width = 1200;
+    double height = 1400;
+    double sill = 900;     // высота низа проёма от пола (у двери — 0)
+};
+const char* openingKindName(OpeningKind k);
+
+// Колонна или короб (вентиляция, стояк) — препятствие на всю высоту помещения
+struct RoomColumn {
+    Id id;
+    std::string name = "Колонна";
+    double x = 0, y = 0;   // левый передний угол
+    double w = 400, d = 400;
+};
+
 struct Room {
     Id id;
     std::string name = "Помещение";
@@ -112,6 +133,8 @@ struct Room {
     double thickness = 120;   // толщина стен (наружу от контура)
     bool visible = true;
     bool locked = true;       // помещение не таскается мышью случайно
+    std::vector<RoomOpening> openings;
+    std::vector<RoomColumn> columns;
 };
 
 struct CameraView {

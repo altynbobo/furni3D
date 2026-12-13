@@ -181,6 +181,7 @@ private:
     bool hideNearWalls_ = true;
     QHash<QString, gp_Vec> wallNormal_;   // наружная нормаль стены (на плане)
     QSet<QString> hiddenWalls_;
+    std::vector<Handle(AIS_InteractiveObject)> wallLabels_;
     void updateNearWalls();
     std::vector<GuideLine> guideData_;
     bool guidesVisible_ = true;

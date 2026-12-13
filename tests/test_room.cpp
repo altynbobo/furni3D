@@ -73,10 +73,74 @@ int main() {
         prj.rooms[0].height = 2700;
 
     }
+    // окна, двери, колонны
+    {
+        Project prj = makeDefaultProject();
+        Room r = makeRectRoom(4000, 3000, 2700, 120);
+        RoomOpening win;  // окно на задней стене (стена 3: от (4000,3000) к (0,3000)), 1000 мм от правого угла
+        win.id = newId(); win.kind = OpeningKind::Window; win.wall = 2; win.offset = 1000; win.width = 1200; win.height = 1400; win.sill = 900;
+        r.openings.push_back(win);
+        RoomOpening door;  // дверь на левой стене (стена 4: от (0,3000) к (0,0)), 2000 от заднего угла
+        door.id = newId(); door.kind = OpeningKind::Door; door.wall = 3; door.offset = 2000; door.width = 800; door.height = 2100; door.sill = 0;
+        r.openings.push_back(door);
+        RoomColumn col;
+        col.id = newId(); col.x = 3600; col.y = 0; col.w = 400; col.d = 400;
+        r.columns.push_back(col);
+        prj.rooms.push_back(r);
+
+        OpeningFrame f = openingFrame(r, win);
+        CHECK(f.valid);
+        CHECK_NEAR(f.hole.lo[0], 1800, 1e-6);  // окно: x от 3000−1200 = 1800 до 3000
+        CHECK_NEAR(f.hole.hi[0], 3000, 1e-6);
+        CHECK_NEAR(f.hole.lo[1], 3000, 1e-6);
+        CHECK_NEAR(f.hole.hi[1], 3120, 1e-6);
+        CHECK_NEAR(f.hole.lo[2], 900, 1e-6);
+        CHECK_NEAR(f.clearance.lo[1], 2900, 1e-6);  // зона 100 мм перед окном
+
+        // шкаф 1800 у задней стены справа (x 2200..4000) перекрывает окно; тумба 800 — нет
+        Assembly a = makeDefaultCabinet(prj);
+        a.placement = {2200, 3000 - 600, 0, 0};
+        prj.assemblies.push_back(a);
+        auto gen = regenerateAll(prj);
+        Diagnostics d = runChecks(prj, gen);
+        CHECK(d.hasCode("room.windowBlocked"));
+        prj.assemblies[0].params.find("H")->formula = "800";
+        prj.assemblies[0].params.find("W")->formula = "1700";
+        gen = regenerateAll(prj);
+        d = runChecks(prj, gen);
+        CHECK(!d.hasCode("room.windowBlocked"));  // ниже подоконника
+
+        // шкаф у левой стены напротив двери — загораживает
+        prj.assemblies[0].params.find("H")->formula = "2000";
+        prj.assemblies[0].placement = {0 + 619, 400, 0, 90};
+        gen = regenerateAll(prj);
+        d = runChecks(prj, gen);
+        CHECK(d.hasCode("room.doorBlocked"));
+
+        // колонна — препятствие
+        prj.assemblies[0].placement = {3000, 100, 0, 0};
+        prj.assemblies[0].params.find("W")->formula = "800";
+        gen = regenerateAll(prj);
+        d = runChecks(prj, gen);
+        bool colHit = false;
+        for (const auto& x : d.items) if (x.code == "geom.external" && x.message.find("Колонна") != std::string::npos) colHit = true;
+        CHECK(colHit);
+
+        // проём за пределами стены — ошибка данных
+        Room bad = r;
+        bad.openings[0].offset = 3500;
+        Diagnostics vd;
+        validateRoom(bad, vd);
+        CHECK(vd.hasCode("room.opening"));
+    }
     // сохранение и открытие
     {
         Project prj = makeDefaultProject();
         prj.rooms.push_back(makeLRoom(5000, 4000, 2000, 1500, 2600, 100));
+        RoomOpening w; w.id = newId(); w.kind = OpeningKind::Door; w.wall = 1; w.offset = 300; w.width = 900; w.height = 2000; w.sill = 0;
+        prj.rooms[0].openings.push_back(w);
+        RoomColumn c; c.id = newId(); c.name = "Стояк"; c.x = 100; c.y = 100; c.w = 200; c.d = 200;
+        prj.rooms[0].columns.push_back(c);
         QTemporaryDir tmp;
         const QString path = tmp.filePath("room.furni3d");
         CHECK(saveProject(prj, path));
@@ -88,6 +152,9 @@ int main() {
         CHECK(back.rooms[0].height == 2600 && back.rooms[0].thickness == 100);
         CHECK(back.rooms[0].id == prj.rooms[0].id);
         CHECK(back.rooms[0].locked);
+        CHECK(back.rooms[0].openings.size() == 1 && back.rooms[0].openings[0].kind == OpeningKind::Door &&
+              back.rooms[0].openings[0].width == 900);
+        CHECK(back.rooms[0].columns.size() == 1 && back.rooms[0].columns[0].name == "Стояк");
     }
     return testResult("test_room");
 }

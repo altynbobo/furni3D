@@ -196,13 +196,56 @@ static TopoDS_Shape prism(const std::vector<std::array<double, 2>>& pts, double 
 std::vector<RoomShape> buildRoomShapes(const Room& r) {
     std::vector<RoomShape> out;
     try {
+        // инструменты-проёмы: коробки, ориентированные вдоль стены, насквозь через толщину
+        TopTools_ListOfShape holes;
+        std::vector<std::pair<const RoomOpening*, OpeningFrame>> frames;
+        for (const auto& o : r.openings) {
+            const OpeningFrame f = openingFrame(r, o);
+            if (!f.valid || o.width <= 0 || o.height <= 0) continue;
+            frames.push_back({&o, f});
+            const double z0 = o.kind == OpeningKind::Window ? o.sill : -1.0;
+            const double h = o.kind == OpeningKind::Window ? o.height : o.height + 1.0;
+            const gp_Pnt org(f.ox + f.nx * (r.thickness + 10), f.oy + f.ny * (r.thickness + 10), z0);
+            // локальная X — вдоль стены, Y = Z × X — внутрь комнаты (контур против часовой)
+            holes.Append(BRepPrimAPI_MakeBox(gp_Ax2(org, gp_Dir(0, 0, 1), gp_Dir(f.ux, f.uy, 0)), o.width, r.thickness + 20, h).Shape());
+        }
         for (const auto& w : roomWalls(r)) {
             RoomShape s;
             s.id = derivedId(r.id, "wall." + std::to_string(w.index));
             s.roomId = r.id;
             s.name = "Стена " + std::to_string(w.index + 1);
             s.shape = prism({w.quad.begin(), w.quad.end()}, 0, r.height);
+            if (!s.shape.IsNull() && !holes.IsEmpty()) {
+                TopTools_ListOfShape args;
+                args.Append(s.shape);
+                BRepAlgoAPI_Cut cut;
+                cut.SetArguments(args);
+                cut.SetTools(holes);
+                cut.Build();
+                if (cut.IsDone() && !cut.HasErrors()) s.shape = cut.Shape();
+            }
             if (!s.shape.IsNull()) out.push_back(s);
+        }
+        // стекло в окнах (6 мм посередине толщины стены)
+        for (const auto& [o, f] : frames) {
+            if (o->kind != OpeningKind::Window) continue;
+            RoomShape g;
+            g.id = derivedId(r.id, "glass." + o->id);
+            g.roomId = r.id;
+            g.name = "Окно";
+            g.glass = true;
+            const gp_Pnt org(f.ox + f.nx * (r.thickness / 2 + 3), f.oy + f.ny * (r.thickness / 2 + 3), o->sill);
+            g.shape = BRepPrimAPI_MakeBox(gp_Ax2(org, gp_Dir(0, 0, 1), gp_Dir(f.ux, f.uy, 0)), o->width, 6, o->height).Shape();
+            out.push_back(g);
+        }
+        for (const auto& c : r.columns) {
+            RoomShape s;
+            s.id = c.id;
+            s.roomId = r.id;
+            s.name = c.name;
+            s.column = true;
+            s.shape = BRepPrimAPI_MakeBox(gp_Pnt(c.x, c.y, 0), gp_Pnt(c.x + c.w, c.y + c.d, r.height)).Shape();
+            out.push_back(s);
         }
         Room nr = r;
         normalizeRoom(nr);

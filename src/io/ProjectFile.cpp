@@ -133,8 +133,16 @@ QJsonObject projectToJson(const Project& p) {
     for (const auto& r : p.rooms) {
         QJsonArray pts;
         for (const auto& q : r.points) pts.append(QJsonArray{q[0], q[1]});
+        QJsonArray ops, cols;
+        static const char* kinds[] = {"window", "door", "passage"};
+        for (const auto& o : r.openings)
+            ops.append(QJsonObject{{"id", qs(o.id)}, {"kind", kinds[int(o.kind)]}, {"wall", o.wall}, {"offset", o.offset},
+                                   {"width", o.width}, {"height", o.height}, {"sill", o.sill}});
+        for (const auto& c : r.columns)
+            cols.append(QJsonObject{{"id", qs(c.id)}, {"name", qs(c.name)}, {"x", c.x}, {"y", c.y}, {"w", c.w}, {"d", c.d}});
         rooms.append(QJsonObject{{"id", qs(r.id)}, {"name", qs(r.name)}, {"points", pts}, {"height", r.height},
-                                 {"thickness", r.thickness}, {"visible", r.visible}, {"locked", r.locked}});
+                                 {"thickness", r.thickness}, {"visible", r.visible}, {"locked", r.locked},
+                                 {"openings", ops}, {"columns", cols}});
     }
     root["rooms"] = rooms;
     root["render"] = QJsonObject{{"quality", p.render.quality}, {"exposure", p.render.exposure},
@@ -292,6 +300,23 @@ bool projectFromJson(QJsonObject root, Project& out, Diagnostics& diag) {
         }
         rm.height = o["height"].toDouble(2700); rm.thickness = o["thickness"].toDouble(120);
         rm.visible = o["visible"].toBool(true); rm.locked = o["locked"].toBool(true);
+        for (const auto& ov : o["openings"].toArray()) {
+            const QJsonObject q = ov.toObject();
+            RoomOpening op;
+            op.id = ss(q["id"]);
+            const QString k = q["kind"].toString("window");
+            op.kind = k == "door" ? OpeningKind::Door : k == "passage" ? OpeningKind::Passage : OpeningKind::Window;
+            op.wall = q["wall"].toInt(); op.offset = q["offset"].toDouble(); op.width = q["width"].toDouble(1200);
+            op.height = q["height"].toDouble(1400); op.sill = q["sill"].toDouble(900);
+            rm.openings.push_back(op);
+        }
+        for (const auto& cv : o["columns"].toArray()) {
+            const QJsonObject q = cv.toObject();
+            RoomColumn c;
+            c.id = ss(q["id"]); c.name = q["name"].toString("Колонна").toStdString();
+            c.x = q["x"].toDouble(); c.y = q["y"].toDouble(); c.w = q["w"].toDouble(400); c.d = q["d"].toDouble(400);
+            rm.columns.push_back(c);
+        }
         p.rooms.push_back(rm);
     }
     const QJsonObject r = root["render"].toObject();
@@ -325,6 +350,8 @@ void validateProject(const Project& p, Diagnostics& diag) {
     for (const auto& r : p.rooms) {
         uniq(r.id, "Помещение «" + r.name + "»");
         if (r.points.size() < 3) diag.add(Severity::Error, "file.room", "Помещение «" + r.name + "»: в контуре меньше 3 точек", r.id);
+        for (const auto& o : r.openings) uniq(o.id, "Проём помещения «" + r.name + "»");
+        for (const auto& c : r.columns) uniq(c.id, "Колонна помещения «" + r.name + "»");
     }
 }
 
@@ -406,7 +433,8 @@ std::vector<std::string> compareProjects(const Project& a, const Project& b) {
         for (const auto& r : b.rooms) {
             auto it = ra.find(r.id);
             if (it == ra.end()) out.push_back("Добавлено помещение «" + r.name + "»");
-            else if (it->second->points != r.points || it->second->height != r.height || it->second->thickness != r.thickness)
+            else if (it->second->points != r.points || it->second->height != r.height || it->second->thickness != r.thickness ||
+                     it->second->openings.size() != r.openings.size() || it->second->columns.size() != r.columns.size())
                 out.push_back("Помещение «" + r.name + "» изменено");
             if (it != ra.end()) ra.erase(it);
         }

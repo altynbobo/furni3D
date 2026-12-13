@@ -170,6 +170,7 @@ std::vector<ExternalObject> roomObstacles(const Project& prj) {
             out.push_back({derivedId(r.id, "wall." + std::to_string(w.index)),
                            "Стена " + std::to_string(w.index + 1) + " (" + r.name + ")", w.box});
         }
+        for (const auto& c : r.columns) out.push_back({c.id, c.name + " (" + r.name + ")", columnBox(r, c)});
     }
     return out;
 }
@@ -263,6 +264,25 @@ Diagnostics runChecks(const Project& prj, const std::vector<GeneratedAssembly>& 
                 for (const auto& e : p.edges)
                     if (!e.empty() && !prj.edge(e)) d.add(Severity::Error, "data.edge", p.name + ": ссылка на несуществующую кромку", p.id);
             }
+        }
+    }
+
+    // ---- проёмы помещения: данные и перекрытие окон/дверей мебелью ----
+    for (const auto& r : prj.rooms) {
+        if (!r.visible) continue;
+        validateRoom(r, d);
+        for (const auto& o : r.openings) {
+            const OpeningFrame f = openingFrame(r, o);
+            if (!f.valid) continue;
+            for (const auto& [a, bb] : asmBoxes)
+                if (bb.intersects(f.clearance, 0.5)) {
+                    const bool door = o.kind != OpeningKind::Window;
+                    d.add(door ? Severity::Error : Severity::Warning, door ? "room.doorBlocked" : "room.windowBlocked",
+                          "Изделие «" + a->name + "» " + (door ? "загораживает " : "перекрывает ") +
+                              (o.kind == OpeningKind::Window ? "окно" : o.kind == OpeningKind::Door ? "дверь" : "проём") +
+                              " на стене " + std::to_string(o.wall + 1),
+                          a->id, o.id);
+                }
         }
     }
 

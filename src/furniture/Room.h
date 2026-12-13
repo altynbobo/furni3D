@@ -30,6 +30,22 @@ struct WallGeom {
 
 // Стены со скосом в углах (наружные углы — пересечение смещённых сторон)
 std::vector<WallGeom> roomWalls(const Room& r);
+// Проём в мировых координатах: начало (внутренняя сторона стены), направление вдоль стены (u),
+// наружная нормаль (n). Габарит отверстия сквозь стену и зона перед проёмом внутри комнаты.
+struct OpeningFrame {
+    double ox = 0, oy = 0;   // нижний угол проёма на внутренней стороне стены (z = sill)
+    double ux = 1, uy = 0;   // вдоль стены
+    double nx = 0, ny = -1;  // наружу
+    Box3 hole;               // отверстие сквозь стену (габарит)
+    Box3 clearance;          // зона перед проёмом внутри комнаты (окно — 100 мм, дверь — ширина полотна)
+    bool valid = false;
+};
+OpeningFrame openingFrame(const Room& r, const RoomOpening& o);
+// Препятствия-колонны
+Box3 columnBox(const Room& r, const RoomColumn& c);
+// Ошибки задания проёмов (выходит за стену, выше потолка) — для журнала
+void validateRoom(const Room& r, Diagnostics& d);
+
 // Ориентированная площадь контура (> 0 — против часовой стрелки)
 double signedArea(const Room& r);
 // Нормализовать обход: против часовой стрелки (стены уходят наружу)

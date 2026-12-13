@@ -1,5 +1,10 @@
 #include "PropertyPanel.h"
 
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QSpinBox>
+#include <functional>
+#include <algorithm>
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
@@ -139,6 +144,145 @@ void PropertyPanel::showObject(const QString& id) {
                 };
                 for (auto* s : {sw, sl, sh, st}) if (s) connect(s, &QDoubleSpinBox::valueChanged, this, apply);
                 lay_->addWidget(sec);
+
+                // Проёмы и колонны
+                auto* osec = new Section(QString("Окна, двери, колонны (%1)").arg(r.openings.size() + r.columns.size()), true);
+                auto* ol = new QVBoxLayout(osec->body());
+                ol->setContentsMargins(4, 0, 4, 0);
+                const int nWalls = int(r.points.size());
+                auto editOpening = [this, nWalls](RoomOpening o, bool isNew) -> bool {
+                    QDialog dlg(this);
+                    dlg.setWindowTitle(QString(isNew ? "Добавить: " : "Изменить: ") + openingKindName(o.kind));
+                    auto* f = new QFormLayout(&dlg);
+                    auto* wall = new QSpinBox;
+                    wall->setRange(1, nWalls);
+                    wall->setValue(o.wall + 1);
+                    f->addRow("Стена №:", wall);
+                    auto sp = [&](double v, const char* label) {
+                        auto* s = new QDoubleSpinBox;
+                        s->setRange(0, 100000); s->setDecimals(0); s->setSingleStep(50); s->setSuffix(" мм"); s->setValue(v);
+                        f->addRow(label, s);
+                        return s;
+                    };
+                    auto* off = sp(o.offset, "От начала стены:");
+                    auto* w = sp(o.width, "Ширина:");
+                    auto* h = sp(o.height, "Высота:");
+                    QDoubleSpinBox* sill = o.kind == OpeningKind::Window ? sp(o.sill, "Высота подоконника:") : nullptr;
+                    auto* hint = new QLabel("Номер стены и её начало видны на плане сверху: стены нумеруются против часовой стрелки "
+                                            "от переднего левого угла.");
+                    hint->setWordWrap(true);
+                    hint->setStyleSheet("color: gray");
+                    f->addRow(hint);
+                    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+                    f->addRow(bb);
+                    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+                    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+                    if (dlg.exec() != QDialog::Accepted) return false;
+                    o.wall = wall->value() - 1; o.offset = off->value(); o.width = w->value(); o.height = h->value();
+                    if (sill) o.sill = sill->value();
+                    QTimer::singleShot(0, this, [this, o, isNew] {
+                        const Room* cur = ctl_->project().room(id_.toStdString());
+                        if (!cur) return;
+                        Room n = *cur;
+                        if (isNew) n.openings.push_back(o);
+                        else for (auto& x : n.openings) if (x.id == o.id) x = o;
+                        ctl_->setRoom(n, std::string(isNew ? "Добавлено: " : "Изменено: ") + openingKindName(o.kind) + " на стене " +
+                                             std::to_string(o.wall + 1));
+                    });
+                    return true;
+                };
+                auto editColumn = [this](RoomColumn c, bool isNew) {
+                    QDialog dlg(this);
+                    dlg.setWindowTitle(isNew ? "Добавить колонну/короб" : "Изменить колонну/короб");
+                    auto* f = new QFormLayout(&dlg);
+                    auto* name = new QLineEdit(Q(c.name));
+                    f->addRow("Название:", name);
+                    auto sp = [&](double v, const char* label, double lo) {
+                        auto* s = new QDoubleSpinBox;
+                        s->setRange(lo, 100000); s->setDecimals(0); s->setSingleStep(50); s->setSuffix(" мм"); s->setValue(v);
+                        f->addRow(label, s);
+                        return s;
+                    };
+                    auto* x = sp(c.x, "X (левый край):", -100000);
+                    auto* y = sp(c.y, "Y (передний край):", -100000);
+                    auto* w = sp(c.w, "Ширина:", 10);
+                    auto* d = sp(c.d, "Глубина:", 10);
+                    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+                    f->addRow(bb);
+                    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+                    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+                    if (dlg.exec() != QDialog::Accepted) return;
+                    c.name = name->text().trimmed().toStdString(); c.x = x->value(); c.y = y->value(); c.w = w->value(); c.d = d->value();
+                    QTimer::singleShot(0, this, [this, c, isNew] {
+                        const Room* cur = ctl_->project().room(id_.toStdString());
+                        if (!cur) return;
+                        Room n = *cur;
+                        if (isNew) n.columns.push_back(c);
+                        else for (auto& k : n.columns) if (k.id == c.id) k = c;
+                        ctl_->setRoom(n, std::string(isNew ? "Добавлена " : "Изменена ") + "«" + c.name + "»");
+                    });
+                };
+                auto removeItem = [this](const Id& itemId, const std::string& label) {
+                    QTimer::singleShot(0, this, [this, itemId, label] {
+                        const Room* cur = ctl_->project().room(id_.toStdString());
+                        if (!cur) return;
+                        Room n = *cur;
+                        n.openings.erase(std::remove_if(n.openings.begin(), n.openings.end(), [&](const RoomOpening& o) { return o.id == itemId; }), n.openings.end());
+                        n.columns.erase(std::remove_if(n.columns.begin(), n.columns.end(), [&](const RoomColumn& c) { return c.id == itemId; }), n.columns.end());
+                        ctl_->setRoom(n, "Удалено: " + label);
+                    });
+                };
+                auto row = [&](const QString& text, std::function<void()> onEdit, std::function<void()> onDel) {
+                    auto* w = new QWidget;
+                    auto* h = new QHBoxLayout(w);
+                    h->setContentsMargins(0, 0, 0, 0);
+                    auto* l = new QLabel(text);
+                    l->setWordWrap(true);
+                    h->addWidget(l, 1);
+                    auto* e = new QPushButton("Изменить");
+                    auto* d = new QPushButton("✕");
+                    d->setFixedWidth(28);
+                    d->setToolTip("Удалить");
+                    connect(e, &QPushButton::clicked, this, onEdit);
+                    connect(d, &QPushButton::clicked, this, onDel);
+                    h->addWidget(e);
+                    h->addWidget(d);
+                    ol->addWidget(w);
+                };
+                for (const auto& o : r.openings)
+                    row(QString("%1 · стена %2 · %3×%4%5").arg(openingKindName(o.kind)).arg(o.wall + 1).arg(mm(o.width), mm(o.height))
+                            .arg(o.kind == OpeningKind::Window ? " · подоконник " + mm(o.sill) : QString()),
+                        [editOpening, o] { editOpening(o, false); },
+                        [removeItem, o] { removeItem(o.id, openingKindName(o.kind)); });
+                for (const auto& c : r.columns)
+                    row(QString("%1 · %2×%3 в (%4; %5)").arg(Q(c.name), mm(c.w), mm(c.d), mm(c.x), mm(c.y)),
+                        [editColumn, c] { editColumn(c, false); }, [removeItem, c] { removeItem(c.id, c.name); });
+                auto* addRow = new QWidget;
+                auto* ah = new QHBoxLayout(addRow);
+                ah->setContentsMargins(0, 4, 0, 0);
+                for (auto [kind, label] : {std::pair<OpeningKind, const char*>{OpeningKind::Window, "+ Окно"},
+                                           {OpeningKind::Door, "+ Дверь"}, {OpeningKind::Passage, "+ Проём"}}) {
+                    auto* b = new QPushButton(label);
+                    connect(b, &QPushButton::clicked, this, [editOpening, kind] {
+                        RoomOpening o;
+                        o.id = newId();
+                        o.kind = kind;
+                        if (kind != OpeningKind::Window) { o.width = kind == OpeningKind::Door ? 800 : 900; o.height = 2100; o.sill = 0; }
+                        editOpening(o, true);
+                    });
+                    ah->addWidget(b);
+                }
+                auto* bc = new QPushButton("+ Колонна");
+                const double cx = r.points.empty() ? 0 : r.points[0][0], cy = r.points.empty() ? 0 : r.points[0][1];
+                connect(bc, &QPushButton::clicked, this, [editColumn, cx, cy] {
+                    RoomColumn c;
+                    c.id = newId();
+                    c.x = cx; c.y = cy;
+                    editColumn(c, true);
+                });
+                ah->addWidget(bc);
+                ol->addWidget(addRow);
+                lay_->addWidget(osec);
                 if (!rect) {
                     auto* note = new QLabel("Контур не прямоугольный: ширина и длина правятся по точкам (следующий шаг этапа).");
                     note->setWordWrap(true);

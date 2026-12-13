@@ -118,7 +118,8 @@ void OcctView::initViewer() {
     Handle(Prs3d_Drawer) dd = ctx_->DefaultDrawer();
     dd->SetFaceBoundaryDraw(true);
     dd->SetFaceBoundaryAspect(new Prs3d_LineAspect(Quantity_Color(0.25, 0.27, 0.3, Quantity_TOC_RGB), Aspect_TOL_SOLID, 1.0));
-    ctx_->HighlightStyle(Prs3d_TypeOfHighlight_Selected)->SetColor(Quantity_Color(1.0, 0.55, 0.1, Quantity_TOC_sRGB));
+    ctx_->HighlightStyle(Prs3d_TypeOfHighlight_Selected)->SetColor(Quantity_Color(0.13, 0.76, 0.90, Quantity_TOC_sRGB));
+    ctx_->HighlightStyle(Prs3d_TypeOfHighlight_Selected)->SetTransparency(0.45f);
     ctx_->HighlightStyle(Prs3d_TypeOfHighlight_Dynamic)->SetColor(Quantity_Color(0.3, 0.65, 1.0, Quantity_TOC_sRGB));
     ctx_->HighlightStyle(Prs3d_TypeOfHighlight_Selected)->SetDisplayMode(AIS_Shaded);
 
@@ -157,7 +158,7 @@ void OcctView::setDarkBackground(bool dark) {
     darkBg_ = dark;
     if (view_.IsNull()) return;
     if (dark)
-        view_->SetBgGradientColors(Quantity_Color(0.20, 0.22, 0.25, Quantity_TOC_sRGB), Quantity_Color(0.11, 0.12, 0.14, Quantity_TOC_sRGB),
+        view_->SetBgGradientColors(Quantity_Color(0.20, 0.25, 0.31, Quantity_TOC_sRGB), Quantity_Color(0.07, 0.09, 0.12, Quantity_TOC_sRGB),
                                    Aspect_GradientFillMethod_Vertical);
     else
         view_->SetBgGradientColors(Quantity_Color(0.93, 0.95, 0.97, Quantity_TOC_sRGB), Quantity_Color(0.78, 0.81, 0.85, Quantity_TOC_sRGB),

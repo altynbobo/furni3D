@@ -20,6 +20,8 @@ public:
 
 signals:
     void selectRequested(const QString& id);
+    void focusRequested(const QString& id);
+    void toggleOperationsRequested();
 
 private:
     void clear();

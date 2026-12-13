@@ -33,6 +33,8 @@
 #include <QTableWidget>
 #include <QTextStream>
 #include <QToolBar>
+#include <QToolButton>
+#include <tuple>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 #include <Standard_Version.hxx>
@@ -117,6 +119,11 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         }
         m.exec(view_->mapToGlobal(p));
     });
+    connect(props_, &PropertyPanel::focusRequested, this, [this](const QString& id) {
+        view_->selectObject(id.toStdString());
+        view_->focusSelection();
+    });
+    connect(props_, &PropertyPanel::toggleOperationsRequested, this, [this] { actShowOps_->trigger(); });
     connect(props_, &PropertyPanel::selectRequested, this, [this](const QString& id) {
         selectId(id, true);
         view_->selectObject(id.toStdString());
@@ -128,7 +135,11 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 
     QSettings s;
     restoreGeometry(s.value("ui/geometry").toByteArray());
-    restoreState(s.value("ui/state").toByteArray());
+    if (!restoreState(s.value("ui/state").toByteArray())) {
+        // раскладка по умолчанию: журнал невысокий, боковые панели ~330 px
+        if (auto* j = findChild<QDockWidget*>("dockJournal")) resizeDocks({j}, {180}, Qt::Vertical);
+        if (auto* pr = findChild<QDockWidget*>("dockProps")) resizeDocks({pr}, {330}, Qt::Horizontal);
+    }
     setMode(WorkMode::Model3D);
 
     ctl_->newProject(true);
@@ -159,13 +170,14 @@ void MainWindow::buildDocks() {
     setCorner(Qt::BottomRightCorner, Qt::RightDockWidgetArea);
 
     // Слева: дерево проекта с поиском, скрытием и блокировкой
-    auto* left = new QDockWidget("Проект", this);
+    auto* left = new QDockWidget("ДЕРЕВО ОБЪЕКТОВ", this);
     left->setObjectName("dockProject");
     auto* lw = new QWidget;
     auto* ll = new QVBoxLayout(lw);
     ll->setContentsMargins(4, 4, 4, 4);
     search_ = new QLineEdit;
     search_->setPlaceholderText("Поиск по проекту…");
+    search_->addAction(QIcon(":/icons/search.png"), QLineEdit::LeadingPosition);
     search_->setClearButtonEnabled(true);
     tree_ = new QTreeWidget;
     tree_->setHeaderLabels({"Объект", "Размер"});
@@ -178,7 +190,7 @@ void MainWindow::buildDocks() {
     ll->addWidget(tree_);
     left->setWidget(lw);
     left->setMinimumWidth(290);
-    addDockWidget(Qt::LeftDockWidgetArea, left);
+    addDockWidget(Qt::RightDockWidgetArea, left);
     connect(search_, &QLineEdit::textChanged, this, &MainWindow::applyFilter);
     connect(tree_, &QTreeWidget::itemSelectionChanged, this, [this] {
         if (updating_) return;
@@ -224,15 +236,15 @@ void MainWindow::buildDocks() {
     });
 
     // Справа: контекстные свойства
-    auto* right = new QDockWidget("Свойства", this);
+    auto* right = new QDockWidget("СВОЙСТВА", this);
     right->setObjectName("dockProps");
     props_ = new PropertyPanel(ctl_);
     right->setWidget(props_);
     right->setMinimumWidth(340);
-    addDockWidget(Qt::RightDockWidgetArea, right);
+    addDockWidget(Qt::LeftDockWidgetArea, right);
 
     // Справа (вкладкой): библиотека материалов, кромок и правил
-    auto* lib = new QDockWidget("Библиотека и правила", this);
+    auto* lib = new QDockWidget("БИБЛИОТЕКА И ПРАВИЛА", this);
     lib->setObjectName("dockLibrary");
     auto* tabs = new QTabWidget;
     matTable_ = new QTableWidget;
@@ -243,8 +255,8 @@ void MainWindow::buildDocks() {
     tabs->addTab(ruleTable_, "Правила");
     lib->setWidget(tabs);
     addDockWidget(Qt::RightDockWidgetArea, lib);
-    tabifyDockWidget(right, lib);
-    right->raise();
+    tabifyDockWidget(left, lib);
+    left->raise();
 
     connect(matTable_, &QTableWidget::cellChanged, this, [this](int r, int c) {
         if (updating_) return;
@@ -293,7 +305,7 @@ void MainWindow::buildDocks() {
     });
 
     // Снизу: журнал проверок и история изменений
-    auto* bottom = new QDockWidget("Журнал", this);
+    auto* bottom = new QDockWidget("ЖУРНАЛ", this);
     bottom->setObjectName("dockJournal");
     auto* btabs = new QTabWidget;
     journal_ = new QTreeWidget;
@@ -318,7 +330,7 @@ void MainWindow::buildDocks() {
 }
 
 void MainWindow::buildActions() {
-    auto* st = style();
+    auto icon = [](const char* n) { return QIcon(QString(":/icons/%1.png").arg(n)); };
     auto act = [this](QMenu* m, const QString& text, const QKeySequence& ks, auto slot, const QString& tip = {}) {
         QAction* a = m->addAction(text);
         if (!ks.isEmpty()) a->setShortcut(ks);
@@ -330,15 +342,15 @@ void MainWindow::buildActions() {
     // Файл
     QMenu* file = menuBar()->addMenu("&Файл");
     QAction* aNew = act(file, "Новый проект", QKeySequence::New, [this] { newProject(); });
-    aNew->setIcon(st->standardIcon(QStyle::SP_FileIcon));
+    aNew->setIcon(icon("new"));
     QAction* aOpen = act(file, "Открыть…", QKeySequence::Open, [this] { openDialog(); });
-    aOpen->setIcon(st->standardIcon(QStyle::SP_DialogOpenButton));
+    aOpen->setIcon(icon("open"));
     recentMenu_ = file->addMenu("Последние проекты");
     QAction* aSave = act(file, "Сохранить", QKeySequence::Save, [this] { saveProjectFile(); });
-    aSave->setIcon(st->standardIcon(QStyle::SP_DialogSaveButton));
+    aSave->setIcon(icon("save"));
     act(file, "Сохранить как…", QKeySequence::SaveAs, [this] { saveProjectAs(); });
     file->addSeparator();
-    act(file, "Импорт геометрии (STEP, IGES, STL, OBJ, glTF)…", QKeySequence("Ctrl+I"), [this] { importGeometry(); },
+    QAction* aImport = act(file, "Импорт геометрии (STEP, IGES, STL, OBJ, glTF)…", QKeySequence("Ctrl+I"), [this] { importGeometry(); },
         "Импорт справочной геометрии: техника, мойка, интерьер");
     file->addSeparator();
     act(file, "Выход", QKeySequence::Quit, [this] { close(); });
@@ -354,9 +366,9 @@ void MainWindow::buildActions() {
     // Правка
     QMenu* edit = menuBar()->addMenu("&Правка");
     actUndo_ = act(edit, "Отменить", QKeySequence::Undo, [this] { ctl_->undo(); });
-    actUndo_->setIcon(st->standardIcon(QStyle::SP_ArrowBack));
+    actUndo_->setIcon(icon("undo"));
     actRedo_ = act(edit, "Повторить", QKeySequence::Redo, [this] { ctl_->redo(); });
-    actRedo_->setIcon(st->standardIcon(QStyle::SP_ArrowForward));
+    actRedo_->setIcon(icon("redo"));
     edit->addSeparator();
     QAction* aDel = act(edit, "Удалить выбранное изделие", QKeySequence::Delete, [this] {
         if (selected_.isEmpty()) return;
@@ -364,7 +376,7 @@ void MainWindow::buildActions() {
         if (const Part* p = ctl_->findPart(id)) id = p->assemblyId;
         ctl_->removeObject(id);
     });
-    aDel->setIcon(st->standardIcon(QStyle::SP_TrashIcon));
+    aDel->setIcon(icon("delete"));
 
     // Инструменты
     QMenu* tools = menuBar()->addMenu("&Инструменты");
@@ -373,8 +385,8 @@ void MainWindow::buildActions() {
         selectId(Q(id), false);
         view_->selectObject(id);
     }, "Корпусный шкаф по правилам (параметрический)");
-    aCab->setIcon(st->standardIcon(QStyle::SP_FileDialogNewFolder));
-    act(tools, "Проверить проект", QKeySequence("F7"), [this] { runChecks(); },
+    aCab->setIcon(icon("cabinet"));
+    QAction* aCheck = act(tools, "Проверить проект", QKeySequence("F7"), [this] { runChecks(); },
         "Пересечения, зазоры, открывание, присадка, ограничения станка, полнота данных");
     actShowOps_ = act(tools, "Показывать присадку (тела с отверстиями)", QKeySequence("Ctrl+H"), [this] {
         ctl_->setShowOperations(actShowOps_->isChecked());
@@ -389,7 +401,7 @@ void MainWindow::buildActions() {
 
     // Материалы, фурнитура, чертежи
     QMenu* mats = menuBar()->addMenu("&Материалы");
-    act(mats, "Библиотека материалов и правил", QKeySequence("F8"), [this] {
+    QAction* aMats = act(mats, "Библиотека материалов и правил", QKeySequence("F8"), [this] {
         if (auto* d = findChild<QDockWidget*>("dockLibrary")) { d->show(); d->raise(); }
     });
     act(mats, "Добавить материал", QKeySequence(), [this] {
@@ -420,7 +432,7 @@ void MainWindow::buildActions() {
     for (QAction* a : {act2D_, act3D_, actRender_}) { a->setCheckable(true); modeGroup_->addAction(a); }
     act3D_->setChecked(true);
     rnd->addSeparator();
-    act(rnd, "Сохранить изображение…", QKeySequence("Ctrl+Shift+R"), [this] { exportImage(); });
+    QAction* aShot = act(rnd, "Сохранить изображение…", QKeySequence("Ctrl+Shift+R"), [this] { exportImage(); });
     act(rnd, "Сохранить ракурс камеры…", QKeySequence("Ctrl+Shift+C"), [this] { saveCamera(); });
     camerasMenu_ = rnd->addMenu("Камеры");
     connect(camerasMenu_, &QMenu::aboutToShow, this, [this] {
@@ -443,8 +455,8 @@ void MainWindow::buildActions() {
 
     // Вид
     QMenu* vw = menuBar()->addMenu("&Вид");
-    act(vw, "Показать всё", QKeySequence("F"), [this] { view_->fitAll(); });
-    act(vw, "Фокус на выбранном", QKeySequence("Shift+F"), [this] { view_->focusSelection(); });
+    QAction* aFit = act(vw, "Показать всё", QKeySequence("F"), [this] { view_->fitAll(); });
+    QAction* aFocus = act(vw, "Фокус на выбранном", QKeySequence("Shift+F"), [this] { view_->focusSelection(); });
     QMenu* std = vw->addMenu("Стандартные виды");
     struct V { const char* n; V3d_TypeOfOrientation o; const char* k; };
     for (const V& v : {V{"Спереди", V3d_Yneg, "Ctrl+Alt+1"}, V{"Сзади", V3d_Ypos, "Ctrl+Alt+2"}, V{"Слева", V3d_Xneg, "Ctrl+Alt+3"},
@@ -462,7 +474,7 @@ void MainWindow::buildActions() {
         QSettings().setValue("ui/dark", d);
     });
     actDark_->setCheckable(true);
-    actDark_->setChecked(QSettings().value("ui/dark", false).toBool());
+    actDark_->setChecked(QSettings().value("ui/dark", true).toBool());
     view_->setDarkBackground(actDark_->isChecked());
     QMenu* panels = vw->addMenu("Панели");
     for (QDockWidget* d : findChildren<QDockWidget*>()) panels->addAction(d->toggleViewAction());
@@ -479,23 +491,51 @@ void MainWindow::buildActions() {
     act(help, "Замер производительности просмотра", QKeySequence(), [this] { showPerformance(); });
     act(help, "О программе", QKeySequence(), [this] { showAbout(); });
 
-    // Панель инструментов
-    QToolBar* tb = addToolBar("Основные");
-    tb->setObjectName("tbMain");
-    tb->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    tb->addAction(aNew);
-    tb->addAction(aOpen);
-    tb->addAction(aSave);
-    tb->addSeparator();
-    tb->addAction(actUndo_);
-    tb->addAction(actRedo_);
-    tb->addSeparator();
-    tb->addAction(aCab);
-    tb->addSeparator();
-    for (QAction* a : {act2D_, act3D_, actRender_}) tb->addAction(a);
-    act2D_->setIconText("2D");
-    act3D_->setIconText("3D");
-    actRender_->setIconText("Render");
+    // Панели инструментов: крупные иконки с подписями, по группам
+    for (auto [a, ic, t] : {std::tuple<QAction*, const char*, const char*>{aImport, "import", "Импорт"},
+                            {aCheck, "check", "Проверка"}, {aMats, "materials", "Материалы"},
+                            {aFit, "fit", "Показать всё"}, {aFocus, "focus", "Фокус"}, {aShot, "image", "Снимок"},
+                            {actShowOps_, "holes", "Присадка"}, {act2D_, "plan2d", "2D"}, {act3D_, "model3d", "3D"},
+                            {actRender_, "render", "Рендер"}}) {
+        a->setIcon(icon(ic));
+        a->setIconText(t);
+    }
+    aNew->setIconText("Новый");
+    aOpen->setIconText("Открыть");
+    aSave->setIconText("Сохранить");
+    actUndo_->setIconText("Отменить");
+    actRedo_->setIconText("Повторить");
+    aDel->setIconText("Удалить");
+    aCab->setIconText("Шкаф");
+    auto bar = [this](const char* name, const char* obj) {
+        QToolBar* t = addToolBar(name);
+        t->setObjectName(obj);
+        t->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
+        t->setIconSize(QSize(28, 28));
+        t->setMovable(true);
+        return t;
+    };
+    QToolBar* tbFile = bar("Файл и правка", "tbFile");
+    for (QAction* a : {aNew, aOpen, aSave}) tbFile->addAction(a);
+    tbFile->addSeparator();
+    for (QAction* a : {actUndo_, actRedo_, aDel}) tbFile->addAction(a);
+    QToolBar* tbBuild = bar("Построение", "tbBuild");
+    for (QAction* a : {aCab, aImport, actShowOps_, aCheck}) tbBuild->addAction(a);
+    tbBuild->addSeparator();
+    for (QAction* a : {act2D_, act3D_, actRender_}) tbBuild->addAction(a);
+    QToolBar* tbView = bar("Вид и данные", "tbView");
+    for (QAction* a : {aFit, aFocus}) tbView->addAction(a);
+    tbView->addSeparator();
+    tbView->addAction(aMats);
+    auto* expBtn = new QToolButton;
+    expBtn->setIcon(icon("export"));
+    expBtn->setText("Экспорт");
+    expBtn->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
+    expBtn->setPopupMode(QToolButton::InstantPopup);
+    expBtn->setMenu(exp);
+    tbView->addWidget(expBtn);
+    tbView->addAction(aShot);
+    addToolBarBreak();
 
     renderBar_ = addToolBar("Рендер");
     renderBar_->setObjectName("tbRender");
@@ -524,6 +564,8 @@ void MainWindow::buildStatusBar() {
     coordLabel_ = new QLabel("X —   Y —");
     coordLabel_->setMinimumWidth(220);
     auto* units = new QLabel("Единицы: мм");
+    auto* snaps = new QLabel("Привязки: —");
+    snaps->setToolTip("Привязки появятся вместе с перемещением мышью (этап 2)");
     stateLabel_ = new QLabel;
     diagLabel_ = new QLabel;
     diagLabel_->setTextFormat(Qt::RichText);
@@ -534,6 +576,7 @@ void MainWindow::buildStatusBar() {
     statusBar()->addPermanentWidget(diagLabel_);
     statusBar()->addPermanentWidget(stateLabel_);
     statusBar()->addPermanentWidget(units);
+    statusBar()->addPermanentWidget(snaps);
     statusBar()->addPermanentWidget(coordLabel_);
 }
 
@@ -554,44 +597,86 @@ void MainWindow::rebuildTree() {
     updating_ = true;
     tree_->clear();
     const Project& prj = ctl_->project();
+    auto ic = [](const char* n) { return QIcon(QString(":/icons/%1.png").arg(n)); };
     auto* root = new QTreeWidgetItem(tree_, {Q(prj.info.name)});
+    root->setIcon(0, ic("assembly"));
     root->setFont(0, [&] { QFont f = tree_->font(); f.setBold(true); return f; }());
     auto* asms = new QTreeWidgetItem(root, {QString("Изделия (%1)").arg(prj.assemblies.size())});
+    asms->setIcon(0, ic("folder"));
+    // Папки как в макете: панели корпуса, полки, фасады, ящики, фурнитура и крепёж
+    auto folderOf = [](PartRole r) -> int {
+        switch (r) {
+            case PartRole::Shelf: return 1;
+            case PartRole::Door: case PartRole::DrawerFront: return 2;
+            case PartRole::DrawerSide: case PartRole::DrawerBack: case PartRole::DrawerBottom: return 3;
+            default: return 0;
+        }
+    };
+    static const char* folderNames[] = {"Панели корпуса", "Полки", "Фасады", "Ящики"};
     for (const auto& a : prj.assemblies) {
         const Parameter* W = a.params.find("W");
         const Parameter* H = a.params.find("H");
         const Parameter* D = a.params.find("D");
-        auto* ai = new QTreeWidgetItem(asms, {Q(a.name) + (a.locked ? "  🔒" : ""),
+        auto* ai = new QTreeWidgetItem(asms, {Q(a.name),
                                              W && H && D ? QString("%1×%2×%3").arg(W->value).arg(H->value).arg(D->value) : QString()});
+        ai->setIcon(0, ic(a.locked ? "lock" : "cabinet"));
         ai->setData(0, Qt::UserRole, Q(a.id));
         ai->setFlags(ai->flags() | Qt::ItemIsUserCheckable);
         ai->setCheckState(0, a.visible ? Qt::Checked : Qt::Unchecked);
         if (const GeneratedAssembly* g = ctl_->generatedFor(a.id)) {
-            std::map<int, QTreeWidgetItem*> groups;
+            QTreeWidgetItem* folders[4] = {};
+            for (int f = 0; f < 4; ++f) {
+                bool any = false;
+                for (const auto& p : g->parts) any = any || folderOf(p.role) == f;
+                if (!any) continue;
+                folders[f] = new QTreeWidgetItem(ai, {folderNames[f]});
+                folders[f]->setIcon(0, ic("folder"));
+            }
             for (const auto& p : g->parts) {
-                QTreeWidgetItem*& grp = groups[int(p.role)];
-                if (!grp) grp = new QTreeWidgetItem(ai, {roleName(p.role)});
-                auto* pi = new QTreeWidgetItem(grp, {Q(p.name), QString("%1×%2×%3").arg(p.length, 0, 'f', 0).arg(p.width, 0, 'f', 0).arg(p.thickness, 0, 'f', 0)});
+                auto* pi = new QTreeWidgetItem(folders[folderOf(p.role)],
+                                               {Q(p.name), QString("%1×%2×%3").arg(p.length, 0, 'f', 0).arg(p.width, 0, 'f', 0).arg(p.thickness, 0, 'f', 0)});
+                pi->setIcon(0, ic("part"));
                 pi->setData(0, Qt::UserRole, Q(p.id));
             }
-            for (auto& [r, grp] : groups) grp->setText(1, QString("%1 шт").arg(grp->childCount()));
+            for (auto* f : folders) if (f) f->setText(1, QString("%1 шт").arg(f->childCount()));
+            // Фурнитура и крепёж: сводно по артикулам; щелчок выделяет деталь-носитель
+            std::map<std::string, std::pair<const HardwareItem*, int>> hw;
+            for (const auto& h : g->hardware) {
+                auto& e = hw[h.article];
+                if (!e.first) e.first = &h;
+                e.second += h.quantity;
+            }
+            if (!hw.empty()) {
+                auto* comp = new QTreeWidgetItem(ai, {"Фурнитура и крепёж"});
+                comp->setIcon(0, ic("folder"));
+                for (const auto& [art, e] : hw) {
+                    auto* hi = new QTreeWidgetItem(comp, {Q(e.first->name), QString("%1 шт").arg(e.second)});
+                    hi->setIcon(0, ic("fastener"));
+                    hi->setToolTip(0, "Артикул: " + Q(art));
+                }
+            }
         }
     }
     auto* imp = new QTreeWidgetItem(root, {QString("Импорт (%1)").arg(prj.imported.size())});
+    imp->setIcon(0, ic("folder"));
     for (const auto& o : prj.imported) {
-        auto* it = new QTreeWidgetItem(imp, {Q(o.name) + (o.locked ? "  🔒" : "")});
+        auto* it = new QTreeWidgetItem(imp, {Q(o.name)});
+        it->setIcon(0, ic(o.locked ? "lock" : "import"));
         it->setData(0, Qt::UserRole, Q(o.id));
         it->setFlags(it->flags() | Qt::ItemIsUserCheckable);
         it->setCheckState(0, o.visible ? Qt::Checked : Qt::Unchecked);
     }
     auto* cams = new QTreeWidgetItem(root, {QString("Камеры (%1)").arg(prj.cameras.size())});
+    cams->setIcon(0, ic("folder"));
     for (size_t i = 0; i < prj.cameras.size(); ++i) {
         auto* it = new QTreeWidgetItem(cams, {Q(prj.cameras[i].name)});
+        it->setIcon(0, ic("camera"));
         it->setData(0, Qt::UserRole + 1, int(i + 1));
         it->setToolTip(0, "Двойной щелчок — применить ракурс");
     }
     root->setExpanded(true);
     asms->setExpanded(true);
+    for (int i = 0; i < asms->childCount(); ++i) asms->child(i)->setExpanded(true);
     imp->setExpanded(true);
     if (!search_->text().isEmpty()) applyFilter(search_->text());
     // восстановить выделение

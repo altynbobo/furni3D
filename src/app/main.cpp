@@ -14,8 +14,8 @@ int main(int argc, char** argv) {
     QApplication::setOrganizationName("Furni3D");
     QApplication::setApplicationName("Furni3D");
     QApplication::setApplicationVersion("0.1.0");
-    QApplication::setWindowIcon(QIcon(":/furni3d.svg"));
-    f3d::applyTheme(app, QSettings().value("ui/dark", false).toBool());
+    QApplication::setWindowIcon(QIcon(":/furni3d.png"));
+    f3d::applyTheme(app, QSettings().value("ui/dark", true).toBool());
 
     f3d::MainWindow w;
     w.show();

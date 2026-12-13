@@ -3,7 +3,11 @@
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
-#include <QGroupBox>
+#include <QHash>
+#include <QHBoxLayout>
+#include <QPushButton>
+#include <QRegularExpression>
+#include <QToolButton>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
@@ -17,6 +21,41 @@
 namespace f3d {
 
 static QString Q(const std::string& s) { return QString::fromStdString(s); }
+
+// Сворачиваемый раздел панели свойств (как в макете: «Параметры», «Размеры», «Видимость» …).
+// Состояние «развёрнут/свёрнут» запоминается по заголовку на время работы программы.
+class Section : public QWidget {
+public:
+    explicit Section(const QString& title, bool open = true) : QWidget() {
+        const QString key = QString(title).remove(QRegularExpression(" \\(.*\\)"));
+        const bool isOpen = state.value(key, open);
+        auto* l = new QVBoxLayout(this);
+        l->setContentsMargins(0, 0, 0, 0);
+        l->setSpacing(4);
+        auto* h = new QToolButton;
+        h->setObjectName("sectionHeader");
+        h->setText(title);
+        h->setCheckable(true);
+        h->setChecked(isOpen);
+        h->setArrowType(isOpen ? Qt::DownArrow : Qt::RightArrow);
+        h->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        h->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        body_ = new QWidget;
+        body_->setVisible(isOpen);
+        l->addWidget(h);
+        l->addWidget(body_);
+        QObject::connect(h, &QToolButton::toggled, body_, [this, h, key](bool on) {
+            body_->setVisible(on);
+            h->setArrowType(on ? Qt::DownArrow : Qt::RightArrow);
+            state[key] = on;
+        });
+    }
+    QWidget* body() const { return body_; }
+
+private:
+    QWidget* body_;
+    static inline QHash<QString, bool> state;
+};
 static QString mm(double v) { return QString::number(v, 'f', v == std::floor(v) ? 0 : 1).replace('.', ','); }
 
 PropertyPanel::PropertyPanel(SceneController* ctl, QWidget* parent) : QWidget(parent), ctl_(ctl) {
@@ -33,7 +72,7 @@ PropertyPanel::PropertyPanel(SceneController* ctl, QWidget* parent) : QWidget(pa
 void PropertyPanel::clear() {
     body_ = new QWidget;
     lay_ = new QVBoxLayout(body_);
-    lay_->setContentsMargins(8, 8, 8, 8);
+    lay_->setContentsMargins(8, 8, 14, 8);
     lay_->setSpacing(8);
     scroll_->setWidget(body_);  // старый виджет удаляется областью прокрутки
 }
@@ -69,8 +108,8 @@ static QLabel* title(const QString& t, const QString& sub = {}) {
 void PropertyPanel::buildProject() {
     const Project& prj = ctl_->project();
     lay_->addWidget(title(Q(prj.info.name), "Проект"));
-    auto* box = new QGroupBox("Сводка");
-    auto* f = new QFormLayout(box);
+    auto* box = new Section("Сводка", true);
+    auto* f = new QFormLayout(box->body());
     size_t parts = 0, ops = 0;
     for (const auto& g : ctl_->generated()) {
         parts += g.parts.size();
@@ -92,8 +131,8 @@ void PropertyPanel::buildProject() {
 }
 
 QWidget* PropertyPanel::placementEditor(const Id& id, const Placement& pl, bool locked) {
-    auto* box = new QGroupBox("Размещение");
-    auto* f = new QFormLayout(box);
+    auto* box = new Section("Размещение", false);
+    auto* f = new QFormLayout(box->body());
     auto spin = [&](double v, double lo, double hi, const char* suffix) {
         auto* s = new QDoubleSpinBox;
         s->setRange(lo, hi);
@@ -126,6 +165,10 @@ void PropertyPanel::buildAssembly(const Assembly& a) {
     const Project& prj = ctl_->project();
     lay_->addWidget(title(Q(a.name), "Шкаф · ID " + Q(a.id).left(8) + (a.locked ? " · заблокирован" : "")));
 
+    // Выбор
+    auto* selSec = new Section("Выбор", true);
+    auto* selL = new QVBoxLayout(selSec->body());
+    selL->setContentsMargins(4, 0, 4, 0);
     auto* nameEdit = new QLineEdit(Q(a.name));
     nameEdit->setEnabled(!a.locked);
     const Id id = a.id;
@@ -134,11 +177,79 @@ void PropertyPanel::buildAssembly(const Assembly& a) {
         const Assembly* cur = ctl_->project().assembly(id);
         if (!n.empty() && cur && cur->name != n) QTimer::singleShot(0, this, [this, id, n] { ctl_->rename(id, n); });
     });
-    lay_->addWidget(nameEdit);
+    selL->addWidget(nameEdit);
+    lay_->addWidget(selSec);
+
+    // Параметры: габариты числом и основной материал (формулы — в разделе ниже)
+    auto* quick = new Section("Параметры", true);
+    auto* qf = new QFormLayout(quick->body());
+    qf->setContentsMargins(4, 0, 4, 0);
+    qf->setLabelAlignment(Qt::AlignLeft);
+    qf->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    for (const char* nm : {"H", "W", "D"}) {
+        const Parameter* p = a.params.find(nm);
+        if (!p) continue;
+        auto* sb = new QDoubleSpinBox;
+        sb->setRange(p->minValue, p->maxValue);
+        sb->setDecimals(1);
+        sb->setSingleStep(10);
+        sb->setSuffix(" мм");
+        sb->setKeyboardTracking(false);
+        sb->setValue(p->value);
+        sb->setEnabled(!a.locked);
+        sb->setButtonSymbols(QAbstractSpinBox::NoButtons);
+        bool numeric = false;
+        QString(Q(p->formula)).replace(',', '.').toDouble(&numeric);
+        if (!numeric) sb->setToolTip("Сейчас задано формулой: " + Q(p->formula) + "\nВвод числа заменит формулу.");
+        const std::string name = nm;
+        connect(sb, &QDoubleSpinBox::valueChanged, this, [this, id, name](double v) {
+            const std::string f = QString::number(v, 'g', 10).toStdString();
+            QTimer::singleShot(0, this, [this, id, name, f] { ctl_->setParameterFormula(id, name, f); });
+        });
+        static const QHash<QString, QString> shortNames{{"H", "Высота"}, {"W", "Ширина"}, {"D", "Глубина"}};
+        sb->setToolTip((sb->toolTip().isEmpty() ? QString() : sb->toolTip() + "\n") + Q(p->label) + " [" + Q(p->name) + "]");
+        qf->addRow(shortNames.value(Q(p->name), Q(p->name)) + ":", sb);
+    }
+    for (const auto& [slot, label] : {std::pair<const char*, const char*>{"body", "Материал"}, {"facade", "Фасады"}}) {
+        auto* cb = new QComboBox;
+        cb->setEnabled(!a.locked);
+        for (const auto& m : prj.materials) cb->addItem(Q(m.name), Q(m.id));
+        auto it = a.materialSlots.find(slot);
+        if (it != a.materialSlots.end()) cb->setCurrentIndex(cb->findData(Q(it->second)));
+        const std::string s = slot;
+        connect(cb, &QComboBox::activated, this, [this, cb, id, s](int) {
+            const Id mid = cb->currentData().toString().toStdString();
+            QTimer::singleShot(0, this, [this, id, s, mid] { ctl_->setMaterialSlot(id, s, mid); });
+        });
+        qf->addRow(QString(label) + ":", cb);
+    }
+    lay_->addWidget(quick);
+
+    // Действия (как «Features → Modify» в макете)
+    auto* actSec = new Section("Действия", true);
+    auto* al = new QHBoxLayout(actSec->body());
+    al->setContentsMargins(4, 0, 4, 0);
+    auto button = [&](const char* ic, const QString& tip) {
+        auto* b = new QPushButton(QIcon(QString(":/icons/%1.png").arg(ic)), QString());
+        b->setObjectName("actionButton");
+        b->setIconSize(QSize(22, 22));
+        b->setToolTip(tip);
+        al->addWidget(b);
+        return b;
+    };
+    const QString qid = Q(a.id);
+    connect(button("focus", "Фокус на изделии (Shift+F)"), &QPushButton::clicked, this, [this, qid] { emit focusRequested(qid); });
+    connect(button("eye", a.visible ? "Скрыть изделие" : "Показать изделие"), &QPushButton::clicked, this,
+            [this, id, vis = a.visible] { QTimer::singleShot(0, this, [this, id, vis] { ctl_->setVisible(id, !vis); }); });
+    connect(button("lock", a.locked ? "Разблокировать" : "Заблокировать от изменений"), &QPushButton::clicked, this,
+            [this, id, lk = a.locked] { QTimer::singleShot(0, this, [this, id, lk] { ctl_->setLocked(id, !lk); }); });
+    connect(button("holes", "Показать присадку (Ctrl+H)"), &QPushButton::clicked, this, [this] { emit toggleOperationsRequested(); });
+    al->addStretch(1);
+    lay_->addWidget(actSec);
 
     // Параметры с формулами
-    auto* pbox = new QGroupBox("Параметры");
-    auto* pl = new QVBoxLayout(pbox);
+    auto* pbox = new Section("Формулы и правила", false);
+    auto* pl = new QVBoxLayout(pbox->body());
     auto* phint = new QLabel("Значение или формула: W/2 − rule.door.gap, max(1; round(W/600)). Enter — пересчёт.");
     phint->setWordWrap(true);
     phint->setStyleSheet("color: gray; font-weight: normal");
@@ -192,8 +303,8 @@ void PropertyPanel::buildAssembly(const Assembly& a) {
     lay_->addWidget(pbox);
 
     // Материалы и кромки
-    auto* mbox = new QGroupBox("Материалы и кромка");
-    auto* mf = new QFormLayout(mbox);
+    auto* mbox = new Section("Материалы и кромка", false);
+    auto* mf = new QFormLayout(mbox->body());
     static const std::pair<const char*, const char*> mslots[] = {
         {"body", "Корпус"}, {"back", "Задняя стенка"}, {"facade", "Фасады"}, {"drawerBox", "Короб ящика"}, {"drawerBottom", "Дно ящика"}};
     for (const auto& [slot, label] : mslots) {
@@ -230,8 +341,8 @@ void PropertyPanel::buildAssembly(const Assembly& a) {
 
     // Что сделал пересчёт
     if (const GeneratedAssembly* g = ctl_->generatedFor(a.id)) {
-        auto* nbox = new QGroupBox("Результат пересчёта");
-        auto* nl = new QVBoxLayout(nbox);
+        auto* nbox = new Section("Результат пересчёта", true);
+        auto* nl = new QVBoxLayout(nbox->body());
         QStringList notes;
         for (const auto& n : g->notes) notes << "• " + Q(n);
         int hinges = 0, runners = 0;
@@ -251,8 +362,8 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
     const Project& prj = ctl_->project();
     const Assembly* a = prj.assembly(g.assemblyId);
     lay_->addWidget(title(Q(p.name), QString(roleName(p.role)) + " · " + (a ? Q(a->name) : QString()) + " · ID " + Q(p.id).left(8)));
-    auto* box = new QGroupBox("Деталь");
-    auto* f = new QFormLayout(box);
+    auto* box = new Section("Деталь", true);
+    auto* f = new QFormLayout(box->body());
     const Material* m = prj.material(p.materialId);
     f->addRow("Материал:", new QLabel(m ? Q(m->name) : "— не назначен —"));
     f->addRow("Ориентация:", new QLabel(orientName(p.orient)));
@@ -275,14 +386,14 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
     for (const auto& h : g.hardware)
         if (h.hostPartId == p.id) hw << QString("%1 × %2 (%3)").arg(Q(h.name)).arg(h.quantity).arg(Q(h.article));
     if (!hw.isEmpty()) {
-        auto* hb = new QGroupBox("Фурнитура");
-        auto* hl = new QVBoxLayout(hb);
+        auto* hb = new Section("Фурнитура", true);
+        auto* hl = new QVBoxLayout(hb->body());
         hl->addWidget(new QLabel(hw.join("\n")));
         lay_->addWidget(hb);
     }
 
-    auto* obox = new QGroupBox(QString("Операции (%1)").arg(p.ops.size()));
-    auto* ol = new QVBoxLayout(obox);
+    auto* obox = new Section(QString("Операции (%1)").arg(p.ops.size()), false);
+    auto* ol = new QVBoxLayout(obox->body());
     auto* t = new QTableWidget(int(p.ops.size()), 6);
     t->setHorizontalHeaderLabels({"Назначение", "Грань", "X", "Y", "Ø / ширина", "Глубина"});
     t->verticalHeader()->hide();

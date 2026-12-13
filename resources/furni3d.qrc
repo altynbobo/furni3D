@@ -40,5 +40,11 @@
     <file>icons/style_wire.png</file>
     <file>icons/style_xray.png</file>
     <file>icons/undo.png</file>
+    <file>icons/view_back.png</file>
+    <file>icons/view_front.png</file>
+    <file>icons/view_iso.png</file>
+    <file>icons/view_left.png</file>
+    <file>icons/view_right.png</file>
+    <file>icons/view_top.png</file>
   </qresource>
 </RCC>

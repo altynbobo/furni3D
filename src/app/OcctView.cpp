@@ -360,6 +360,9 @@ void OcctView::applyMode() {
 
     if (mode_ == WorkMode::Plan2D) {
         view_->SetProj(V3d_Zpos);
+        stdView_ = V3d_Zpos;
+        stdViewActive_ = true;
+        stdDir_ = view_->Camera()->Direction();
         view_->Camera()->SetProjectionType(Graphic3d_Camera::Projection_Orthographic);
         SetAllowRotation(false);
         AIS_MouseGestureMap& gm = ChangeMouseGestureMap();
@@ -456,20 +459,33 @@ void OcctView::setGridStep(double mm) {
 }
 
 // Видимая сетка на полу (плоскость Z = 0) с шагом привязки; на большой площади линии прореживаются
+// Сетка — в плоскости текущего стандартного вида (сверху — на полу, спереди/сзади — на задней/передней
+// границе сцены, сбоку — на боковой), за изделиями. В аксонометрии и при свободном вращении не показывается.
 void OcctView::updateGrid() {
     if (viewer_.IsNull()) return;
-    if (gridStep_ <= 0 || mode_ == WorkMode::Render) {
+    if (!stdViewActive_ || mode_ == WorkMode::Render) {
         viewer_->DeactivateGrid();
         return;
     }
     Bnd_Box bb;
     for (auto it = shapes_.cbegin(); it != shapes_.cend(); ++it)
         if (it.value() != ground_) BRepBndLib::Add(it.value()->Shape(), bb);
-    double x0 = -1000, y0 = -1000, z0 = 0, x1 = 1000, y1 = 1000, z1 = 0;
+    double x0 = -1000, y0 = -1000, z0 = 0, x1 = 1000, y1 = 1000, z1 = 2400;
     if (!bb.IsVoid()) bb.Get(x0, y0, z0, x1, y1, z1);
-    const double size = std::max(x1 - x0, y1 - y0) / 2 + 2000;
-    double vis = gridStep_;
+    gp_Ax3 plane;
+    double ua, ub, va, vb;  // границы сцены в осях плоскости
+    switch (stdView_) {
+        case V3d_Yneg: plane = gp_Ax3(gp_Pnt(0, y1 + 1, 0), gp_Dir(0, 1, 0), gp_Dir(1, 0, 0)); ua = x0; ub = x1; va = z0; vb = z1; break;
+        case V3d_Ypos: plane = gp_Ax3(gp_Pnt(0, y0 - 1, 0), gp_Dir(0, -1, 0), gp_Dir(1, 0, 0)); ua = x0; ub = x1; va = z0; vb = z1; break;
+        case V3d_Xneg: plane = gp_Ax3(gp_Pnt(x1 + 1, 0, 0), gp_Dir(1, 0, 0), gp_Dir(0, 1, 0)); ua = y0; ub = y1; va = z0; vb = z1; break;
+        case V3d_Xpos: plane = gp_Ax3(gp_Pnt(x0 - 1, 0, 0), gp_Dir(-1, 0, 0), gp_Dir(0, 1, 0)); ua = y0; ub = y1; va = z0; vb = z1; break;
+        default: plane = gp_Ax3(gp_Pnt(0, 0, std::min(0.0, z0) - 1), gp_Dir(0, 0, 1), gp_Dir(1, 0, 0)); ua = x0; ub = x1; va = y0; vb = y1; break;
+    }
+    // для левых систем координат (вид сзади/справа) ось V смотрит «не туда» — размер берём симметрично
+    const double size = std::max({std::fabs(ua), std::fabs(ub), std::fabs(va), std::fabs(vb)}) + 1500;
+    double vis = gridStep_ > 0 ? gridStep_ : 100;  // без привязки к сетке — справочная сетка 100 мм
     while (2 * size / vis > 400) vis *= (vis * 2 == 100 || vis * 2 == 1000 ? 2 : 5);  // не больше ~400 линий
+    viewer_->SetPrivilegedPlane(plane);
     viewer_->SetRectangularGridValues(0, 0, vis, vis, 0);
     viewer_->SetRectangularGridGraphicValues(size, size, 0);
     viewer_->SetGridEcho(false);
@@ -502,6 +518,10 @@ void OcctView::setStandardView(V3d_TypeOfOrientation o) {
     if (view_.IsNull()) return;
     view_->SetProj(o);
     view_->FitAll(0.08, false);
+    stdView_ = o;
+    stdViewActive_ = o == V3d_Yneg || o == V3d_Ypos || o == V3d_Xneg || o == V3d_Xpos || o == V3d_Zpos;
+    stdDir_ = view_->Camera()->Direction();
+    updateGrid();
     view_->Invalidate();
     update();
 }
@@ -688,6 +708,16 @@ bool OcctView::floorPoint(const Graphic3d_Vec2i& px, double z, gp_Pnt& out) cons
     return true;
 }
 
+bool OcctView::planePoint(const Graphic3d_Vec2i& px, const gp_Pnt& o, const gp_Dir& n, gp_Pnt& out) const {
+    double X, Y, Z, Vx, Vy, Vz;
+    view_->ConvertWithProj(px.x(), px.y(), X, Y, Z, Vx, Vy, Vz);
+    const double den = Vx * n.X() + Vy * n.Y() + Vz * n.Z();
+    if (std::fabs(den) < 1e-6) return false;
+    const double t = ((o.X() - X) * n.X() + (o.Y() - Y) * n.Y() + (o.Z() - Z) * n.Z()) / den;
+    out.SetCoord(X + t * Vx, Y + t * Vy, Z + t * Vz);
+    return true;
+}
+
 void OcctView::applyDragPreview(double dx, double dy) {
     gp_Trsf tr;
     tr.SetTranslation(gp_Vec(dx, dy, 0));
@@ -821,8 +851,14 @@ void OcctView::mousePressEvent(QMouseEvent* e) {
                 pressShift_ = e->modifiers() & Qt::ShiftModifier;
                 dragPressPx_ = pos;
                 dragZ_ = 0;
-                if (ctx_->MainSelector()->NbPicked() > 0) dragZ_ = ctx_->MainSelector()->PickedPoint(1).Z();
-                if (!floorPoint(pos, dragZ_, dragStart_)) dragCandidate_ = false;
+                gp_Pnt picked(0, 0, 0);
+                if (ctx_->MainSelector()->NbPicked() > 0) { picked = ctx_->MainSelector()->PickedPoint(1); dragZ_ = picked.Z(); }
+                // Плоскость перетаскивания: при взгляде сверху/сбоку-сверху — пол; при виде спереди/сбоку —
+                // вертикальная плоскость через точку захвата (высота не меняется, двигаем только по полу)
+                const gp_Dir vd = view_->Camera()->Direction();
+                if (std::fabs(vd.Z()) > 0.3) { dragOrigin_ = gp_Pnt(0, 0, dragZ_); dragNormal_ = gp_Dir(0, 0, 1); }
+                else { dragOrigin_ = picked; dragNormal_ = gp_Dir(vd.X(), vd.Y(), 0); }
+                if (!planePoint(pos, dragOrigin_, dragNormal_, dragStart_)) dragCandidate_ = false;
                 if (dragCandidate_) return;  // не передаём в навигацию: ЛКМ по изделию не вращает вид
             }
         }
@@ -917,7 +953,7 @@ void OcctView::mouseMoveEvent(QMouseEvent* e) {
             collectDragBoxes();
         }
         gp_Pnt p;
-        if (floorPoint(pos, dragZ_, p)) {
+        if (planePoint(pos, dragOrigin_, dragNormal_, p)) {
             dragDx_ = p.X() - dragStart_.X();
             dragDy_ = p.Y() - dragStart_.Y();
             int lockAxis = -1;  // Shift — только вдоль одной оси
@@ -978,6 +1014,11 @@ void OcctView::OnSelectionChanged(const Handle(AIS_InteractiveContext)& ctx, con
 
 void OcctView::handleViewRedraw(const Handle(AIS_InteractiveContext)& ctx, const Handle(V3d_View)& view) {
     AIS_ViewController::handleViewRedraw(ctx, view);
+    if (stdViewActive_ && view_->Camera()->Direction().Angle(stdDir_) > 0.01) {  // повернули мышью — уже не стандартный вид
+        stdViewActive_ = false;
+        updateGrid();
+        emit standardViewLeft();
+    }
     if (myToAskNextFrame) QMetaObject::invokeMethod(this, [this] { update(); }, Qt::QueuedConnection);
 }
 

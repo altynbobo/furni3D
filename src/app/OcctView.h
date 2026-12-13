@@ -87,6 +87,7 @@ signals:
     void moveFinished(const QStringList& ids, double dx, double dy);
     void dragInfo(const QString& text);                  // пусто — перетаскивание закончено
     void nudgeRequested(double dx, double dy);           // стрелки: сдвиг выбранного
+    void standardViewLeft();                              // вид повернули мышью — снять отметку кнопки вида
 
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -112,6 +113,7 @@ private:
     void requestRedraw() { update(); }
     QString topOf(const QString& id) const { return partAssembly_.value(id, id); }
     bool floorPoint(const Graphic3d_Vec2i& px, double z, gp_Pnt& out) const;
+    bool planePoint(const Graphic3d_Vec2i& px, const gp_Pnt& origin, const gp_Dir& normal, gp_Pnt& out) const;
     void applyDragPreview(double dx, double dy);
     void collectDragBoxes();
     void showGuides(const SnapResult& r);
@@ -155,6 +157,12 @@ private:
     DisplayStyle style_ = DisplayStyle::ShadedEdges;
     QHash<QString, Material> mats_;          // материал каждого объекта (для смены вида и обратно)
     double gridStep_ = 0;
+    // текущий стандартный вид (сетка видна только в нём, не в аксонометрии и не при свободном вращении)
+    V3d_TypeOfOrientation stdView_ = V3d_XposYnegZpos;
+    bool stdViewActive_ = false;
+    gp_Dir stdDir_{0, 0, 1};
+    gp_Pnt dragOrigin_;
+    gp_Dir dragNormal_{0, 0, 1};
     bool axesVisible_ = true;
     int renderPasses_ = 256;
     QTimer progressive_;

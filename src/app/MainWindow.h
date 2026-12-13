@@ -85,6 +85,8 @@ private:
     QToolButton* gridBtn_ = nullptr;
     QAction* actSnap_ = nullptr;
     QAction* actGrid_ = nullptr;
+    QList<QAction*> viewActions_;
+    QActionGroup* viewGroup_ = nullptr;
     double gridStep_ = 10;
     void updateSnapButtons();
     QToolBar* renderBar_;

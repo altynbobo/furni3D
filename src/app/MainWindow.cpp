@@ -531,11 +531,22 @@ void MainWindow::buildActions() {
     QAction* aFit = act(vw, "Показать всё", QKeySequence("F"), [this] { view_->fitAll(); });
     QAction* aFocus = act(vw, "Фокус на выбранном", QKeySequence("Shift+F"), [this] { view_->focusSelection(); });
     QMenu* std = vw->addMenu("Стандартные виды");
-    struct V { const char* n; V3d_TypeOfOrientation o; const char* k; };
-    for (const V& v : {V{"Спереди", V3d_Yneg, "Ctrl+Alt+1"}, V{"Сзади", V3d_Ypos, "Ctrl+Alt+2"}, V{"Слева", V3d_Xneg, "Ctrl+Alt+3"},
-                       V{"Справа", V3d_Xpos, "Ctrl+Alt+4"}, V{"Сверху", V3d_Zpos, "Ctrl+Alt+5"},
-                       V{"Изометрия", V3d_XposYnegZpos, "Ctrl+Alt+0"}})
-        act(std, v.n, QKeySequence(v.k), [this, o = v.o] { view_->setStandardView(o); });
+    viewGroup_ = new QActionGroup(this);
+    viewGroup_->setExclusionPolicy(QActionGroup::ExclusionPolicy::ExclusiveOptional);
+    struct V { const char* n; V3d_TypeOfOrientation o; const char* k; const char* ic; };
+    for (const V& v : {V{"Спереди", V3d_Yneg, "Ctrl+Alt+1", "view_front"}, V{"Сзади", V3d_Ypos, "Ctrl+Alt+2", "view_back"},
+                       V{"Слева", V3d_Xneg, "Ctrl+Alt+3", "view_left"}, V{"Справа", V3d_Xpos, "Ctrl+Alt+4", "view_right"},
+                       V{"Сверху", V3d_Zpos, "Ctrl+Alt+5", "view_top"}, V{"Аксонометрия", V3d_XposYnegZpos, "Ctrl+Alt+0", "view_iso"}}) {
+        QAction* a = act(std, v.n, QKeySequence(v.k), [this, o = v.o] { view_->setStandardView(o); },
+                         QString("Вид %1 (%2)").arg(QString(v.n).toLower(), v.k));
+        a->setIcon(icon(v.ic));
+        a->setCheckable(true);
+        viewGroup_->addAction(a);
+        viewActions_ << a;
+    }
+    connect(view_, &OcctView::standardViewLeft, this, [this] {
+        if (QAction* c = viewGroup_->checkedAction()) c->setChecked(false);
+    });
     QSettings st0;
     gridStep_ = st0.value("snap/gridStep", 10.0).toDouble();
     actSnap_ = act(vw, "Привязки к изделиям", QKeySequence("F3"), [this] {
@@ -639,6 +650,8 @@ void MainWindow::buildActions() {
     QToolBar* tbStyle = bar("Вид отображения", "tbStyle");
     tbStyle->setToolButtonStyle(Qt::ToolButtonIconOnly);
     tbStyle->setIconSize(QSize(24, 24));
+    for (QAction* a : viewActions_) tbStyle->addAction(a);  // виды: спереди, сзади, слева, справа, сверху, аксонометрия
+    tbStyle->addSeparator();
     auto* styleGroup = new QActionGroup(this);
     QMenu* styleMenu = vw->addMenu("Вид отображения");
     const int savedStyle = QSettings().value("ui/displayStyle", int(DisplayStyle::ShadedEdges)).toInt();
@@ -755,6 +768,7 @@ std::vector<Id> MainWindow::targets() const {
 
 void MainWindow::setMode(WorkMode m) {
     view_->setWorkMode(m);
+    if (m == WorkMode::Plan2D && viewActions_.size() > 4) viewActions_[4]->setChecked(true);  // план — вид сверху
     renderBar_->setVisible(m == WorkMode::Render);
     act2D_->setChecked(m == WorkMode::Plan2D);
     act3D_->setChecked(m == WorkMode::Model3D);

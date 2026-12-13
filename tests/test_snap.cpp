@@ -69,8 +69,30 @@ int main() {
         SnapResult r = snapMove(box(1850, 0, 3650, 619), left, -142, 0, opt);  // левый край на 1708 — внутри соседа
         CHECK(r.x.kind == SnapKind::Touch);
         CHECK_NEAR(r.dx, -50, 1e-9);  // встал на 1800
-        SnapResult deep = snapMove(box(1850, 0, 3650, 619), left, -1000, 0, opt);  // заехал на 950 мм (> 30 %) — не трогаем
-        CHECK(deep.x.kind != SnapKind::Touch);
+        // заехал глубоко (950 мм) — всё равно не пересекает: выталкивается вплотную
+        SnapResult deep = snapMove(box(1850, 0, 3650, 619), left, -1000, 0, opt);
+        CHECK(deep.x.kind == SnapKind::Touch);
+        CHECK_NEAR(deep.dx, -50, 1e-9);
+        // почти насквозь (центр уже левее центра соседа) — выталкивается с той стороны, где меньше проникновение
+        SnapResult through = snapMove(box(1850, 0, 3650, 619), left, -3000, 0, opt);  // x: -1150..650
+        const double x0 = 1850 - 3000 + (through.dx + 3000), x1 = x0 + 1800;
+        CHECK(x1 <= 0 + 1e-9 || x0 >= 1800 - 1e-9);
+        // при выключенном запрете пересечений — как раньше
+        SnapOptions ov = opt;
+        ov.noOverlap = false;
+        CHECK(snapMove(box(1850, 0, 3650, 619), left, -1000, 0, ov).x.kind != SnapKind::Touch);
+        // между двумя соседями: не пересекает ни одного
+        const std::vector<Box3> two = {box(0, 0, 1800, 619), box(2000, 0, 3800, 619)};
+        SnapResult mid = snapMove(box(5000, 0, 5600, 619), two, -3300, 0, opt);  // 1700..2300 — задевает оба
+        const double m0 = 5000 + mid.dx, m1 = m0 + 600;
+        bool clear = true;
+        for (const auto& b : two) clear = clear && (m1 <= b.lo[0] + 1e-6 || m0 >= b.hi[0] - 1e-6 || 619 + mid.dy <= b.lo[1] + 1e-6 || mid.dy >= b.hi[1] - 1e-6);
+        CHECK(clear || mid.overlapping);  // либо вытолкнуто, либо честно сообщено, что места нет
+        // узкий модуль 150 мм в зазор 200 мм — помещается
+        SnapResult fit = snapMove(box(5000, 0, 5150, 619), two, -3100, 0, opt);  // 1900..2050
+        CHECK(!fit.overlapping);
+        const double f0 = 5000 + fit.dx;
+        CHECK(f0 >= 1800 - 1e-6 && f0 + 150 <= 2000 + 1e-6);
     }
     // всё выключено — сдвиг без изменений
     {

@@ -3,6 +3,7 @@
     <file>furni3d.svg</file>
     <file>furni3d.png</file>
     <file>icons/assembly.png</file>
+    <file>icons/axes.png</file>
     <file>icons/cabinet.png</file>
     <file>icons/camera.png</file>
     <file>icons/check.png</file>
@@ -15,6 +16,7 @@
     <file>icons/fit.png</file>
     <file>icons/focus.png</file>
     <file>icons/folder.png</file>
+    <file>icons/grid.png</file>
     <file>icons/holes.png</file>
     <file>icons/image.png</file>
     <file>icons/import.png</file>
@@ -32,6 +34,11 @@
     <file>icons/rotate.png</file>
     <file>icons/save.png</file>
     <file>icons/search.png</file>
+    <file>icons/style_edges.png</file>
+    <file>icons/style_hidden.png</file>
+    <file>icons/style_shaded.png</file>
+    <file>icons/style_wire.png</file>
+    <file>icons/style_xray.png</file>
     <file>icons/undo.png</file>
   </qresource>
 </RCC>

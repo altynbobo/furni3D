@@ -21,6 +21,8 @@
 namespace f3d {
 
 enum class WorkMode { Plan2D, Model3D, Render };
+// Вид отображения в режимах 2D/3D (как панель видов в Базисе)
+enum class DisplayStyle { Wireframe, Shaded, ShadedEdges, HiddenLines, XRay };
 
 class OcctView : public QWidget, public AIS_ViewController {
     Q_OBJECT
@@ -55,7 +57,10 @@ public:
     void setObjectNames(const QHash<QString, QString>& names) { names_ = names; }
     // Привязки при перемещении: к изделиям и к сетке (шаг, мм; 0 — выкл)
     void setSnapObjects(bool on) { snapOpt_.objects = on; }
-    void setGridStep(double mm) { snapOpt_.grid = mm; }
+    void setGridStep(double mm);
+    void setDisplayStyle(DisplayStyle s);
+    DisplayStyle displayStyle() const { return style_; }
+    void setAxesVisible(bool on);
     const SnapOptions& snapOptions() const { return snapOpt_; }
     void cancelDrag();
     void setObjectVisible(const Id& id, bool visible);
@@ -100,6 +105,8 @@ private:
     void initViewer();
     void applyMode();
     void applyMaterial(const Handle(AIS_Shape)& s, const Material* m, bool imported = false);
+    void applyStyle(const Handle(AIS_Shape)& s);  // вид отображения для одного объекта
+    void updateGrid();
     Handle(AIS_Shape) makePresentation(const Project& prj, const PartShape& ps);
     void updateGround();
     void requestRedraw() { update(); }
@@ -144,6 +151,11 @@ private:
     QStringList otherIds_;
     std::vector<Handle(AIS_Shape)> guides_;
     QString typed_;  // число, набранное во время перетаскивания
+    double lastFreeDx_ = 0, lastFreeDy_ = 0;  // последнее положение без пересечений
+    DisplayStyle style_ = DisplayStyle::ShadedEdges;
+    QHash<QString, Material> mats_;          // материал каждого объекта (для смены вида и обратно)
+    double gridStep_ = 0;
+    bool axesVisible_ = true;
     int renderPasses_ = 256;
     QTimer progressive_;
 };

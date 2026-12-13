@@ -635,6 +635,46 @@ void MainWindow::buildActions() {
     tbView->addAction(aShot);
     addToolBarBreak();
 
+    // Вид отображения (как панель видов в Базисе): каркас, тонированный, с рёбрами, скрытые линии, рентген, оси, сетка
+    QToolBar* tbStyle = bar("Вид отображения", "tbStyle");
+    tbStyle->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    tbStyle->setIconSize(QSize(24, 24));
+    auto* styleGroup = new QActionGroup(this);
+    QMenu* styleMenu = vw->addMenu("Вид отображения");
+    const int savedStyle = QSettings().value("ui/displayStyle", int(DisplayStyle::ShadedEdges)).toInt();
+    struct St { DisplayStyle s; const char* ic; const char* name; const char* key; };
+    for (const St& v : {St{DisplayStyle::Wireframe, "style_wire", "Каркас", "Alt+1"},
+                        St{DisplayStyle::Shaded, "style_shaded", "Тонированный", "Alt+2"},
+                        St{DisplayStyle::ShadedEdges, "style_edges", "Тонированный с рёбрами", "Alt+3"},
+                        St{DisplayStyle::HiddenLines, "style_hidden", "Без невидимых линий (чертёжный)", "Alt+4"},
+                        St{DisplayStyle::XRay, "style_xray", "Полупрозрачный (рентген)", "Alt+5"}}) {
+        QAction* a = styleMenu->addAction(icon(v.ic), v.name);
+        a->setShortcut(QKeySequence(v.key));
+        a->setToolTip(QString("%1 (%2)").arg(v.name, v.key));
+        a->setCheckable(true);
+        a->setChecked(int(v.s) == savedStyle);
+        styleGroup->addAction(a);
+        tbStyle->addAction(a);
+        connect(a, &QAction::triggered, this, [this, s = v.s] {
+            view_->setDisplayStyle(s);
+            QSettings().setValue("ui/displayStyle", int(s));
+        });
+    }
+    view_->setDisplayStyle(DisplayStyle(savedStyle));
+    tbStyle->addSeparator();
+    QAction* aAxes = styleMenu->addAction(icon("axes"), "Система координат");
+    aAxes->setCheckable(true);
+    aAxes->setChecked(QSettings().value("ui/axes", true).toBool());
+    aAxes->setToolTip("Показать/скрыть оси координат");
+    connect(aAxes, &QAction::toggled, this, [this](bool on) {
+        view_->setAxesVisible(on);
+        QSettings().setValue("ui/axes", on);
+    });
+    view_->setAxesVisible(aAxes->isChecked());
+    tbStyle->addAction(aAxes);
+    actGrid_->setIcon(icon("grid"));
+    tbStyle->addAction(actGrid_);
+
     renderBar_ = addToolBar("Рендер");
     renderBar_->setObjectName("tbRender");
     renderBar_->addWidget(new QLabel(" Качество: "));

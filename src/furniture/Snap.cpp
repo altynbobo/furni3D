@@ -79,6 +79,41 @@ SnapResult snapMove(const Box3& moving, const std::vector<Box3>& others, double 
     // ось Y проверяем уже с поправленным X (ряд определяется по итоговому положению)
     const Candidate cy = snapAxis(moving, others, dy, r.dx, 1, opt);
     if (cy.kind != SnapKind::None) { r.dy += cy.shift; r.y = {cy.kind, cy.target, cy.line}; }
+
+    // Без пересечений: если изделие всё равно оказалось внутри соседа (быстрое движение мыши
+    // проскочило зону привязки), выталкиваем его вплотную по направлению наименьшего проникновения.
+    if (opt.noOverlap && opt.objects) {
+        // выталкиваем вдоль основного направления движения мыши (шкаф тянут вбок — он и встаёт сбоку)
+        const int axis = std::fabs(dx) >= std::fabs(dy) ? 0 : 1;
+        auto hits = [&](const Box3& b) {
+            const double eps = 1e-6;
+            return moving.lo[0] + r.dx < b.hi[0] - eps && b.lo[0] < moving.hi[0] + r.dx - eps &&
+                   moving.lo[1] + r.dy < b.hi[1] - eps && b.lo[1] < moving.hi[1] + r.dy - eps &&
+                   moving.lo[2] < b.hi[2] - eps && b.lo[2] < moving.hi[2] - eps;
+        };
+        for (int pass = 0; pass < 2; ++pass) {  // 1-й проход — вдоль движения, 2-й — поперёк (если вдоль не вышло)
+            const int ax = pass == 0 ? axis : 1 - axis;
+            for (int iter = 0; iter < 6; ++iter) {
+                bool moved = false;
+                for (int i = 0; i < int(others.size()); ++i) {
+                    const Box3& o = others[i];
+                    if (!hits(o)) continue;
+                    double& d = ax == 0 ? r.dx : r.dy;
+                    const double lo = moving.lo[ax] + d, hi = moving.hi[ax] + d;
+                    const double toLow = o.lo[ax] - hi, toHigh = o.hi[ax] - lo;  // встать перед соседом / за ним
+                    const bool low = std::fabs(toLow) <= std::fabs(toHigh);
+                    d += low ? toLow : toHigh;
+                    (ax == 0 ? r.x : r.y) = SnapAxis{SnapKind::Touch, i, low ? o.lo[ax] : o.hi[ax]};
+                    moved = true;
+                }
+                if (!moved) break;
+            }
+            bool any = false;
+            for (const auto& o : others) any = any || hits(o);
+            r.overlapping = any;
+            if (!any) break;
+        }
+    }
     return r;
 }
 

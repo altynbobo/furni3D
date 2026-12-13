@@ -2,6 +2,7 @@
 
 #include <AIS_InteractiveObject.hxx>
 #include <Aspect_DisplayConnection.hxx>
+#include <Aspect_Grid.hxx>
 #include <Aspect_ScrollDelta.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
@@ -139,7 +140,7 @@ void OcctView::initViewer() {
     view_->ChangeRenderingParams().NbMsaaSamples = 4;
     view_->ChangeRenderingParams().IsAntialiasingEnabled = true;
     view_->ChangeRenderingParams().ToneMappingMethod = Graphic3d_ToneMappingMethod_Filmic;
-    view_->TriedronDisplay(Aspect_TOTP_LEFT_LOWER, Quantity_NOC_GRAY40, 0.08, V3d_ZBUFFER);
+    if (axesVisible_) view_->TriedronDisplay(Aspect_TOTP_LEFT_LOWER, Quantity_NOC_GRAY40, 0.08, V3d_ZBUFFER);
     view_->SetProj(V3d_XposYnegZpos);
     view_->Camera()->SetProjectionType(Graphic3d_Camera::Projection_Orthographic);
 
@@ -167,6 +168,7 @@ void OcctView::setDarkBackground(bool dark) {
     else
         view_->SetBgGradientColors(Quantity_Color(0.93, 0.95, 0.97, Quantity_TOC_sRGB), Quantity_Color(0.78, 0.81, 0.85, Quantity_TOC_sRGB),
                                    Aspect_GradientFillMethod_Vertical);
+    updateGrid();
     view_->Invalidate();
     update();
 }
@@ -189,6 +191,8 @@ void OcctView::applyMaterial(const Handle(AIS_Shape)& s, const Material* m, bool
     (void)imported;
     s->SetMaterial(mat);
     s->SetColor(c);
+    if (Handle(TCollection_HAsciiString) o = Handle(TCollection_HAsciiString)::DownCast(s->GetOwner()); !o.IsNull())
+        mats_.insert(QString::fromUtf8(o->ToCString()), m ? *m : Material{});
     if (m && m->kind == MaterialKind::Glass) s->SetTransparency(0.7);
 }
 
@@ -223,9 +227,11 @@ void OcctView::setPartShapes(const Project& prj, const std::vector<PartShape>& s
         const QString id = QString::fromStdString(ps.partId);
         shapes_.insert(id, s);
         partAssembly_.insert(id, QString::fromStdString(ps.assemblyId));
-        ctx_->Display(s, AIS_Shaded, 0, false);
+        applyStyle(s);
+        ctx_->Display(s, s->DisplayMode(), 0, false);
     }
     updateGround();
+    updateGrid();
     if (fit) fitAll();
     view_->Invalidate();
     update();
@@ -247,12 +253,14 @@ void OcctView::updatePartShapes(const Project& prj, const std::vector<PartShape>
             ctx_->ResetLocation(it.value());  // снять предпросмотр перетаскивания
             it.value()->SetShape(ps.shape);
             applyMaterial(it.value(), prj.material(ps.materialId));
+            applyStyle(it.value());
             ctx_->Redisplay(it.value(), false);
         } else if (!ps.shape.IsNull()) {
             Handle(AIS_Shape) s = makePresentation(prj, ps);
             shapes_.insert(q, s);
             partAssembly_.insert(q, QString::fromStdString(ps.assemblyId));
-            ctx_->Display(s, AIS_Shaded, 0, false);
+            applyStyle(s);
+            ctx_->Display(s, s->DisplayMode(), 0, false);
         }
     }
     updateGround();
@@ -279,7 +287,8 @@ void OcctView::setImported(const Project& prj) {
         m.roughness = 0.4;
         applyMaterial(a, &m, true);
         shapes_.insert(QString::fromStdString(o.id), a);
-        ctx_->Display(a, AIS_Shaded, 0, false);
+        applyStyle(a);
+        ctx_->Display(a, a->DisplayMode(), 0, false);
     }
     updateGround();
     update();
@@ -342,12 +351,12 @@ void OcctView::applyMode() {
     amb_->SetIntensity(render && quality_ == 1 ? 0.7f : 0.45f);
     viewer_->UpdateLights();
 
-    const bool boundaries = !render;
-    ctx_->DefaultDrawer()->SetFaceBoundaryDraw(boundaries);
     for (auto it = shapes_.cbegin(); it != shapes_.cend(); ++it) {
-        it.value()->Attributes()->SetFaceBoundaryDraw(boundaries);
+        applyStyle(it.value());
+        ctx_->SetDisplayMode(it.value(), it.value()->DisplayMode(), false);
         ctx_->Redisplay(it.value(), false);
     }
+    if (!render && style_ == DisplayStyle::HiddenLines) p.ShadingModel = Graphic3d_TypeOfShadingModel_Unlit;
 
     if (mode_ == WorkMode::Plan2D) {
         view_->SetProj(V3d_Zpos);
@@ -392,8 +401,83 @@ void OcctView::applyMode() {
         }
     }
     updateGround();
+    updateGrid();
     view_->Invalidate();
     update();
+}
+
+// Вид отображения одного объекта. В режиме Render всегда тонированный без рёбер.
+void OcctView::applyStyle(const Handle(AIS_Shape)& s) {
+    if (s.IsNull() || s == ground_) return;
+    const bool render = mode_ == WorkMode::Render;
+    const DisplayStyle st = render ? DisplayStyle::Shaded : style_;
+    QString id;
+    if (Handle(TCollection_HAsciiString) o = Handle(TCollection_HAsciiString)::DownCast(s->GetOwner()); !o.IsNull())
+        id = QString::fromUtf8(o->ToCString());
+    const Material m = mats_.value(id);
+    s->SetDisplayMode(st == DisplayStyle::Wireframe ? AIS_WireFrame : AIS_Shaded);
+    s->Attributes()->SetFaceBoundaryDraw(st == DisplayStyle::ShadedEdges || st == DisplayStyle::HiddenLines || st == DisplayStyle::XRay);
+    if (st == DisplayStyle::Wireframe) {
+        s->Attributes()->SetWireAspect(new Prs3d_LineAspect(darkBg_ ? Quantity_Color(0.75, 0.85, 0.92, Quantity_TOC_sRGB)
+                                                                    : Quantity_Color(0.15, 0.18, 0.22, Quantity_TOC_sRGB),
+                                                            Aspect_TOL_SOLID, 1.0));
+    }
+    if (st == DisplayStyle::HiddenLines) {
+        // «чертёжный» вид: белые грани без освещения, тёмные рёбра — невидимые линии закрыты гранями
+        s->SetColor(Quantity_Color(0.97, 0.97, 0.97, Quantity_TOC_sRGB));
+        s->Attributes()->SetFaceBoundaryAspect(new Prs3d_LineAspect(Quantity_Color(0.1, 0.1, 0.1, Quantity_TOC_RGB), Aspect_TOL_SOLID, 1.2));
+    } else {
+        s->SetColor(hexColor(m.color));
+        s->Attributes()->SetFaceBoundaryAspect(
+            new Prs3d_LineAspect(Quantity_Color(0.25, 0.27, 0.3, Quantity_TOC_RGB), Aspect_TOL_SOLID, 1.0));
+    }
+    const bool glass = m.kind == MaterialKind::Glass;
+    s->SetTransparency(st == DisplayStyle::XRay ? 0.65 : (glass ? 0.7 : 0.0));
+}
+
+void OcctView::setDisplayStyle(DisplayStyle st) {
+    style_ = st;
+    if (initialized_) applyMode();
+}
+
+void OcctView::setAxesVisible(bool on) {
+    axesVisible_ = on;
+    if (view_.IsNull()) return;
+    if (on) view_->TriedronDisplay(Aspect_TOTP_LEFT_LOWER, Quantity_NOC_GRAY40, 0.08, V3d_ZBUFFER);
+    else view_->TriedronErase();
+    view_->Invalidate();
+    update();
+}
+
+void OcctView::setGridStep(double mm) {
+    snapOpt_.grid = mm;
+    gridStep_ = mm;
+    if (initialized_) { updateGrid(); update(); }
+}
+
+// Видимая сетка на полу (плоскость Z = 0) с шагом привязки; на большой площади линии прореживаются
+void OcctView::updateGrid() {
+    if (viewer_.IsNull()) return;
+    if (gridStep_ <= 0 || mode_ == WorkMode::Render) {
+        viewer_->DeactivateGrid();
+        return;
+    }
+    Bnd_Box bb;
+    for (auto it = shapes_.cbegin(); it != shapes_.cend(); ++it)
+        if (it.value() != ground_) BRepBndLib::Add(it.value()->Shape(), bb);
+    double x0 = -1000, y0 = -1000, z0 = 0, x1 = 1000, y1 = 1000, z1 = 0;
+    if (!bb.IsVoid()) bb.Get(x0, y0, z0, x1, y1, z1);
+    const double size = std::max(x1 - x0, y1 - y0) / 2 + 2000;
+    double vis = gridStep_;
+    while (2 * size / vis > 400) vis *= (vis * 2 == 100 || vis * 2 == 1000 ? 2 : 5);  // не больше ~400 линий
+    viewer_->SetRectangularGridValues(0, 0, vis, vis, 0);
+    viewer_->SetRectangularGridGraphicValues(size, size, 0);
+    viewer_->SetGridEcho(false);
+    viewer_->ActivateGrid(Aspect_GT_Rectangular, Aspect_GDM_Lines);
+    if (Handle(Aspect_Grid) g = viewer_->Grid(); !g.IsNull())
+        g->SetColors(darkBg_ ? Quantity_Color(0.30, 0.36, 0.43, Quantity_TOC_sRGB) : Quantity_Color(0.72, 0.76, 0.80, Quantity_TOC_sRGB),
+                     darkBg_ ? Quantity_Color(0.40, 0.50, 0.60, Quantity_TOC_sRGB) : Quantity_Color(0.55, 0.60, 0.66, Quantity_TOC_sRGB));
+    view_->Invalidate();
 }
 
 void OcctView::fitAll() {
@@ -829,6 +913,7 @@ void OcctView::mouseMoveEvent(QMouseEvent* e) {
             }
             dragging_ = true;
             typed_.clear();
+            lastFreeDx_ = lastFreeDy_ = 0;
             collectDragBoxes();
         }
         gp_Pnt p;
@@ -846,6 +931,13 @@ void OcctView::mouseMoveEvent(QMouseEvent* e) {
             SnapResult sr = snapMove(movingBox_, otherBoxes_, dragDx_, dragDy_, so);
             if (lockAxis == 0) { sr.dy = 0; sr.y = {}; }
             if (lockAxis == 1) { sr.dx = 0; sr.x = {}; }
+            if (sr.overlapping) {  // между соседями нет места — остаёмся в последнем свободном положении
+                sr.dx = lastFreeDx_;
+                sr.dy = lastFreeDy_;
+            } else {
+                lastFreeDx_ = sr.dx;
+                lastFreeDy_ = sr.dy;
+            }
             dragDx_ = sr.dx;
             dragDy_ = sr.dy;
             applyDragPreview(dragDx_, dragDy_);

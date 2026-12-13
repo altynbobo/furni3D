@@ -188,5 +188,29 @@ int main() {
     std::printf("  деталей %d, площадь %.2f м², масса %.1f кг, кромка %.1f м, отверстий %d\n", tot.parts, tot.area, tot.mass,
                 tot.edgeLength, tot.holes);
 
+    // --- зеркальное исполнение: та же конструкция, отражённая по ширине ---
+    {
+        Project pm = makeDefaultProject();
+        pm.assemblies.push_back(makeDefaultCabinet(pm));
+        GeneratedAssembly n = generateCabinet(pm, pm.assemblies[0]);
+        pm.assemblies[0].mirrored = true;
+        GeneratedAssembly m = generateCabinet(pm, pm.assemblies[0]);
+        CHECK(m.parts.size() == n.parts.size());
+        CHECK(!runChecks(pm, {m}).hasErrors());
+        // ящики были в левой секции — стали в правой; ID деталей те же
+        const Part* dn = byKey(n, "dfront.s1.d1");
+        const Part* dm = byKey(m, "dfront.s1.d1");
+        CHECK(dn && dm && dn->id == dm->id);
+        CHECK_NEAR(dm->x0, 1800 - (dn->x0 + dn->length), 1e-9);
+        CHECK(dm->x0 > 900);
+        CHECK(byKey(m, "side.L")->name == "Бок правый");
+        // чашки петель левой двери оказались у правого края
+        const Part* d1 = byKey(m, "door.s1");
+        for (const auto& op : d1->ops) if (op.purpose == "чашка петли") CHECK(op.p1 > d1->length / 2);
+        // дважды отразить — исходное
+        mirrorGenerated(m, 1800);
+        CHECK(diffGenerated(n, m).empty());
+    }
+
     return testResult("test_cabinet");
 }

@@ -104,7 +104,7 @@ QJsonObject projectToJson(const Project& p) {
         asms.append(QJsonObject{{"id", qs(a.id)}, {"name", qs(a.name)}, {"type", "cabinet"},
                                 {"placement", placementToJson(a.placement)}, {"params", params},
                                 {"materialSlots", mapToJson(a.materialSlots)}, {"edgeSlots", mapToJson(a.edgeSlots)},
-                                {"visible", a.visible}, {"locked", a.locked}});
+                                {"visible", a.visible}, {"locked", a.locked}, {"mirrored", a.mirrored}});
     }
     root["assemblies"] = asms;
 
@@ -234,6 +234,7 @@ bool projectFromJson(QJsonObject root, Project& out, Diagnostics& diag) {
         a.materialSlots = mapFromJson(o["materialSlots"].toObject());
         a.edgeSlots = mapFromJson(o["edgeSlots"].toObject());
         a.visible = o["visible"].toBool(true); a.locked = o["locked"].toBool(false);
+        a.mirrored = o["mirrored"].toBool(false);
         p.assemblies.push_back(std::move(a));
     }
     for (const auto& v : root["imported"].toArray()) {
@@ -340,6 +341,7 @@ std::vector<std::string> compareProjects(const Project& a, const Project& b) {
             else if (px->formula != py.formula)
                 out.push_back("«" + y.name + "»: " + py.name + " " + px->formula + " → " + py.formula);
         }
+        if (x.mirrored != y.mirrored) out.push_back("«" + y.name + "»: " + (y.mirrored ? "зеркальное исполнение" : "обычное исполнение"));
         if (x.materialSlots != y.materialSlots) out.push_back("«" + y.name + "»: изменены материалы");
         if (x.edgeSlots != y.edgeSlots) out.push_back("«" + y.name + "»: изменены кромки");
         if (x.placement.x != y.placement.x || x.placement.y != y.placement.y || x.placement.z != y.placement.z ||

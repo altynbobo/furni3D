@@ -17,6 +17,7 @@ int main() {
     prj.assemblies.push_back(makeDefaultCabinet(prj));
     prj.assemblies[0].params.find("W")->formula = "2000 + 0,5";
     prj.assemblies[0].placement = {100, 200, 0, 90};
+    prj.assemblies[0].mirrored = true;
     prj.rules["door.gap"].value = 2.5;
     prj.cameras.push_back({"Общий вид", {3000, -3000, 2000}, {900, 300, 1200}, {0, 0, 1}, 40, true});
     auto g0 = regenerateAll(prj);
@@ -36,6 +37,7 @@ int main() {
     CHECK(loaded.assemblies[0].id == prj.assemblies[0].id);
     CHECK(loaded.assemblies[0].params.find("W")->formula == "2000 + 0,5");
     CHECK_NEAR(loaded.assemblies[0].placement.rotZ, 90, 0);
+    CHECK(loaded.assemblies[0].mirrored);
     CHECK_NEAR(loaded.rules["door.gap"].value, 2.5, 0);
     CHECK(loaded.cameras.size() == 1 && loaded.cameras[0].name == "Общий вид");
     CHECK(loaded.materials.size() == prj.materials.size());

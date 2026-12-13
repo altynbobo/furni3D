@@ -443,7 +443,55 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
 
     if (W > 2 * c.rule("section.targetWidth") * 6)
         g.diag.add(Severity::Info, "info.wide", "Очень широкий шкаф: проверьте разбиение на модули для транспортировки", a.id);
+    if (a.mirrored) {
+        mirrorGenerated(g, W);
+        g.notes.push_back("Зеркальное исполнение: секции, петли и ящики отражены по ширине");
+    }
     return g;
+}
+
+static void swapLeftRight(std::string& s) {
+    static const std::pair<std::string, std::string> pairs[] = {
+        {"левый", "правый"}, {"левая", "правая"}, {"левое", "правое"}};
+    for (const auto& [l, r] : pairs) {
+        const std::string tmp = "\x01";
+        for (size_t p; (p = s.find(l)) != std::string::npos;) s.replace(p, l.size(), tmp);
+        for (size_t p; (p = s.find(r)) != std::string::npos;) s.replace(p, r.size(), l);
+        for (size_t p; (p = s.find(tmp)) != std::string::npos;) s.replace(p, tmp.size(), r);
+    }
+}
+
+void mirrorGenerated(GeneratedAssembly& g, double W) {
+    for (auto& p : g.parts) {
+        const auto e = p.extent();
+        p.x0 = W - (p.x0 + e[0]);
+        swapLeftRight(p.name);
+        const double L = p.length, T = p.thickness;
+        if (p.orient == PanelOrient::Vertical) {
+            // ось w детали совпадает с X: пласти A и B меняются местами, торцевые отверстия — по толщине
+            for (auto& op : p.ops) {
+                if (op.face == PartFace::A) op.face = PartFace::B;
+                else if (op.face == PartFace::B) op.face = PartFace::A;
+                else op.p2 = T - op.p2;
+            }
+        } else {
+            // ось u детали совпадает с X: координаты вдоль длины отражаются, торцы U− и U+ меняются
+            for (auto& op : p.ops) {
+                if (op.type == OpType::Groove) {
+                    if (op.alongU) { const double s = op.start; op.start = L - op.end; op.end = L - s; }
+                    else op.offset = L - op.offset;
+                    continue;
+                }
+                switch (op.face) {
+                    case PartFace::A: case PartFace::B: case PartFace::VMin: case PartFace::VMax: op.p1 = L - op.p1; break;
+                    case PartFace::UMin: op.face = PartFace::UMax; break;
+                    case PartFace::UMax: op.face = PartFace::UMin; break;
+                }
+            }
+            std::swap(p.edges[0], p.edges[1]);
+        }
+    }
+    for (auto& h : g.hardware) swapLeftRight(h.name);
 }
 
 std::vector<GeneratedAssembly> regenerateAll(Project& prj) {

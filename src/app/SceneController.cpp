@@ -3,6 +3,8 @@
 #include <OSD_Parallel.hxx>
 #include <TopLoc_Location.hxx>
 #include <QtConcurrent/QtConcurrent>
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <set>
 
@@ -300,6 +302,162 @@ void SceneController::redo() {
     emit structureChanged();
     emit importedChanged();
     emit modelChanged(QString::fromStdString("Повторено: " + label));
+}
+
+// ---------- операции над группой ----------
+
+bool SceneController::worldBox(const Id& id, Box3& out) const {
+    Box3 bb{{1e300, 1e300, 1e300}, {-1e300, -1e300, -1e300}};
+    bool any = false;
+    auto grow = [&](const Box3& b) {
+        for (int i = 0; i < 3; ++i) { bb.lo[i] = std::min(bb.lo[i], b.lo[i]); bb.hi[i] = std::max(bb.hi[i], b.hi[i]); }
+        any = true;
+    };
+    if (const Assembly* a = prj_.assembly(id)) {
+        if (const GeneratedAssembly* g = generatedFor(id))
+            for (const auto& p : g->parts) grow(toWorld(a->placement, partBox(p)));
+    } else {
+        for (const auto& e : externalObjects(prj_)) if (e.id == id) grow(e.worldBox);
+    }
+    if (any) out = bb;
+    return any;
+}
+
+bool SceneController::isLocked(const Id& id) const {
+    if (const Assembly* a = prj_.assembly(id)) return a->locked;
+    for (const auto& o : prj_.imported) if (o.id == id) return o.locked;
+    return false;
+}
+
+static Placement* placementOf(Project& p, const Id& id, std::string* name, bool* locked) {
+    if (Assembly* a = p.assembly(id)) { *name = a->name; *locked = a->locked; return &a->placement; }
+    for (auto& o : p.imported) if (o.id == id) { *name = o.name; *locked = o.locked; return &o.placement; }
+    return nullptr;
+}
+
+static std::string fmtMm(double v) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%.0f", v);
+    return b;
+}
+
+void SceneController::moveObjects(const std::vector<Id>& ids, double dx, double dy) {
+    if (std::fabs(dx) < 1e-6 && std::fabs(dy) < 1e-6) return;
+    int n = 0, skipped = 0;
+    bool imported = false;
+    std::string name;
+    for (const auto& id : ids) {
+        bool locked = false;
+        Placement* pl = placementOf(prj_, id, &name, &locked);
+        if (!pl) continue;
+        if (locked) { ++skipped; continue; }
+        pl->x += dx;
+        pl->y += dy;
+        ++n;
+        imported = imported || !prj_.assembly(id);
+    }
+    if (skipped) emit modelChanged(QString("Заблокированные объекты не перемещены: %1").arg(skipped));
+    if (!n) return;
+    commit((n == 1 ? "«" + name + "»" : std::to_string(n) + " объектов") + ": сдвиг X " + fmtMm(dx) + ", Y " + fmtMm(dy) + " мм", true);
+    if (imported) emit importedChanged();
+}
+
+void SceneController::rotateObjects(const std::vector<Id>& ids, double angleDeg) {
+    int n = 0;
+    bool imported = false;
+    std::string name;
+    const double t = angleDeg * M_PI / 180.0, c = std::cos(t), s = std::sin(t);
+    for (const auto& id : ids) {
+        Box3 bb;
+        if (!worldBox(id, bb)) continue;
+        bool locked = false;
+        Placement* pl = placementOf(prj_, id, &name, &locked);
+        if (!pl || locked) continue;
+        // поворот точки привязки вокруг центра габарита: изделие поворачивается на месте
+        const double cx = (bb.lo[0] + bb.hi[0]) / 2, cy = (bb.lo[1] + bb.hi[1]) / 2;
+        const double x = pl->x - cx, y = pl->y - cy;
+        pl->x = cx + c * x - s * y;
+        pl->y = cy + s * x + c * y;
+        pl->rotZ = std::fmod(pl->rotZ + angleDeg + 720.0, 360.0);
+        ++n;
+        imported = imported || !prj_.assembly(id);
+    }
+    if (!n) return;
+    commit((n == 1 ? "«" + name + "»" : std::to_string(n) + " объектов") + ": поворот на " + fmtMm(angleDeg) + "°", true);
+    if (imported) emit importedChanged();
+}
+
+std::vector<Id> SceneController::pasteObjects(const std::vector<Assembly>& asms0, const std::vector<ImportedObject>& objs0) {
+    // габарит копируемой группы → вставка справа от всего, что уже стоит в этом ряду
+    std::vector<Assembly> asms = asms0;
+    std::vector<ImportedObject> objs = objs0;
+    if (asms.empty() && objs.empty()) return {};
+    double gx0 = 1e300, gx1 = -1e300;
+    for (const auto& a : asms) { Box3 b; if (worldBox(a.id, b)) { gx0 = std::min(gx0, b.lo[0]); gx1 = std::max(gx1, b.hi[0]); } }
+    for (const auto& o : objs) { Box3 b; if (worldBox(o.id, b)) { gx0 = std::min(gx0, b.lo[0]); gx1 = std::max(gx1, b.hi[0]); } }
+    const double shift = gx1 > gx0 ? (gx1 - gx0) + 50 : 1000;  // 50 мм зазор
+    std::vector<Id> out;
+    for (auto a : asms) {
+        a.id = newId();
+        a.placement.x += shift;
+        a.locked = false;
+        if (a.name.find("(копия)") == std::string::npos) a.name += " (копия)";
+        out.push_back(a.id);
+        prj_.assemblies.push_back(std::move(a));
+    }
+    for (auto o : objs) {
+        o.id = newId();
+        o.placement.x += shift;
+        o.locked = false;
+        out.push_back(o.id);
+        prj_.imported.push_back(std::move(o));
+    }
+    commit("Копирование: " + std::to_string(out.size()) + " объектов", true);
+    if (!objs.empty()) emit importedChanged();
+    return out;
+}
+
+std::vector<Id> SceneController::duplicateObjects(const std::vector<Id>& ids) {
+    std::vector<Assembly> asms;
+    std::vector<ImportedObject> objs;
+    for (const auto& id : ids) {
+        if (const Assembly* a = prj_.assembly(id)) asms.push_back(*a);
+        for (const auto& o : prj_.imported) if (o.id == id) objs.push_back(o);
+    }
+    return pasteObjects(asms, objs);
+}
+
+void SceneController::mirrorObjects(const std::vector<Id>& ids) {
+    int n = 0;
+    std::string name;
+    for (const auto& id : ids) {
+        Assembly* a = prj_.assembly(id);
+        if (!a || a->locked) continue;
+        a->mirrored = !a->mirrored;
+        name = a->name;
+        ++n;
+    }
+    if (n) commit((n == 1 ? "«" + name + "»" : std::to_string(n) + " изделий") + ": зеркальное исполнение", true);
+}
+
+void SceneController::removeObjects(const std::vector<Id>& ids) {
+    int n = 0, skipped = 0;
+    bool imported = false;
+    for (const auto& id : ids) {
+        if (isLocked(id)) { ++skipped; continue; }
+        const size_t before = prj_.assemblies.size() + prj_.imported.size();
+        prj_.assemblies.erase(std::remove_if(prj_.assemblies.begin(), prj_.assemblies.end(), [&](const Assembly& a) { return a.id == id; }),
+                              prj_.assemblies.end());
+        const size_t mid = prj_.imported.size();
+        prj_.imported.erase(std::remove_if(prj_.imported.begin(), prj_.imported.end(), [&](const ImportedObject& o) { return o.id == id; }),
+                            prj_.imported.end());
+        imported = imported || prj_.imported.size() != mid;
+        n += int(before - prj_.assemblies.size() - prj_.imported.size());
+    }
+    if (skipped) emit modelChanged(QString("Заблокированные объекты не удалены: %1").arg(skipped));
+    if (!n) return;
+    commit("Удалено объектов: " + std::to_string(n), true);
+    if (imported) emit importedChanged();
 }
 
 void SceneController::setShowOperations(bool on) {

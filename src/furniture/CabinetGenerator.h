@@ -15,6 +15,10 @@ bool evaluateAssembly(const Project& prj, Assembly& a, Diagnostics& diag);
 // Полный пересчёт: параметры → детали, операции, фурнитура, диагностика.
 GeneratedAssembly generateCabinet(const Project& prj, Assembly& a);
 
+// Зеркальное отражение результата по ширине W (детали, присадка, кромка, имена «левый/правый»).
+// ID деталей не меняются. Применяется генератором, если Assembly::mirrored.
+void mirrorGenerated(GeneratedAssembly& g, double W);
+
 // Пересчитать все сборки проекта.
 std::vector<GeneratedAssembly> regenerateAll(Project& prj);
 

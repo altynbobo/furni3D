@@ -58,6 +58,16 @@ public:
     void undo();
     void redo();
 
+    // ---- операции над группой изделий/объектов (этап 2.1), каждая — один шаг истории ----
+    bool worldBox(const Id& id, Box3& out) const;            // габарит изделия или объекта в мире
+    bool isLocked(const Id& id) const;
+    void moveObjects(const std::vector<Id>& ids, double dx, double dy);
+    void rotateObjects(const std::vector<Id>& ids, double angleDeg);  // каждое — вокруг своего центра
+    std::vector<Id> duplicateObjects(const std::vector<Id>& ids);     // копии справа от группы
+    std::vector<Id> pasteObjects(const std::vector<Assembly>& asms, const std::vector<ImportedObject>& objs);
+    void mirrorObjects(const std::vector<Id>& ids);
+    void removeObjects(const std::vector<Id>& ids);
+
     // Уровень детализации отображения: с присадкой (булевы операции) или бруски
     void setShowOperations(bool on);
     bool showOperations() const { return showOps_; }

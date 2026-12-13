@@ -24,6 +24,7 @@
 #include <QLineEdit>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QSet>
 #include <QSettings>
 #include <QSpinBox>
 #include <QStandardPaths>
@@ -67,6 +68,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     buildStatusBar();
 
     connect(ctl_, &SceneController::structureChanged, this, [this] {
+        QSet<QString> locked;
+        for (const auto& a : ctl_->project().assemblies) if (a.locked) locked.insert(Q(a.id));
+        for (const auto& o : ctl_->project().imported) if (o.locked) locked.insert(Q(o.id));
+        view_->setLockedIds(locked);
         rebuildTree();
         rebuildLibrary();
         props_->showObject(selected_);
@@ -99,6 +104,16 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         updateUndoActions();
     });
     connect(view_, &OcctView::objectSelected, this, [this](const QString& id) { selectId(id, true); });
+    connect(view_, &OcctView::moveFinished, this, [this](const QStringList& ids, double dx, double dy) {
+        std::vector<Id> v;
+        for (const auto& q : ids) v.push_back(q.toStdString());
+        ctl_->moveObjects(v, dx, dy);
+    });
+    connect(view_, &OcctView::dragInfo, this, [this](const QString& t) {
+        if (t.isEmpty()) statusBar()->clearMessage();
+        else statusBar()->showMessage(t);
+    });
+    connect(view_, &OcctView::nudgeRequested, this, [this](double dx, double dy) { ctl_->moveObjects(targets(), dx, dy); });
     connect(view_, &OcctView::cursorWorld, this, [this](double x, double y, double, bool ok) {
         coordLabel_->setText(ok ? QString("X %1   Y %2 мм").arg(num(x), num(y)) : QString("X —   Y —"));
     });
@@ -376,11 +391,40 @@ void MainWindow::buildActions() {
     actRedo_ = act(edit, "Повторить", QKeySequence::Redo, [this] { ctl_->redo(); });
     actRedo_->setIcon(icon("redo"));
     edit->addSeparator();
-    QAction* aDel = act(edit, "Удалить выбранное изделие", QKeySequence::Delete, [this] {
-        if (selected_.isEmpty()) return;
-        Id id = selected_.toStdString();
-        if (const Part* p = ctl_->findPart(id)) id = p->assemblyId;
-        ctl_->removeObject(id);
+    QAction* aDel = act(edit, "Удалить выбранное", QKeySequence::Delete, [this] {
+        const auto ids = targets();
+        if (ids.empty()) return;
+        selected_.clear();
+        ctl_->removeObjects(ids);
+    });
+    edit->addSeparator();
+    QAction* aRot = act(edit, "Повернуть на 90°", QKeySequence("R"), [this] { ctl_->rotateObjects(targets(), 90); },
+                        "Повернуть выбранное на 90° против часовой стрелки вокруг своего центра");
+    act(edit, "Повернуть на −90°", QKeySequence("Shift+R"), [this] { ctl_->rotateObjects(targets(), -90); });
+    act(edit, "Повернуть на угол…", QKeySequence("Ctrl+R"), [this] {
+        if (targets().empty()) return;
+        bool ok = false;
+        const double a = QInputDialog::getDouble(this, "Поворот", "Угол, ° (против часовой стрелки):", 45, -360, 360, 1, &ok);
+        if (ok) ctl_->rotateObjects(targets(), a);
+    });
+    QAction* aMirror = act(edit, "Зеркальное исполнение", QKeySequence("Ctrl+M"), [this] { ctl_->mirrorObjects(targets()); },
+                           "Отразить изделие по ширине: петли, ящики и присадка — с другой стороны");
+    QAction* aDup = act(edit, "Дублировать", QKeySequence("Ctrl+D"), [this] {
+        const auto ids = ctl_->duplicateObjects(targets());
+        if (!ids.empty()) { selectId(Q(ids.front()), true); view_->selectObject(ids.front()); }
+    }, "Копия выбранного справа от него");
+    act(edit, "Копировать", QKeySequence::Copy, [this] {
+        clipAsms_.clear();
+        clipObjs_.clear();
+        for (const auto& id : targets()) {
+            if (const Assembly* a = ctl_->project().assembly(id)) clipAsms_.push_back(*a);
+            for (const auto& o : ctl_->project().imported) if (o.id == id) clipObjs_.push_back(o);
+        }
+        statusBar()->showMessage(QString("Скопировано: %1").arg(clipAsms_.size() + clipObjs_.size()), 3000);
+    });
+    act(edit, "Вставить", QKeySequence::Paste, [this] {
+        const auto ids = ctl_->pasteObjects(clipAsms_, clipObjs_);
+        if (!ids.empty()) { selectId(Q(ids.front()), true); view_->selectObject(ids.front()); }
     });
     aDel->setIcon(icon("delete"));
 
@@ -515,6 +559,12 @@ void MainWindow::buildActions() {
     actUndo_->setIconText("Отменить");
     actRedo_->setIconText("Повторить");
     aDel->setIconText("Удалить");
+    aRot->setIcon(icon("rotate"));
+    aRot->setIconText("Повернуть");
+    aMirror->setIcon(icon("mirror"));
+    aMirror->setIconText("Зеркало");
+    aDup->setIcon(icon("copy"));
+    aDup->setIconText("Копия");
     aCab->setIconText("Шкаф");
     auto bar = [this](const char* name, const char* obj) {
         QToolBar* t = addToolBar(name);
@@ -528,6 +578,8 @@ void MainWindow::buildActions() {
     for (QAction* a : {aNew, aOpen, aSave}) tbFile->addAction(a);
     tbFile->addSeparator();
     for (QAction* a : {actUndo_, actRedo_, aDel}) tbFile->addAction(a);
+    QToolBar* tbEdit = bar("Изделие", "tbEdit");
+    for (QAction* a : {aRot, aMirror, aDup}) tbEdit->addAction(a);
     QToolBar* tbBuild = bar("Построение", "tbBuild");
     for (QAction* a : {aCab, aImport, actShowOps_, aCheck}) tbBuild->addAction(a);
     tbBuild->addSeparator();
@@ -589,13 +641,23 @@ void MainWindow::buildStatusBar() {
     statusBar()->addPermanentWidget(coordLabel_);
 }
 
+std::vector<Id> MainWindow::targets() const {
+    std::vector<Id> ids = view_->selectedObjects();
+    if (ids.empty() && !selected_.isEmpty()) {
+        Id id = selected_.toStdString();
+        if (const Part* p = ctl_->findPart(id)) id = p->assemblyId;
+        ids.push_back(id);
+    }
+    return ids;
+}
+
 void MainWindow::setMode(WorkMode m) {
     view_->setWorkMode(m);
     renderBar_->setVisible(m == WorkMode::Render);
     act2D_->setChecked(m == WorkMode::Plan2D);
     act3D_->setChecked(m == WorkMode::Model3D);
     actRender_->setChecked(m == WorkMode::Render);
-    static const char* names[] = {"2D — план (ЛКМ — сдвиг, колесо — масштаб)", "3D — конструирование (ЛКМ — вращение, СКМ — сдвиг)",
+    static const char* names[] = {"2D — план (ЛКМ по изделию — перемещение, по пустому — сдвиг вида)", "3D — конструирование (ЛКМ по изделию — перемещение, по пустому — вращение; СКМ — сдвиг)",
                                   "Render — материалы, свет, камеры"};
     statusBar()->showMessage(QString("Режим ") + names[int(m)], 4000);
 }

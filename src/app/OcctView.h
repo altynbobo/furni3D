@@ -9,6 +9,8 @@
 #include <V3d_View.hxx>
 #include <V3d_Viewer.hxx>
 #include <QHash>
+#include <QSet>
+#include <QStringList>
 #include <QImage>
 #include <QTimer>
 #include <QWidget>
@@ -46,6 +48,10 @@ public:
     void setPerspective(bool on);
 
     void selectObject(const Id& id);    // выделить из дерева/журнала
+    // Выбранные изделия и импортированные объекты (верхний уровень, без повторов)
+    std::vector<Id> selectedObjects() const;
+    void setLockedIds(const QSet<QString>& ids) { lockedIds_ = ids; }
+    void cancelDrag();
     void setObjectVisible(const Id& id, bool visible);
     void setAssemblyVisible(const Id& asmId, bool visible);
 
@@ -66,6 +72,10 @@ signals:
     void objectSelected(const QString& id);   // пусто — снято выделение
     void cursorWorld(double x, double y, double z, bool valid);
     void progressiveFrame(int sample);
+    // Перетаскивание мышью завершено: сдвиг объектов по полу, мм
+    void moveFinished(const QStringList& ids, double dx, double dy);
+    void dragInfo(const QString& text);                  // пусто — перетаскивание закончено
+    void nudgeRequested(double dx, double dy);           // стрелки: сдвиг выбранного
 
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -75,6 +85,7 @@ protected:
     void mouseMoveEvent(QMouseEvent*) override;
     void wheelEvent(QWheelEvent*) override;
     void showEvent(QShowEvent*) override;
+    void keyPressEvent(QKeyEvent*) override;
 
     void OnSelectionChanged(const Handle(AIS_InteractiveContext)& ctx, const Handle(V3d_View)& view) override;
     void handleViewRedraw(const Handle(AIS_InteractiveContext)& ctx, const Handle(V3d_View)& view) override;
@@ -86,6 +97,9 @@ private:
     Handle(AIS_Shape) makePresentation(const Project& prj, const PartShape& ps);
     void updateGround();
     void requestRedraw() { update(); }
+    QString topOf(const QString& id) const { return partAssembly_.value(id, id); }
+    bool floorPoint(const Graphic3d_Vec2i& px, double z, gp_Pnt& out) const;
+    void applyDragPreview(double dx, double dy);
     QImage renderAccumulated(int width, int height, QString* error);
 
     Handle(V3d_Viewer) viewer_;
@@ -104,6 +118,14 @@ private:
     bool initialized_ = false;
     int progressiveSamples_ = 0;
     QSize lastPixelSize_;
+    // перетаскивание изделий
+    bool dragCandidate_ = false, dragging_ = false, pressShift_ = false;
+    QString dragTop_;
+    QStringList dragIds_;
+    Graphic3d_Vec2i dragPressPx_;
+    gp_Pnt dragStart_;
+    double dragZ_ = 0, dragDx_ = 0, dragDy_ = 0;
+    QSet<QString> lockedIds_;
     int renderPasses_ = 256;
     QTimer progressive_;
 };

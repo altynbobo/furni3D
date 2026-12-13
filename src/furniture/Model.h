@@ -75,6 +75,7 @@ struct Assembly {
     std::map<std::string, Id> edgeSlots;       // bodyFront, bodyHidden, facade
     bool visible = true;
     bool locked = false;
+    bool mirrored = false;  // зеркальное исполнение (отражение по ширине): петли, ящики, присадка — с другой стороны
 };
 
 struct ImportedObject {     // справочная геометрия: техника, мойка, интерьер

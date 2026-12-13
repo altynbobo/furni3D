@@ -15,6 +15,8 @@
 #include <Prs3d_LineAspect.hxx>
 #include <Prs3d_ShadingAspect.hxx>
 #include <Quantity_Color.hxx>
+#include <SelectMgr_ViewerSelector.hxx>
+#include <StdSelect_ViewerSelector3d.hxx>
 #include <TCollection_HAsciiString.hxx>
 #include <TColStd_IndexedDataMapOfStringString.hxx>
 #include <V3d_AmbientLight.hxx>
@@ -23,6 +25,7 @@
 #include <QApplication>
 #include <QCoreApplication>
 #include <QElapsedTimer>
+#include <QKeyEvent>
 #include <QMouseEvent>
 #include <QWheelEvent>
 #include <cmath>
@@ -240,6 +243,7 @@ void OcctView::updatePartShapes(const Project& prj, const std::vector<PartShape>
     for (const auto& ps : changed) {
         const QString q = QString::fromStdString(ps.partId);
         if (auto it = shapes_.find(q); it != shapes_.end()) {
+            ctx_->ResetLocation(it.value());  // снять предпросмотр перетаскивания
             it.value()->SetShape(ps.shape);
             applyMaterial(it.value(), prj.material(ps.materialId));
             ctx_->Redisplay(it.value(), false);
@@ -588,20 +592,151 @@ static Graphic3d_Vec2i pixelPos(const QWidget* w, const QPointF& p) {
     return Graphic3d_Vec2i(int(p.x() * r), int(p.y() * r));
 }
 
+// ---------- перетаскивание изделий (этап 2.1) ----------
+
+bool OcctView::floorPoint(const Graphic3d_Vec2i& px, double z, gp_Pnt& out) const {
+    double X, Y, Z, Vx, Vy, Vz;
+    view_->ConvertWithProj(px.x(), px.y(), X, Y, Z, Vx, Vy, Vz);
+    if (std::fabs(Vz) < 1e-6) return false;  // взгляд параллелен полу
+    const double t = (z - Z) / Vz;
+    out.SetCoord(X + t * Vx, Y + t * Vy, z);
+    return true;
+}
+
+void OcctView::applyDragPreview(double dx, double dy) {
+    gp_Trsf tr;
+    tr.SetTranslation(gp_Vec(dx, dy, 0));
+    const TopLoc_Location loc(tr);
+    for (auto it = shapes_.cbegin(); it != shapes_.cend(); ++it)
+        if (dragIds_.contains(topOf(it.key()))) ctx_->SetLocation(it.value(), loc);
+    view_->Invalidate();
+    update();
+}
+
+std::vector<Id> OcctView::selectedObjects() const {
+    std::vector<Id> out;
+    if (ctx_.IsNull()) return out;
+    QSet<QString> seen;
+    for (ctx_->InitSelected(); ctx_->MoreSelected(); ctx_->NextSelected()) {
+        Handle(TCollection_HAsciiString) owner = Handle(TCollection_HAsciiString)::DownCast(ctx_->SelectedInteractive()->GetOwner());
+        if (owner.IsNull()) continue;
+        const QString top = topOf(QString::fromUtf8(owner->ToCString()));
+        if (!seen.contains(top)) { seen.insert(top); out.push_back(top.toStdString()); }
+    }
+    return out;
+}
+
+void OcctView::cancelDrag() {
+    if (dragging_) applyDragPreview(0, 0);
+    dragging_ = dragCandidate_ = false;
+    dragIds_.clear();
+    emit dragInfo(QString());
+}
+
 void OcctView::mousePressEvent(QMouseEvent* e) {
     if (view_.IsNull()) return;
-    if (UpdateMouseButtons(pixelPos(this, e->position()), qtButtons(e->buttons()), qtMods(e->modifiers()), false)) update();
+    const Graphic3d_Vec2i pos = pixelPos(this, e->position());
+    // ЛКМ по изделию без Ctrl/Alt: кандидат на перетаскивание (или выбор, если мышь не сдвинется)
+    if (e->button() == Qt::LeftButton && !(e->modifiers() & (Qt::ControlModifier | Qt::AltModifier))) {
+        ctx_->MoveTo(pos.x(), pos.y(), view_, false);
+        if (ctx_->HasDetected() && ctx_->DetectedInteractive() != ground_) {
+            Handle(TCollection_HAsciiString) owner =
+                Handle(TCollection_HAsciiString)::DownCast(ctx_->DetectedInteractive()->GetOwner());
+            if (!owner.IsNull()) {
+                dragTop_ = topOf(QString::fromUtf8(owner->ToCString()));
+                dragCandidate_ = true;
+                dragging_ = false;
+                pressShift_ = e->modifiers() & Qt::ShiftModifier;
+                dragPressPx_ = pos;
+                dragZ_ = 0;
+                if (ctx_->MainSelector()->NbPicked() > 0) dragZ_ = ctx_->MainSelector()->PickedPoint(1).Z();
+                if (!floorPoint(pos, dragZ_, dragStart_)) dragCandidate_ = false;
+                if (dragCandidate_) return;  // не передаём в навигацию: ЛКМ по изделию не вращает вид
+            }
+        }
+    }
+    if (UpdateMouseButtons(pos, qtButtons(e->buttons()), qtMods(e->modifiers()), false)) update();
     if (mode_ == WorkMode::Render && quality_ == 3) { progressiveSamples_ = 0; progressive_.start(); }
 }
 
 void OcctView::mouseReleaseEvent(QMouseEvent* e) {
     if (view_.IsNull()) return;
+    if (dragCandidate_ && e->button() == Qt::LeftButton) {
+        dragCandidate_ = false;
+        if (dragging_) {
+            dragging_ = false;
+            const QStringList ids = dragIds_;
+            emit dragInfo(QString());
+            if (std::fabs(dragDx_) < 0.05 && std::fabs(dragDy_) < 0.05) applyDragPreview(0, 0);
+            else emit moveFinished(ids, dragDx_, dragDy_);  // предпросмотр снимется, когда придут новые тела
+            dragIds_.clear();
+        } else {
+            // обычный щелчок: выбор (Shift — добавить/убрать из выбора)
+            ctx_->SelectDetected(pressShift_ ? AIS_SelectionScheme_XOR : AIS_SelectionScheme_Replace);
+            ctx_->UpdateCurrentViewer();
+            OnSelectionChanged(ctx_, view_);
+            update();
+        }
+        return;
+    }
     if (UpdateMouseButtons(pixelPos(this, e->position()), qtButtons(e->buttons()), qtMods(e->modifiers()), false)) update();
+}
+
+void OcctView::keyPressEvent(QKeyEvent* e) {
+    if (e->key() == Qt::Key_Escape && (dragging_ || dragCandidate_)) { cancelDrag(); return; }
+    const double step = (e->modifiers() & Qt::ShiftModifier) ? 100.0 : 10.0;
+    switch (e->key()) {
+        case Qt::Key_Left: emit nudgeRequested(-step, 0); return;
+        case Qt::Key_Right: emit nudgeRequested(step, 0); return;
+        case Qt::Key_Up: emit nudgeRequested(0, step); return;
+        case Qt::Key_Down: emit nudgeRequested(0, -step); return;
+        default: break;
+    }
+    QWidget::keyPressEvent(e);
 }
 
 void OcctView::mouseMoveEvent(QMouseEvent* e) {
     if (view_.IsNull()) return;
     const Graphic3d_Vec2i pos = pixelPos(this, e->position());
+    if (dragCandidate_ && (e->buttons() & Qt::LeftButton)) {
+        if (!dragging_) {
+            const Graphic3d_Vec2i d = pos - dragPressPx_;
+            if (std::abs(d.x()) + std::abs(d.y()) < 5) return;
+            // что тащим: всю выбранную группу, если схватили выбранное; иначе — только это изделие
+            dragIds_.clear();
+            bool inSelection = false;
+            for (const auto& id : selectedObjects()) {
+                const QString q = QString::fromStdString(id);
+                if (q == dragTop_) inSelection = true;
+                if (!lockedIds_.contains(q)) dragIds_ << q;
+            }
+            if (!inSelection) {
+                dragIds_ = {dragTop_};
+                selectObject(dragTop_.toStdString());
+                emit objectSelected(dragTop_);
+            }
+            dragIds_.removeIf([this](const QString& q) { return lockedIds_.contains(q); });
+            if (dragIds_.isEmpty()) {
+                dragCandidate_ = false;
+                emit dragInfo("Изделие заблокировано — перемещение невозможно");
+                return;
+            }
+            dragging_ = true;
+        }
+        gp_Pnt p;
+        if (floorPoint(pos, dragZ_, p)) {
+            dragDx_ = p.X() - dragStart_.X();
+            dragDy_ = p.Y() - dragStart_.Y();
+            if (e->modifiers() & Qt::ShiftModifier) {  // Shift — только вдоль одной оси
+                if (std::fabs(dragDx_) >= std::fabs(dragDy_)) dragDy_ = 0;
+                else dragDx_ = 0;
+            }
+            applyDragPreview(dragDx_, dragDy_);
+            emit dragInfo(QString("Перемещение: ΔX %1  ΔY %2 мм  ·  Shift — по оси, Esc — отмена")
+                              .arg(QString::number(dragDx_, 'f', 0), QString::number(dragDy_, 'f', 0)));
+        }
+        return;
+    }
     if (UpdateMousePosition(pos, qtButtons(e->buttons()), qtMods(e->modifiers()), false)) update();
     // координата курсора на плоскости пола (Z = 0)
     double X, Y, Z, Vx, Vy, Vz;

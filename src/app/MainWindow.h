@@ -46,6 +46,7 @@ private:
     void updateTitle();
     void updateUndoActions();
     void setMode(WorkMode m);
+    std::vector<Id> targets() const;   // выбранные изделия/объекты для команд правки
 
     bool maybeSave();
     void newProject();
@@ -90,6 +91,8 @@ private:
     bool updating_ = false;
     bool firstShapes_ = true;
     QTimer autosaveTimer_;
+    std::vector<Assembly> clipAsms_;          // буфер копирования
+    std::vector<ImportedObject> clipObjs_;
 };
 
 }  // namespace f3d

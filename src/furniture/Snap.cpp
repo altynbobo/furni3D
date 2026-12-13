@@ -10,6 +10,7 @@ const char* snapKindName(SnapKind k) {
         case SnapKind::Touch: return "вплотную";
         case SnapKind::Edge: return "по краю";
         case SnapKind::Center: return "по центру";
+        case SnapKind::Guide: return "к линии";
         case SnapKind::Grid: return "по сетке";
     }
     return "";
@@ -41,7 +42,7 @@ Candidate snapAxis(const Box3& m, const std::vector<Box3>& others, double da, do
             return;
         }
         // при равном расстоянии предпочитаем «вплотную», затем край, затем центр
-        const double bias = k == SnapKind::Touch ? 0 : k == SnapKind::Edge ? 1e-6 : 2e-6;
+        const double bias = k == SnapKind::Touch ? 0 : k == SnapKind::Guide ? 5e-7 : k == SnapKind::Edge ? 1e-6 : 2e-6;
         if (d <= opt.tolerance && d + bias < best.dist) best = {to - from, d + bias, k, idx, to};
     };
     if (opt.objects) {
@@ -60,6 +61,11 @@ Candidate snapAxis(const Box3& m, const std::vector<Box3>& others, double da, do
             consider(hi, b.hi[a], SnapKind::Edge, i);
             consider(c, bc, SnapKind::Center, i);
         }
+    }
+    for (double g : (a == 0 ? opt.guidesX : opt.guidesY)) {
+        consider(lo, g, SnapKind::Guide, -1);
+        consider(hi, g, SnapKind::Guide, -1);
+        consider(c, g, SnapKind::Guide, -1);
     }
     if (best.kind == SnapKind::None && opt.grid > 0) {
         const double target = std::round(lo / opt.grid) * opt.grid;  // край изделия — на узел сетки

@@ -363,6 +363,7 @@ void OcctView::applyMode() {
         stdView_ = V3d_Zpos;
         stdViewActive_ = true;
         stdDir_ = view_->Camera()->Direction();
+        setGuides(guideData_);
         view_->Camera()->SetProjectionType(Graphic3d_Camera::Projection_Orthographic);
         SetAllowRotation(false);
         AIS_MouseGestureMap& gm = ChangeMouseGestureMap();
@@ -452,6 +453,100 @@ void OcctView::setAxesVisible(bool on) {
     update();
 }
 
+// ---------- вспомогательные линии ----------
+
+void OcctView::planeAxes(GuidePlane p, gp_Dir& h, gp_Dir& v) {
+    switch (p) {
+        case GuidePlane::XY: h = gp_Dir(1, 0, 0); v = gp_Dir(0, 1, 0); break;
+        case GuidePlane::XZ: h = gp_Dir(1, 0, 0); v = gp_Dir(0, 0, 1); break;
+        case GuidePlane::YZ: h = gp_Dir(0, 1, 0); v = gp_Dir(0, 0, 1); break;
+    }
+}
+
+GuidePlane OcctView::currentPlane() const {
+    if (!stdViewActive_) return GuidePlane::XY;
+    switch (stdView_) {
+        case V3d_Yneg: case V3d_Ypos: return GuidePlane::XZ;
+        case V3d_Xneg: case V3d_Xpos: return GuidePlane::YZ;
+        default: return GuidePlane::XY;
+    }
+}
+
+void OcctView::setGuides(const std::vector<GuideLine>& guides) {
+    guideData_ = guides;
+    if (ctx_.IsNull()) return;
+    for (auto it = guideShapes_.cbegin(); it != guideShapes_.cend(); ++it) ctx_->Remove(it.value(), false);
+    guideShapes_.clear();
+    snapOpt_.guidesX.clear();
+    snapOpt_.guidesY.clear();
+    for (const auto& g : guides) {
+        int axis = 0;
+        double val = 0;
+        if (guideFloorConstraint(g, axis, val)) (axis == 0 ? snapOpt_.guidesX : snapOpt_.guidesY).push_back(val);
+        const double L = 60000;  // «бесконечная» прямая
+        gp_Pnt p(g.px, g.py, g.pz);
+        gp_Vec d(g.dx, g.dy, g.dz);
+        // Линия показывается в том виде, где она что-то значит (как в Базисе):
+        // вертикаль «X = c» видна спереди и на плане, линия высоты — спереди и сбоку, но не на плане
+        if (stdViewActive_) {
+            const GuidePlane cur = currentPlane();
+            if (g.plane != cur) {
+                const bool heightLine = g.plane != GuidePlane::XY && std::fabs(g.dz) < 1e-9 &&
+                                        (std::fabs(std::fabs(g.dx) - 1) < 1e-9 || std::fabs(std::fabs(g.dy) - 1) < 1e-9);
+                if (cur == GuidePlane::XY && guideFloorConstraint(g, axis, val)) {
+                    p = axis == 0 ? gp_Pnt(val, 0, 0) : gp_Pnt(0, val, 0);
+                    d = axis == 0 ? gp_Vec(0, 1, 0) : gp_Vec(1, 0, 0);
+                } else if (cur == GuidePlane::XZ && guideFloorConstraint(g, axis, val) && axis == 0) {
+                    p = gp_Pnt(val, 0, 0);
+                    d = gp_Vec(0, 0, 1);
+                } else if (cur == GuidePlane::YZ && guideFloorConstraint(g, axis, val) && axis == 1) {
+                    p = gp_Pnt(0, val, 0);
+                    d = gp_Vec(0, 0, 1);
+                } else if (cur != GuidePlane::XY && heightLine) {
+                    p = gp_Pnt(0, 0, g.pz);
+                    d = cur == GuidePlane::XZ ? gp_Vec(1, 0, 0) : gp_Vec(0, 1, 0);
+                } else {
+                    continue;  // в этом виде линия не имеет смысла
+                }
+            }
+        }
+        Handle(AIS_Shape) s = new AIS_Shape(BRepBuilderAPI_MakeEdge(p.Translated(-L * d), p.Translated(L * d)).Edge());
+        s->SetOwner(new TCollection_HAsciiString(g.id.c_str()));
+        Handle(Prs3d_LineAspect) la = new Prs3d_LineAspect(Quantity_Color(0.95, 0.70, 0.25, Quantity_TOC_sRGB), Aspect_TOL_DASH, 1.4);
+        s->Attributes()->SetWireAspect(la);
+        s->Attributes()->SetLineAspect(la);
+        s->Attributes()->SetFreeBoundaryAspect(la);
+        s->Attributes()->SetUnFreeBoundaryAspect(la);
+        s->SetInfiniteState(true);  // не влияет на «Показать всё»
+        s->SetZLayer(Graphic3d_ZLayerId_Topmost);
+        s->SetDisplayMode(AIS_WireFrame);
+        guideShapes_.insert(QString::fromStdString(g.id), s);
+        if (guidesVisible_) ctx_->Display(s, AIS_WireFrame, 0, false);
+    }
+    if (!guidesVisible_) { snapOpt_.guidesX.clear(); snapOpt_.guidesY.clear(); }
+    view_->Invalidate();
+    update();
+}
+
+void OcctView::setGuidesVisible(bool on) {
+    guidesVisible_ = on;
+    setGuides(guideData_);  // скрытые линии не участвуют в привязке
+}
+
+void OcctView::setGuideTool(GuideTool t) {
+    guideTool_ = t;
+    typed_.clear();
+    setCursor(t == GuideTool::None ? Qt::ArrowCursor : Qt::CrossCursor);
+    if (t == GuideTool::None) emit dragInfo(QString());
+    else {
+        static const char* names[] = {"", "горизонтальная", "вертикальная", "параллельная", "под углом"};
+        const char* hint = t == GuideTool::Parallel ? "щёлкните по линии или изделию — затем смещение"
+                           : t == GuideTool::Angled ? "щёлкните точку — затем угол"
+                                                    : "щёлкните точку или наберите координату и Enter";
+        emit dragInfo(QString("Линия %1 (%2): %3 · Esc — выход").arg(names[int(t)], guidePlaneName(currentPlane()), hint));
+    }
+}
+
 void OcctView::setGridStep(double mm) {
     snapOpt_.grid = mm;
     gridStep_ = mm;
@@ -522,6 +617,7 @@ void OcctView::setStandardView(V3d_TypeOfOrientation o) {
     stdViewActive_ = o == V3d_Yneg || o == V3d_Ypos || o == V3d_Xneg || o == V3d_Xpos || o == V3d_Zpos;
     stdDir_ = view_->Camera()->Direction();
     updateGrid();
+    setGuides(guideData_);
     view_->Invalidate();
     update();
 }
@@ -838,6 +934,23 @@ void OcctView::showGuides(const SnapResult& r) {
 void OcctView::mousePressEvent(QMouseEvent* e) {
     if (view_.IsNull()) return;
     const Graphic3d_Vec2i pos = pixelPos(this, e->position());
+    // Инструмент вспомогательных линий: щелчок задаёт точку
+    if (guideTool_ != GuideTool::None && e->button() == Qt::LeftButton) {
+        const GuidePlane pl = currentPlane();
+        gp_Dir h, v;
+        planeAxes(pl, h, v);
+        const gp_Dir n = gp_Dir(gp_Vec(h).Crossed(gp_Vec(v)));
+        gp_Pnt pt;
+        if (planePoint(pos, gp_Pnt(0, 0, 0), n, pt)) {
+            ctx_->MoveTo(pos.x(), pos.y(), view_, false);
+            QString picked;
+            if (ctx_->HasDetected() && ctx_->DetectedInteractive() != ground_)
+                if (Handle(TCollection_HAsciiString) o = Handle(TCollection_HAsciiString)::DownCast(ctx_->DetectedInteractive()->GetOwner()); !o.IsNull())
+                    picked = topOf(QString::fromUtf8(o->ToCString()));
+            emit guidePicked(int(guideTool_), int(pl), pt.X(), pt.Y(), pt.Z(), picked);
+        }
+        return;
+    }
     // ЛКМ по изделию без Ctrl/Alt: кандидат на перетаскивание (или выбор, если мышь не сдвинется)
     if (e->button() == Qt::LeftButton && !(e->modifiers() & (Qt::ControlModifier | Qt::AltModifier))) {
         ctx_->MoveTo(pos.x(), pos.y(), view_, false);
@@ -847,6 +960,15 @@ void OcctView::mousePressEvent(QMouseEvent* e) {
             if (!owner.IsNull()) {
                 dragTop_ = topOf(QString::fromUtf8(owner->ToCString()));
                 dragCandidate_ = true;
+                if (guideShapes_.contains(dragTop_)) {  // линию не тащим — только выбираем щелчком
+                    pressShift_ = e->modifiers() & Qt::ShiftModifier;
+                    dragPressPx_ = pos;
+                    dragZ_ = 0;
+                    dragOrigin_ = gp_Pnt(0, 0, 0);
+                    dragNormal_ = gp_Dir(0, 0, 1);
+                    dragStart_ = gp_Pnt(0, 0, 0);
+                    return;
+                }
                 dragging_ = false;
                 pressShift_ = e->modifiers() & Qt::ShiftModifier;
                 dragPressPx_ = pos;
@@ -887,6 +1009,24 @@ void OcctView::mouseReleaseEvent(QMouseEvent* e) {
 
 void OcctView::keyPressEvent(QKeyEvent* e) {
     if (e->key() == Qt::Key_Escape && (dragging_ || dragCandidate_)) { cancelDrag(); return; }
+    if (guideTool_ != GuideTool::None) {
+        const QString t = e->text();
+        if (e->key() == Qt::Key_Escape) { setGuideTool(GuideTool::None); emit guideToolEnded(); return; }
+        if ((guideTool_ == GuideTool::Horizontal || guideTool_ == GuideTool::Vertical) && !t.isEmpty() &&
+            (t[0].isDigit() || t == "," || t == "." || t == "-")) {
+            typed_ += (t == "," ? QString(".") : t);
+            emit dragInfo(QString("Координата линии: %1 мм — Enter применить, Esc выход").arg(typed_));
+            return;
+        }
+        if (e->key() == Qt::Key_Backspace) { typed_.chop(1); return; }
+        if ((e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) && !typed_.isEmpty()) {
+            bool ok = false;
+            const double v = typed_.toDouble(&ok);
+            typed_.clear();
+            if (ok) emit guideTyped(int(guideTool_), int(currentPlane()), v);
+            return;
+        }
+    }
     if (dragging_) {
         // точный ввод: набрать расстояние и Enter — сдвиг ровно на это значение вдоль направления движения
         const QString t = e->text();
@@ -924,6 +1064,7 @@ void OcctView::keyPressEvent(QKeyEvent* e) {
 void OcctView::mouseMoveEvent(QMouseEvent* e) {
     if (view_.IsNull()) return;
     const Graphic3d_Vec2i pos = pixelPos(this, e->position());
+    if (dragCandidate_ && (e->buttons() & Qt::LeftButton) && guideShapes_.contains(dragTop_)) return;
     if (dragCandidate_ && (e->buttons() & Qt::LeftButton)) {
         if (!dragging_) {
             const Graphic3d_Vec2i d = pos - dragPressPx_;
@@ -962,7 +1103,7 @@ void OcctView::mouseMoveEvent(QMouseEvent* e) {
             if (lockAxis == 1) dragDx_ = 0;
             // Alt — временно без привязок
             SnapOptions so = snapOpt_;
-            if (e->modifiers() & Qt::AltModifier) { so.objects = false; so.grid = 0; }
+            if (e->modifiers() & Qt::AltModifier) { so.objects = false; so.grid = 0; so.guidesX.clear(); so.guidesY.clear(); }
             so.tolerance = std::max(5.0, view_->Convert(12));  // 12 пикселей экрана в мм модели
             SnapResult sr = snapMove(movingBox_, otherBoxes_, dragDx_, dragDy_, so);
             if (lockAxis == 0) { sr.dy = 0; sr.y = {}; }
@@ -1017,6 +1158,7 @@ void OcctView::handleViewRedraw(const Handle(AIS_InteractiveContext)& ctx, const
     if (stdViewActive_ && view_->Camera()->Direction().Angle(stdDir_) > 0.01) {  // повернули мышью — уже не стандартный вид
         stdViewActive_ = false;
         updateGrid();
+        QMetaObject::invokeMethod(this, [this] { setGuides(guideData_); }, Qt::QueuedConnection);
         emit standardViewLeft();
     }
     if (myToAskNextFrame) QMetaObject::invokeMethod(this, [this] { update(); }, Qt::QueuedConnection);

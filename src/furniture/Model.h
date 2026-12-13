@@ -89,6 +89,19 @@ struct ImportedObject {     // справочная геометрия: техн
     bool locked = false;
 };
 
+// Вспомогательная линия (как в Базисе): бесконечная прямая в плоскости вида, в которой её построили.
+enum class GuidePlane { XY, XZ, YZ };   // план (сверху), фронтальная (спереди/сзади), профильная (слева/справа)
+struct GuideLine {
+    Id id;
+    GuidePlane plane = GuidePlane::XY;
+    double px = 0, py = 0, pz = 0;      // точка на прямой, мм
+    double dx = 1, dy = 0, dz = 0;      // направление (единичное)
+};
+const char* guidePlaneName(GuidePlane p);
+// Ограничение на плане для привязки изделий: axis 0 — линия X = value, 1 — Y = value.
+// false — линия не задаёт положение на полу (горизонталь в виде спереди, наклонная и т. п.).
+bool guideFloorConstraint(const GuideLine& g, int& axis, double& value);
+
 struct CameraView {
     std::string name;
     std::array<double, 3> eye{0, 0, 0}, center{0, 0, 0}, up{0, 0, 1};
@@ -121,6 +134,7 @@ struct Project {
     std::vector<Assembly> assemblies;
     std::vector<ImportedObject> imported;
     std::vector<CameraView> cameras;
+    std::vector<GuideLine> guides;
     RenderSettings render;
 
     const Material* material(const Id& id) const;

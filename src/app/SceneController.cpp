@@ -68,6 +68,7 @@ void SceneController::newProject(bool withSample) {
     regenerate(true);
     emit structureChanged();
     emit importedChanged();
+    emit guidesChanged();
 }
 
 bool SceneController::open(const QString& path, Diagnostics& diag, QString* error) {
@@ -81,6 +82,7 @@ bool SceneController::open(const QString& path, Diagnostics& diag, QString* erro
     regenerate(true);
     emit structureChanged();
     emit importedChanged();
+    emit guidesChanged();
     return true;
 }
 
@@ -291,6 +293,7 @@ void SceneController::undo() {
     regenerate(false);
     emit structureChanged();
     emit importedChanged();
+    emit guidesChanged();
     emit modelChanged(QString::fromStdString("Отменено: " + label));
 }
 
@@ -301,6 +304,7 @@ void SceneController::redo() {
     regenerate(false);
     emit structureChanged();
     emit importedChanged();
+    emit guidesChanged();
     emit modelChanged(QString::fromStdString("Повторено: " + label));
 }
 
@@ -440,9 +444,44 @@ void SceneController::mirrorObjects(const std::vector<Id>& ids) {
     if (n) commit((n == 1 ? "«" + name + "»" : std::to_string(n) + " изделий") + ": зеркальное исполнение", true);
 }
 
+const GuideLine* SceneController::guide(const Id& id) const {
+    for (const auto& g : prj_.guides) if (g.id == id) return &g;
+    return nullptr;
+}
+
+Id SceneController::addGuide(const GuideLine& g0, const std::string& label) {
+    GuideLine g = g0;
+    if (g.id.empty()) g.id = newId();
+    prj_.guides.push_back(g);
+    history_.commit(prj_, label);
+    emit guidesChanged();
+    emit modelChanged(QString::fromStdString(label));
+    return g.id;
+}
+
+void SceneController::clearGuides() {
+    if (prj_.guides.empty()) return;
+    const size_t n = prj_.guides.size();
+    prj_.guides.clear();
+    history_.commit(prj_, "Удалены все вспомогательные линии");
+    emit guidesChanged();
+    emit modelChanged(QString("Удалены вспомогательные линии: %1").arg(n));
+}
+
 void SceneController::removeObjects(const std::vector<Id>& ids) {
     int n = 0, skipped = 0;
     bool imported = false;
+    {  // вспомогательные линии удаляются без пересчёта изделий
+        const size_t before = prj_.guides.size();
+        prj_.guides.erase(std::remove_if(prj_.guides.begin(), prj_.guides.end(),
+                                         [&](const GuideLine& g) { return std::find(ids.begin(), ids.end(), g.id) != ids.end(); }),
+                          prj_.guides.end());
+        if (prj_.guides.size() != before) {
+            history_.commit(prj_, "Удалено вспомогательных линий: " + std::to_string(before - prj_.guides.size()));
+            emit guidesChanged();
+            emit modelChanged(QString("Удалено вспомогательных линий: %1").arg(before - prj_.guides.size()));
+        }
+    }
     for (const auto& id : ids) {
         if (isLocked(id)) { ++skipped; continue; }
         const size_t before = prj_.assemblies.size() + prj_.imported.size();

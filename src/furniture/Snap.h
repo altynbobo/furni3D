@@ -8,7 +8,7 @@
 
 namespace f3d {
 
-enum class SnapKind { None, Touch, Edge, Center, Grid };
+enum class SnapKind { None, Touch, Edge, Center, Guide, Grid };
 const char* snapKindName(SnapKind k);
 
 struct SnapAxis {
@@ -28,6 +28,7 @@ struct SnapOptions {
     double tolerance = 30;  // радиус захвата, мм (окно пересчитывает из пикселей)
     double grid = 0;        // шаг сетки, мм; 0 — выключена
     bool noOverlap = true;  // изделия не заходят друг в друга: попавшее внутрь выталкивается вплотную
+    std::vector<double> guidesX, guidesY;  // вспомогательные линии X = const и Y = const (край или центр изделия липнет)
 };
 
 // moving — габарит перемещаемой группы до сдвига; (dx, dy) — сдвиг от мыши.

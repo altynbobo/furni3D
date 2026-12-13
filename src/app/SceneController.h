@@ -66,7 +66,11 @@ public:
     std::vector<Id> duplicateObjects(const std::vector<Id>& ids);     // копии справа от группы
     std::vector<Id> pasteObjects(const std::vector<Assembly>& asms, const std::vector<ImportedObject>& objs);
     void mirrorObjects(const std::vector<Id>& ids);
-    void removeObjects(const std::vector<Id>& ids);
+    void removeObjects(const std::vector<Id>& ids);  // изделия, импорт и вспомогательные линии
+    // вспомогательные линии
+    Id addGuide(const GuideLine& g, const std::string& label);
+    void clearGuides();
+    const GuideLine* guide(const Id& id) const;
 
     // Уровень детализации отображения: с присадкой (булевы операции) или бруски
     void setShowOperations(bool on);
@@ -84,6 +88,7 @@ signals:
     void structureChanged();                    // дерево проекта
     void shapesReady(const std::vector<f3d::PartShape>& changed, const std::vector<f3d::Id>& removed, bool full);
     void importedChanged();
+    void guidesChanged();
     void diagnosticsChanged();
     void recomputeState(const QString& text, bool busy);
     void modelChanged(const QString& what);     // для журнала изменений

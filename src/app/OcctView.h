@@ -23,6 +23,8 @@ namespace f3d {
 enum class WorkMode { Plan2D, Model3D, Render };
 // Вид отображения в режимах 2D/3D (как панель видов в Базисе)
 enum class DisplayStyle { Wireframe, Shaded, ShadedEdges, HiddenLines, XRay };
+// Инструмент построения вспомогательных линий
+enum class GuideTool { None, Horizontal, Vertical, Parallel, Angled };
 
 class OcctView : public QWidget, public AIS_ViewController {
     Q_OBJECT
@@ -61,6 +63,14 @@ public:
     void setDisplayStyle(DisplayStyle s);
     DisplayStyle displayStyle() const { return style_; }
     void setAxesVisible(bool on);
+    // Вспомогательные линии
+    void setGuides(const std::vector<GuideLine>& guides);
+    void setGuidesVisible(bool on);
+    bool guidesVisible() const { return guidesVisible_; }
+    void setGuideTool(GuideTool t);
+    GuideTool guideTool() const { return guideTool_; }
+    GuidePlane currentPlane() const;  // плоскость текущего вида (в аксонометрии — план)
+    static void planeAxes(GuidePlane p, gp_Dir& h, gp_Dir& v);  // горизонталь и вертикаль плоскости
     const SnapOptions& snapOptions() const { return snapOpt_; }
     void cancelDrag();
     void setObjectVisible(const Id& id, bool visible);
@@ -88,6 +98,10 @@ signals:
     void dragInfo(const QString& text);                  // пусто — перетаскивание закончено
     void nudgeRequested(double dx, double dy);           // стрелки: сдвиг выбранного
     void standardViewLeft();                              // вид повернули мышью — снять отметку кнопки вида
+    // Построение линии: щелчок (точка в мире, что под курсором) или набранное число
+    void guidePicked(int tool, int plane, double x, double y, double z, const QString& pickedId);
+    void guideTyped(int tool, int plane, double value);
+    void guideToolEnded();
 
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -156,6 +170,10 @@ private:
     double lastFreeDx_ = 0, lastFreeDy_ = 0;  // последнее положение без пересечений
     DisplayStyle style_ = DisplayStyle::ShadedEdges;
     QHash<QString, Material> mats_;          // материал каждого объекта (для смены вида и обратно)
+    QHash<QString, Handle(AIS_Shape)> guideShapes_;
+    std::vector<GuideLine> guideData_;
+    bool guidesVisible_ = true;
+    GuideTool guideTool_ = GuideTool::None;
     double gridStep_ = 0;
     // текущий стандартный вид (сетка видна только в нём, не в аксонометрии и не при свободном вращении)
     V3d_TypeOfOrientation stdView_ = V3d_XposYnegZpos;

@@ -1,5 +1,6 @@
 // Привязки при перемещении (этап 2.2)
 #include "TestUtil.h"
+#include "furniture/Model.h"
 #include "furniture/Snap.h"
 
 using namespace f3d;
@@ -93,6 +94,35 @@ int main() {
         CHECK(!fit.overlapping);
         const double f0 = 5000 + fit.dx;
         CHECK(f0 >= 1800 - 1e-6 && f0 + 150 <= 2000 + 1e-6);
+    }
+    // вспомогательные линии: край или центр изделия липнет к линии
+    {
+        SnapOptions g = opt;
+        g.guidesX = {2400};
+        SnapResult r = snapMove(moving, {}, 590, 0, g);  // правый край 1800+590 = 2390 — рядом с линией 2400
+        CHECK(r.x.kind == SnapKind::Guide);
+        CHECK_NEAR(r.dx, 600, 1e-9);
+        g.guidesY = {-500};
+        SnapResult y = snapMove(moving, {}, 0, -490, g);  // передний край 0−490 рядом с −500
+        CHECK(y.y.kind == SnapKind::Guide);
+        CHECK_NEAR(y.dy, -500, 1e-9);
+        // «вплотную» к изделию важнее линии
+        g.guidesX = {3005};
+        SnapResult t = snapMove(moving, others, 1190, 0, g);
+        CHECK(t.x.kind == SnapKind::Touch);
+        CHECK_NEAR(t.dx, 1200, 1e-9);
+    }
+    // ограничения линий на плане
+    {
+        GuideLine h; h.plane = GuidePlane::XY; h.py = 700; h.dx = 1; h.dy = 0;
+        int ax = -1; double v = 0;
+        CHECK(guideFloorConstraint(h, ax, v) && ax == 1 && v == 700);
+        GuideLine fv; fv.plane = GuidePlane::XZ; fv.px = 1200; fv.dx = 0; fv.dz = 1;
+        CHECK(guideFloorConstraint(fv, ax, v) && ax == 0 && v == 1200);
+        GuideLine fh; fh.plane = GuidePlane::XZ; fh.pz = 900; fh.dx = 1;
+        CHECK(!guideFloorConstraint(fh, ax, v));  // горизонталь спереди — высота, на полу не влияет
+        GuideLine an; an.plane = GuidePlane::XY; an.dx = 0.7071067811865476; an.dy = 0.7071067811865476;
+        CHECK(!guideFloorConstraint(an, ax, v));
     }
     // всё выключено — сдвиг без изменений
     {

@@ -123,6 +123,12 @@ QJsonObject projectToJson(const Project& p) {
                                 {"up", QJsonArray{c.up[0], c.up[1], c.up[2]}},
                                 {"fov", c.fovDeg}, {"perspective", c.perspective}});
     root["cameras"] = cams;
+    QJsonArray guides;
+    static const char* planes[] = {"XY", "XZ", "YZ"};
+    for (const auto& g : p.guides)
+        guides.append(QJsonObject{{"id", qs(g.id)}, {"plane", planes[int(g.plane)]},
+                                  {"p", QJsonArray{g.px, g.py, g.pz}}, {"d", QJsonArray{g.dx, g.dy, g.dz}}});
+    root["guides"] = guides;
     root["render"] = QJsonObject{{"quality", p.render.quality}, {"exposure", p.render.exposure},
                                  {"shadows", p.render.shadows}, {"width", p.render.outWidth}, {"height", p.render.outHeight}};
 
@@ -257,6 +263,17 @@ bool projectFromJson(QJsonObject root, Project& out, Diagnostics& diag) {
         c.fovDeg = o["fov"].toDouble(45); c.perspective = o["perspective"].toBool(true);
         p.cameras.push_back(c);
     }
+    for (const auto& v : root["guides"].toArray()) {
+        const QJsonObject o = v.toObject();
+        GuideLine g;
+        g.id = ss(o["id"]);
+        const QString pl = o["plane"].toString("XY");
+        g.plane = pl == "XZ" ? GuidePlane::XZ : pl == "YZ" ? GuidePlane::YZ : GuidePlane::XY;
+        const QJsonArray pp = o["p"].toArray(), dd = o["d"].toArray();
+        if (pp.size() == 3) { g.px = pp[0].toDouble(); g.py = pp[1].toDouble(); g.pz = pp[2].toDouble(); }
+        if (dd.size() == 3) { g.dx = dd[0].toDouble(); g.dy = dd[1].toDouble(); g.dz = dd[2].toDouble(); }
+        p.guides.push_back(g);
+    }
     const QJsonObject r = root["render"].toObject();
     p.render.quality = r["quality"].toInt(1); p.render.exposure = r["exposure"].toDouble(0);
     p.render.shadows = r["shadows"].toBool(true); p.render.outWidth = r["width"].toInt(1920); p.render.outHeight = r["height"].toInt(1080);
@@ -284,6 +301,7 @@ void validateProject(const Project& p, Diagnostics& diag) {
                 diag.add(Severity::Error, "file.ref", "Изделие «" + a.name + "»: кромка «" + slot + "» ссылается на отсутствующий объект", a.id);
     }
     for (const auto& o : p.imported) uniq(o.id, "Объект «" + o.name + "»");
+    for (const auto& g : p.guides) uniq(g.id, "Вспомогательная линия");
 }
 
 QByteArray serializeProject(const Project& p, bool compact) {
@@ -358,6 +376,8 @@ std::vector<std::string> compareProjects(const Project& a, const Project& b) {
     }
     if (a.materials.size() != b.materials.size()) out.push_back("Изменена библиотека материалов");
     if (a.imported.size() != b.imported.size()) out.push_back("Изменены импортированные объекты");
+    if (a.guides.size() != b.guides.size())
+        out.push_back("Вспомогательные линии: " + std::to_string(a.guides.size()) + " → " + std::to_string(b.guides.size()));
     return out;
 }
 

@@ -1,5 +1,7 @@
 #include "Model.h"
 
+#include <cmath>
+
 namespace f3d {
 
 const char* materialKindName(MaterialKind k) {
@@ -16,6 +18,34 @@ const char* materialKindName(MaterialKind k) {
         case MaterialKind::Plastic: return "Пластик";
     }
     return "";
+}
+
+const char* guidePlaneName(GuidePlane p) {
+    switch (p) {
+        case GuidePlane::XY: return "план";
+        case GuidePlane::XZ: return "фронтальная";
+        case GuidePlane::YZ: return "профильная";
+    }
+    return "";
+}
+
+bool guideFloorConstraint(const GuideLine& g, int& axis, double& value) {
+    const double eps = 1e-6;
+    const bool alongX = std::fabs(std::fabs(g.dx) - 1) < eps, alongY = std::fabs(std::fabs(g.dy) - 1) < eps,
+               alongZ = std::fabs(std::fabs(g.dz) - 1) < eps;
+    switch (g.plane) {
+        case GuidePlane::XY:
+            if (alongX) { axis = 1; value = g.py; return true; }
+            if (alongY) { axis = 0; value = g.px; return true; }
+            return false;
+        case GuidePlane::XZ:
+            if (alongZ) { axis = 0; value = g.px; return true; }  // вертикаль в виде спереди задаёт X
+            return false;
+        case GuidePlane::YZ:
+            if (alongZ) { axis = 1; value = g.py; return true; }  // вертикаль в виде сбоку задаёт Y
+            return false;
+    }
+    return false;
 }
 
 const char* orientName(PanelOrient o) {

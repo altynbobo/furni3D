@@ -87,6 +87,9 @@ private:
     QAction* actGrid_ = nullptr;
     QList<QAction*> viewActions_;
     QActionGroup* viewGroup_ = nullptr;
+    QActionGroup* guideGroup_ = nullptr;
+    void onGuidePicked(int tool, int plane, double x, double y, double z, const QString& picked);
+    void onGuideTyped(int tool, int plane, double value);
     double gridStep_ = 10;
     void updateSnapButtons();
     QToolBar* renderBar_;

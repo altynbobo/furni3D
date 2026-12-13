@@ -58,6 +58,15 @@ private:
 };
 static QString mm(double v) { return QString::number(v, 'f', v == std::floor(v) ? 0 : 1).replace('.', ','); }
 
+static QLabel* title(const QString& t, const QString& sub = {}) {
+    auto* l = new QLabel("<b style='font-size:13pt'>" + t.toHtmlEscaped() + "</b>" +
+                         (sub.isEmpty() ? QString() : "<br><span style='color:gray'>" + sub.toHtmlEscaped() + "</span>"));
+    l->setTextFormat(Qt::RichText);
+    l->setWordWrap(true);
+    l->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    return l;
+}
+
 PropertyPanel::PropertyPanel(SceneController* ctl, QWidget* parent) : QWidget(parent), ctl_(ctl) {
     auto* l = new QVBoxLayout(this);
     l->setContentsMargins(0, 0, 0, 0);
@@ -90,20 +99,30 @@ void PropertyPanel::showObject(const QString& id) {
             bool found = false;
             for (const auto& o : prj.imported)
                 if (o.id == sid) { buildImported(o); found = true; }
+            for (const auto& g : prj.guides)
+                if (g.id == sid) {
+                    found = true;
+                    lay_->addWidget(title("Вспомогательная линия", QString("Плоскость: ") + guidePlaneName(g.plane)));
+                    auto* f = new QFormLayout;
+                    int axis = 0;
+                    double val = 0;
+                    const bool floor = guideFloorConstraint(g, axis, val);
+                    f->addRow("Через точку:", new QLabel(QString("X %1, Y %2, Z %3 мм").arg(mm(g.px), mm(g.py), mm(g.pz))));
+                    f->addRow("Направление:", new QLabel(QString("%1; %2; %3").arg(g.dx, 0, 'f', 3).arg(g.dy, 0, 'f', 3).arg(g.dz, 0, 'f', 3)));
+                    f->addRow("Привязка изделий:", new QLabel(floor ? QString("%1 = %2 мм").arg(axis == 0 ? "X" : "Y", mm(val)) : "нет (не задаёт положение на полу)"));
+                    auto* w = new QWidget;
+                    w->setLayout(f);
+                    lay_->addWidget(w);
+                    auto* hint = new QLabel("Delete — удалить линию, Ctrl+Z — вернуть.");
+                    hint->setStyleSheet("color: gray");
+                    lay_->addWidget(hint);
+                }
             if (!found) { id_.clear(); buildProject(); }
         }
     }
     lay_->addStretch(1);
 }
 
-static QLabel* title(const QString& t, const QString& sub = {}) {
-    auto* l = new QLabel("<b style='font-size:13pt'>" + t.toHtmlEscaped() + "</b>" +
-                         (sub.isEmpty() ? QString() : "<br><span style='color:gray'>" + sub.toHtmlEscaped() + "</span>"));
-    l->setTextFormat(Qt::RichText);
-    l->setWordWrap(true);
-    l->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    return l;
-}
 
 void PropertyPanel::buildProject() {
     const Project& prj = ctl_->project();

@@ -17,6 +17,12 @@
     <file>icons/focus.png</file>
     <file>icons/folder.png</file>
     <file>icons/grid.png</file>
+    <file>icons/guide_ang.png</file>
+    <file>icons/guide_clear.png</file>
+    <file>icons/guide_h.png</file>
+    <file>icons/guide_par.png</file>
+    <file>icons/guide_show.png</file>
+    <file>icons/guide_v.png</file>
     <file>icons/holes.png</file>
     <file>icons/image.png</file>
     <file>icons/import.png</file>

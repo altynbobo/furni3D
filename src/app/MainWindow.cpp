@@ -39,6 +39,7 @@
 #include <QTreeWidget>
 #include <QVBoxLayout>
 #include <Standard_Version.hxx>
+#include <cmath>
 #include <cstdio>
 #include <functional>
 #include <map>
@@ -90,6 +91,12 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
                 if (!selected_.isEmpty() && !changed.empty()) view_->selectObject(selected_.toStdString());  // новые детали изделия
             });
     connect(ctl_, &SceneController::importedChanged, this, [this] { view_->setImported(ctl_->project()); });
+    connect(ctl_, &SceneController::guidesChanged, this, [this] {
+        view_->setGuides(ctl_->project().guides);
+        props_->showObject(selected_);
+        updateTitle();
+        updateUndoActions();
+    });
     connect(ctl_, &SceneController::diagnosticsChanged, this, [this] {
         rebuildJournal();
         const QStringList out = ctl_->outdatedDocuments();
@@ -688,6 +695,42 @@ void MainWindow::buildActions() {
     actGrid_->setIcon(icon("grid"));
     tbStyle->addAction(actGrid_);
 
+    // Вспомогательные линии (как в Базисе): строятся в плоскости текущего вида
+    tbStyle->addSeparator();
+    QMenu* gmenu = vw->addMenu("Вспомогательные линии");
+    guideGroup_ = new QActionGroup(this);
+    guideGroup_->setExclusionPolicy(QActionGroup::ExclusionPolicy::ExclusiveOptional);
+    struct Gt { GuideTool t; const char* ic; const char* name; const char* tip; };
+    for (const Gt& g : {Gt{GuideTool::Horizontal, "guide_h", "Горизонтальная линия", "Через точку щелчка или по координате (набрать число и Enter)"},
+                        Gt{GuideTool::Vertical, "guide_v", "Вертикальная линия", "Через точку щелчка или по координате (набрать число и Enter)"},
+                        Gt{GuideTool::Parallel, "guide_par", "Параллельная со смещением", "Щёлкните по линии или по изделию (берётся ближайший край), затем смещение"},
+                        Gt{GuideTool::Angled, "guide_ang", "Линия под углом", "Щёлкните точку, затем угол к горизонтали"}}) {
+        QAction* a = gmenu->addAction(icon(g.ic), g.name);
+        a->setCheckable(true);
+        a->setToolTip(QString("%1 — %2. Строится в плоскости текущего вида; Esc — выход").arg(g.name, g.tip));
+        guideGroup_->addAction(a);
+        tbStyle->addAction(a);
+        connect(a, &QAction::toggled, this, [this, t = g.t](bool on) {
+            if (on) { view_->setGuideTool(t); view_->setFocus(); }
+            else if (view_->guideTool() == t) view_->setGuideTool(GuideTool::None);
+        });
+    }
+    connect(view_, &OcctView::guideToolEnded, this, [this] {
+        if (QAction* c = guideGroup_->checkedAction()) c->setChecked(false);
+    });
+    QAction* aGShow = gmenu->addAction(icon("guide_show"), "Показывать вспомогательные линии");
+    aGShow->setCheckable(true);
+    aGShow->setChecked(true);
+    aGShow->setToolTip("Показать/скрыть вспомогательные линии (скрытые не участвуют в привязке)");
+    connect(aGShow, &QAction::toggled, view_, &OcctView::setGuidesVisible);
+    tbStyle->addAction(aGShow);
+    QAction* aGClear = gmenu->addAction(icon("guide_clear"), "Удалить все вспомогательные линии");
+    aGClear->setToolTip("Удалить все вспомогательные линии (Ctrl+Z — вернуть)");
+    connect(aGClear, &QAction::triggered, this, [this] { ctl_->clearGuides(); });
+    tbStyle->addAction(aGClear);
+    connect(view_, &OcctView::guidePicked, this, &MainWindow::onGuidePicked);
+    connect(view_, &OcctView::guideTyped, this, &MainWindow::onGuideTyped);
+
     renderBar_ = addToolBar("Рендер");
     renderBar_->setObjectName("tbRender");
     renderBar_->addWidget(new QLabel(" Качество: "));
@@ -754,6 +797,119 @@ void MainWindow::updateSnapButtons() {
     view_->setGridStep(actGrid_->isChecked() ? gridStep_ : 0);
     actSnap_->setText(actSnap_->isChecked() ? "Привязки: вкл" : "Привязки: выкл");
     actGrid_->setText(actGrid_->isChecked() ? QString("Сетка: %1 мм").arg(gridStep_) : "Сетка: выкл");
+}
+
+// ---------- вспомогательные линии ----------
+
+static GuideLine makeGuide(GuidePlane pl, const gp_Pnt& p, const gp_Dir& d) {
+    GuideLine g;
+    g.plane = pl;
+    g.px = p.X(); g.py = p.Y(); g.pz = p.Z();
+    g.dx = std::fabs(d.X()) < 1e-12 ? 0 : d.X();
+    g.dy = std::fabs(d.Y()) < 1e-12 ? 0 : d.Y();
+    g.dz = std::fabs(d.Z()) < 1e-12 ? 0 : d.Z();
+    return g;
+}
+
+static QString num0(double v) { return QString::number(v, 'f', v == std::floor(v) ? 0 : 1); }
+
+void MainWindow::onGuideTyped(int tool, int plane, double value) {
+    const GuidePlane pl = GuidePlane(plane);
+    gp_Dir h, v;
+    OcctView::planeAxes(pl, h, v);
+    const bool horiz = GuideTool(tool) == GuideTool::Horizontal;
+    // горизонталь: координата по вертикальной оси плоскости; вертикаль — по горизонтальной
+    const gp_Dir axis = horiz ? v : h;
+    const gp_Pnt p(axis.X() * value, axis.Y() * value, axis.Z() * value);
+    static const char* an[] = {"X", "Y", "Z"};
+    const int ai = std::fabs(axis.X()) > 0.5 ? 0 : std::fabs(axis.Y()) > 0.5 ? 1 : 2;
+    ctl_->addGuide(makeGuide(pl, p, horiz ? h : v),
+                   QString("Линия %1: %2 = %3 мм").arg(horiz ? "горизонтальная" : "вертикальная", an[ai], num0(value)).toStdString());
+}
+
+void MainWindow::onGuidePicked(int tool, int plane, double x, double y, double z, const QString& picked) {
+    const GuidePlane pl = GuidePlane(plane);
+    gp_Dir h, v;
+    OcctView::planeAxes(pl, h, v);
+    const gp_Pnt p(x, y, z);
+    auto coordAlong = [](const gp_Pnt& q, const gp_Dir& d) { return q.X() * d.X() + q.Y() * d.Y() + q.Z() * d.Z(); };
+    switch (GuideTool(tool)) {
+        case GuideTool::Horizontal:
+        case GuideTool::Vertical: {
+            const bool horiz = GuideTool(tool) == GuideTool::Horizontal;
+            // точку округляем до 1 мм, чтобы линии не получались «1234,567»
+            const double c = std::round(coordAlong(p, horiz ? v : h));
+            onGuideTyped(tool, plane, c);
+            break;
+        }
+        case GuideTool::Parallel: {
+            const Id pid = picked.toStdString();
+            gp_Pnt base;
+            gp_Dir dir;
+            QString what;
+            if (const GuideLine* g = ctl_->guide(pid)) {
+                base = gp_Pnt(g->px, g->py, g->pz);
+                dir = gp_Dir(g->dx, g->dy, g->dz);
+                what = "от линии";
+            } else {
+                Box3 bb;
+                if (picked.isEmpty() || !ctl_->worldBox(pid, bb)) {
+                    statusBar()->showMessage("Щёлкните по вспомогательной линии или по изделию", 4000);
+                    return;
+                }
+                // ближайший к щелчку край габарита изделия в плоскости вида
+                const double u = coordAlong(p, h), w = coordAlong(p, v);
+                auto range = [&](const gp_Dir& d, double& lo, double& hi) {
+                    const int i = std::fabs(d.X()) > 0.5 ? 0 : std::fabs(d.Y()) > 0.5 ? 1 : 2;
+                    lo = bb.lo[i]; hi = bb.hi[i];
+                };
+                double u0, u1, w0, w1;
+                range(h, u0, u1);
+                range(v, w0, w1);
+                const double d[4] = {std::fabs(u - u0), std::fabs(u - u1), std::fabs(w - w0), std::fabs(w - w1)};
+                int k = 0;
+                for (int i = 1; i < 4; ++i) if (d[i] < d[k]) k = i;
+                const double c = k == 0 ? u0 : k == 1 ? u1 : k == 2 ? w0 : w1;
+                const gp_Dir axis = k < 2 ? h : v;
+                dir = k < 2 ? v : h;
+                base = gp_Pnt(axis.X() * c, axis.Y() * c, axis.Z() * c);
+                // смещение наружу от изделия: для «левого/нижнего» края — в минус
+                if (k == 0 || k == 2) dir.Reverse();
+                what = "от края изделия";
+            }
+            bool ok = false;
+            const double off = QInputDialog::getDouble(this, "Параллельная линия", QString("Смещение %1, мм:").arg(what), 600, -100000,
+                                                       100000, 1, &ok);
+            if (!ok) return;
+            // перпендикуляр к линии в плоскости вида
+            gp_Vec nrm = gp_Vec(h).Crossed(gp_Vec(v));
+            gp_Vec perp = nrm.Crossed(gp_Vec(dir));
+            if (what == "от края изделия") {
+                // наружу: направление от центра изделия к краю
+                perp = gp_Vec(dir).Crossed(nrm).Reversed();
+                Box3 bb;
+                ctl_->worldBox(pid, bb);
+                const gp_Pnt center((bb.lo[0] + bb.hi[0]) / 2, (bb.lo[1] + bb.hi[1]) / 2, (bb.lo[2] + bb.hi[2]) / 2);
+                const gp_Vec out(center, base);
+                if (perp.Dot(out) < 0) perp.Reverse();
+            }
+            perp.Normalize();
+            const gp_Pnt np = base.Translated(off * perp);
+            ctl_->addGuide(makeGuide(pl, np, dir), QString("Параллельная линия: смещение %1 мм %2").arg(num0(off), what).toStdString());
+            break;
+        }
+        case GuideTool::Angled: {
+            bool ok = false;
+            const double ang = QInputDialog::getDouble(this, "Линия под углом", "Угол к горизонтали, °:", 45, -360, 360, 1, &ok);
+            if (!ok) return;
+            const double a = ang * M_PI / 180.0;
+            const gp_Vec d = gp_Vec(h) * std::cos(a) + gp_Vec(v) * std::sin(a);
+            const gp_Pnt q(std::round(x), std::round(y), std::round(z));
+            ctl_->addGuide(makeGuide(pl, q, gp_Dir(d)), QString("Линия под углом %1°").arg(num0(ang)).toStdString());
+            break;
+        }
+        default: break;
+    }
 }
 
 std::vector<Id> MainWindow::targets() const {

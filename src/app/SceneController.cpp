@@ -629,6 +629,78 @@ Id SceneController::insertTemplate(const AssemblyTemplate& t, std::vector<std::s
     return id;
 }
 
+// ---------- ручная присадка ----------
+static PartEdit* opsEdit(Project& prj, const Part& p, Assembly*& a) {
+    a = prj.assembly(p.assemblyId);
+    if (!a) return nullptr;
+    PartEdit& e = a->partEdits[p.roleKey];
+    if (e.empty() && !p.custom) { e.baseLength = p.ruleLength; e.baseWidth = p.ruleWidth; e.baseX = p.ruleX; e.baseY = p.ruleY; e.baseZ = p.ruleZ; }
+    return &e;
+}
+
+Id SceneController::addPartOp(const Id& partId, const Operation& op0) {
+    const Part* p = findPart(partId);
+    if (!p) return {};
+    const Part q = *p;
+    Assembly* a = nullptr;
+    PartEdit* e = opsEdit(prj_, q, a);
+    if (!e || lockedMsg(this, a->locked, a->name)) return {};
+    Operation op = op0;
+    if (op.id.empty()) op.id = newId();
+    e->opsAdded.push_back(op);
+    commit("«" + q.name + "»: добавлено отверстие Ø" + std::to_string(int(std::lround(op.diameter))), true);
+    return op.id;
+}
+
+bool SceneController::setPartOp(const Id& partId, const Operation& op) {
+    const Part* p = findPart(partId);
+    if (!p) return false;
+    const Part q = *p;
+    Assembly* a = nullptr;
+    PartEdit* e = opsEdit(prj_, q, a);
+    if (!e || lockedMsg(this, a->locked, a->name)) return false;
+    auto it = std::find_if(e->opsAdded.begin(), e->opsAdded.end(), [&](const Operation& o) { return o.id == op.id; });
+    if (it != e->opsAdded.end()) *it = op;
+    else {  // автоматическое отверстие: убрать его и поставить ручное на его место
+        e->opsRemoved.push_back(op.id);
+        Operation m = op;
+        m.id = derivedId(op.id, "manual");
+        e->opsAdded.push_back(m);
+    }
+    commit("«" + q.name + "»: отверстие изменено вручную", true);
+    return true;
+}
+
+bool SceneController::removePartOp(const Id& partId, const Id& opId) {
+    const Part* p = findPart(partId);
+    if (!p) return false;
+    const Part q = *p;
+    Assembly* a = nullptr;
+    PartEdit* e = opsEdit(prj_, q, a);
+    if (!e || lockedMsg(this, a->locked, a->name)) return false;
+    const auto n = e->opsAdded.size();
+    e->opsAdded.erase(std::remove_if(e->opsAdded.begin(), e->opsAdded.end(), [&](const Operation& o) { return o.id == opId; }), e->opsAdded.end());
+    if (n == e->opsAdded.size()) e->opsRemoved.push_back(opId);
+    if (e->empty()) a->partEdits.erase(q.roleKey);
+    commit("«" + q.name + "»: отверстие удалено вручную", true);
+    return true;
+}
+
+bool SceneController::resetPartOps(const Id& partId) {
+    const Part* p = findPart(partId);
+    if (!p) return false;
+    const Part q = *p;
+    Assembly* a = prj_.assembly(q.assemblyId);
+    if (!a || lockedMsg(this, a->locked, a->name)) return false;
+    auto it = a->partEdits.find(q.roleKey);
+    if (it == a->partEdits.end() || !it->second.hasOps()) return false;
+    it->second.opsAdded.clear();
+    it->second.opsRemoved.clear();
+    if (it->second.empty()) a->partEdits.erase(it);
+    commit("«" + q.name + "»: присадка возвращена к автоматической", true);
+    return true;
+}
+
 Id SceneController::addCustomPart(const Id& asmId, const CustomPart& c0) {
     Assembly* a = prj_.assembly(asmId);
     if (!a || lockedMsg(this, a->locked, a->name)) return {};

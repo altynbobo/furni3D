@@ -49,7 +49,7 @@ int main() {
         CHECK_NEAR(s->length, shelf0.length - 20, 1e-9);
         CHECK_NEAR(s->ruleZ, shelf0.z0, 1e-9);           // значение по правилу помнится
         CHECK(!gen[0].diag.hasCode("edit.conflict"));     // правило не менялось — конфликта нет
-        CHECK(gen[0].diag.hasCode("edit.moved"));         // предупреждение о присадке соседей
+        CHECK(!gen[0].diag.hasCode("edit.moved"));        // полка: полкодержатели пересчитаны — предупреждать не о чем
         CHECK(s->id == shelf0.id);                        // ID детали тот же
     }
     // правило пересчитало деталь (шкаф шире) — правка сохранена поверх, предупреждение

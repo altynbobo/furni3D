@@ -73,6 +73,11 @@ public:
     bool removePart(const Id& partId);
     bool restorePart(const Id& asmId, const std::string& roleKey);
     Id addCustomPart(const Id& asmId, const CustomPart& c);
+    // Ручная правка присадки детали: добавить, изменить (автоматическое отверстие заменяется ручным), удалить, вернуть
+    Id addPartOp(const Id& partId, const Operation& op);
+    bool setPartOp(const Id& partId, const Operation& op);
+    bool removePartOp(const Id& partId, const Id& opId);
+    bool resetPartOps(const Id& partId);
     // Вставить шаблон изделия правее всех изделий (зазор 50 мм); notes — что сделано с материалами и правилами
     Id insertTemplate(const AssemblyTemplate& t, std::vector<std::string>* notes = nullptr);
     bool setCustomPart(const Id& asmId, const CustomPart& c, const std::string& label);

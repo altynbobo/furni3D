@@ -143,6 +143,10 @@ static void checkOperations(const Project& prj, const Part& p, Diagnostics& d) {
         for (size_t j = i + 1; j < p.ops.size(); ++j) {
             const Operation& o2 = p.ops[j];
             if (o2.type != OpType::Hole) continue;
+            // стержень эксцентрика входит в корпус эксцентрика — так устроено соединение, это не конфликт
+            if ((op.purpose == "эксцентрик" && o2.purpose == "стержень эксцентрика") ||
+                (op.purpose == "стержень эксцентрика" && o2.purpose == "эксцентрик"))
+                continue;
             Box3 a = operationBox(p, op), b = operationBox(p, o2);
             const bool sameFace = op.face == o2.face;
             const double dist = std::hypot(op.p1 - o2.p1, op.p2 - o2.p2);

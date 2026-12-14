@@ -157,6 +157,32 @@ QString checksum(QJsonObject root) {
 
 }  // namespace
 
+
+// ---- операции (ручные отверстия) ----
+QJsonObject opToJson(const Operation& o) {
+    static const char* faces[] = {"A", "B", "UMin", "UMax", "VMin", "VMax"};
+    QJsonObject j{{"id", qs(o.id)}, {"type", o.type == OpType::Hole ? "hole" : "groove"}, {"face", faces[int(o.face)]},
+                  {"p1", o.p1}, {"p2", o.p2}, {"diameter", o.diameter}, {"depth", o.depth}, {"purpose", qs(o.purpose)}};
+    if (o.through) j["through"] = true;
+    if (o.type == OpType::Groove)
+        for (auto [k, v] : {std::pair<const char*, double>{"offset", o.offset}, {"width", o.width}, {"start", o.start}, {"end", o.end}}) j[k] = v;
+    if (o.type == OpType::Groove) j["alongU"] = o.alongU;
+    return j;
+}
+Operation opFromJson(const QJsonObject& j) {
+    static const char* faces[] = {"A", "B", "UMin", "UMax", "VMin", "VMax"};
+    Operation o;
+    o.id = ss(j["id"]);
+    o.type = j["type"].toString() == "groove" ? OpType::Groove : OpType::Hole;
+    const QString f = j["face"].toString("A");
+    for (int k = 0; k < 6; ++k) if (f == faces[k]) o.face = PartFace(k);
+    o.p1 = j["p1"].toDouble(); o.p2 = j["p2"].toDouble(); o.diameter = j["diameter"].toDouble(5); o.depth = j["depth"].toDouble(10);
+    o.through = j["through"].toBool(false); o.purpose = ss(j["purpose"]);
+    o.offset = j["offset"].toDouble(); o.width = j["width"].toDouble(); o.start = j["start"].toDouble(); o.end = j["end"].toDouble();
+    o.alongU = j["alongU"].toBool(true);
+    return o;
+}
+
 QJsonObject assemblyToJson(const Assembly& a) {
     QJsonArray params;
     for (const auto& pr : a.params.all())
@@ -176,6 +202,16 @@ QJsonObject assemblyToJson(const Assembly& a) {
             if (!e.materialId.empty()) o["material"] = qs(e.materialId);
             if (e.edgesSet) o["edges"] = edgesJson(e.edges);
             if (e.removed) o["removed"] = true;
+            if (!e.opsAdded.empty()) {
+                QJsonArray ops;
+                for (const auto& op : e.opsAdded) ops.append(opToJson(op));
+                o["opsAdded"] = ops;
+            }
+            if (!e.opsRemoved.empty()) {
+                QJsonArray rem;
+                for (const auto& id : e.opsRemoved) rem.append(qs(id));
+                o["opsRemoved"] = rem;
+            }
             pe[qs(k)] = o;
         }
         ao["partEdits"] = pe;
@@ -212,6 +248,8 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
     a.mirrored = o["mirrored"].toBool(false);
     // фурнитура: в старых проектах слотов нет — типовые позиции каталога
     a.hardwareSlots = o.contains("hardwareSlots") ? mapFromJson(o["hardwareSlots"].toObject()) : defaultHardwareSlots();
+    for (const auto& [slot, id] : defaultHardwareSlots())  // новые слоты в старых проектах — типовые позиции
+        if (!a.hardwareSlots.count(slot)) a.hardwareSlots[slot] = id;
     auto edgesFrom = [](const QJsonArray& e) {
         std::array<Id, 4> r;
         for (int i = 0; i < 4 && i < e.size(); ++i) r[size_t(i)] = ss(e[i]);
@@ -229,6 +267,8 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
         e.edgesSet = x.contains("edges");
         if (e.edgesSet) e.edges = edgesFrom(x["edges"].toArray());
         e.removed = x["removed"].toBool(false);
+        for (const auto& v : x["opsAdded"].toArray()) e.opsAdded.push_back(opFromJson(v.toObject()));
+        for (const auto& v : x["opsRemoved"].toArray()) e.opsRemoved.push_back(ss(v));
         a.partEdits[it.key().toStdString()] = e;
     }
     for (const auto& cv : o["customParts"].toArray()) {

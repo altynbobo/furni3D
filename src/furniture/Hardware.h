@@ -47,9 +47,11 @@ std::vector<HardwareDef> defaultHardwareCatalog();
 Id builtinHardwareId(const std::string& key);
 
 // Слоты изделия: какая позиция каталога используется для каждого назначения
-inline const char* const kHwSlots[] = {"hinge", "runner", "handle", "confirmat", "shelfPin"};
+inline const char* const kHwSlots[] = {"hinge", "runner", "handle", "confirmat", "dowel", "shelfPin"};
 const char* hwSlotName(const std::string& slot);   // «Петли», «Направляющие» …
 HwCategory hwSlotCategory(const std::string& slot);
+// Какие категории подходят слоту: «Крепёж корпуса» — конфирмат, эксцентрик (со шкантами) или шканты
+bool hwSlotAccepts(const std::string& slot, HwCategory c);
 std::map<std::string, Id> defaultHardwareSlots();
 
 // CSV каталога: «Категория;Бренд;Серия;Артикул;Название;Цена;Ед.;Длины;Параметры;Примечание»,

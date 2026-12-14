@@ -71,6 +71,28 @@ enum class AssemblyType { Cabinet };
 // Локальные оси детали: u — длина, v — ширина, w — толщина.
 enum class PanelOrient { Horizontal, Frontal, Vertical };
 
+// Грани детали: A — лицевая пласть (w = T), B — тыльная (w = 0), торцы по u/v.
+enum class PartFace { A, B, UMin, UMax, VMin, VMax };
+const char* faceName(PartFace f);
+
+enum class OpType { Hole, Groove };
+
+struct Operation {
+    Id id;
+    OpType type = OpType::Hole;
+    PartFace face = PartFace::A;
+    // Отверстие: (p1, p2) — координаты центра в системе грани (для пласти: u, v;
+    // для торца UMin/UMax: v, w; для VMin/VMax: u, w). diameter, depth, through.
+    double p1 = 0, p2 = 0;
+    double diameter = 0, depth = 0;
+    bool through = false;
+    // Паз (на пласти): вдоль оси u (alongU) или v, смещение центра offset,
+    // ширина width, глубина depth, от start до end по длине.
+    bool alongU = true;
+    double offset = 0, width = 0, start = 0, end = 0;
+    std::string purpose;  // «конфирмат», «полкодержатель», «чашка петли», «паз под дно»
+};
+
 // Ручная правка детали поверх правил (ключ — roleKey детали). Размер и положение хранятся
 // как отклонения от правила, поэтому правка переживает пересчёт изделия. base* — значения
 // правила на момент правки: если правило их изменило, выдаётся предупреждение (не молча).
@@ -82,8 +104,11 @@ struct PartEdit {
     std::array<Id, 4> edges;
     bool removed = false;
     double baseLength = 0, baseWidth = 0, baseX = 0, baseY = 0, baseZ = 0;
+    std::vector<Operation> opsAdded;    // отверстия, добавленные вручную (и изменённые автоматические)
+    std::vector<Id> opsRemoved;         // убранные автоматические отверстия (по ID)
     bool hasGeometry() const { return dLength != 0 || dWidth != 0 || dx != 0 || dy != 0 || dz != 0; }
-    bool empty() const { return !hasGeometry() && materialId.empty() && !edgesSet && !removed; }
+    bool hasOps() const { return !opsAdded.empty() || !opsRemoved.empty(); }
+    bool empty() const { return !hasGeometry() && materialId.empty() && !edgesSet && !removed && !hasOps(); }
 };
 
 // Своя деталь, добавленная вручную в изделие
@@ -243,27 +268,6 @@ Assembly makeDefaultCabinet(const Project& prj, const std::string& name = "Шк�
 
 const char* orientName(PanelOrient o);
 
-// Грани детали: A — лицевая пласть (w = T), B — тыльная (w = 0), торцы по u/v.
-enum class PartFace { A, B, UMin, UMax, VMin, VMax };
-const char* faceName(PartFace f);
-
-enum class OpType { Hole, Groove };
-
-struct Operation {
-    Id id;
-    OpType type = OpType::Hole;
-    PartFace face = PartFace::A;
-    // Отверстие: (p1, p2) — координаты центра в системе грани (для пласти: u, v;
-    // для торца UMin/UMax: v, w; для VMin/VMax: u, w). diameter, depth, through.
-    double p1 = 0, p2 = 0;
-    double diameter = 0, depth = 0;
-    bool through = false;
-    // Паз (на пласти): вдоль оси u (alongU) или v, смещение центра offset,
-    // ширина width, глубина depth, от start до end по длине.
-    bool alongU = true;
-    double offset = 0, width = 0, start = 0, end = 0;
-    std::string purpose;  // «конфирмат», «полкодержатель», «чашка петли», «паз под дно»
-};
 
 enum class PartRole { Side, Top, Bottom, Partition, Shelf, Divider, Back, Plinth, Door,
                       DrawerFront, DrawerSide, DrawerBack, DrawerBottom };

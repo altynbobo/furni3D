@@ -17,6 +17,7 @@ public:
     PropertyPanel(SceneController* ctl, QWidget* parent = nullptr);
     void showObject(const QString& id);
     const QString& currentId() const { return id_; }
+    void guardWheel();  // колесо мыши не меняет значения полей без фокуса
 
 signals:
     void selectRequested(const QString& id);

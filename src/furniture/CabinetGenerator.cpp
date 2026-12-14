@@ -1,4 +1,5 @@
 #include "CabinetGenerator.h"
+#include "furniture/Joints.h"
 
 #include <algorithm>
 #include <cmath>
@@ -16,16 +17,6 @@ std::string mm(double v) {
     if (s.size() > 2 && s.compare(s.size() - 2, 2, ".0") == 0) s.resize(s.size() - 2);
     for (auto& c : s) if (c == '.') c = ',';
     return s;
-}
-
-// Равномерные позиции крепежа по длине: крайние — на отступе от края, шаг не больше pitch.
-std::vector<double> fastenerPositions(double len, double edgeOffset, double pitch) {
-    std::vector<double> out;
-    if (len <= 2 * edgeOffset) { out.push_back(len / 2); return out; }
-    const double span = len - 2 * edgeOffset;
-    int n = std::max(2, int(std::ceil(span / pitch - 1e-9)) + 1);
-    for (int i = 0; i < n; ++i) out.push_back(edgeOffset + span * i / (n - 1));
-    return out;
 }
 
 struct Ctx {
@@ -183,11 +174,6 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
     g.notes.push_back("Секций: " + std::to_string(n) + ", ширина секции в свету " + mm(sw) + " мм");
 
     const Id eFront = c.edge("bodyFront"), eHidden = c.edge("bodyHidden"), eFacade = c.edge("facade");
-    const double cfEO = c.hp("confirmat", "edgeOffset", "confirmat.edgeOffset"), cfP = c.hp("confirmat", "pitch", "confirmat.pitch");
-    const double cfFD = c.hp("confirmat", "faceDiameter", "confirmat.faceDiameter"),
-                 cfED = c.hp("confirmat", "edgeDiameter", "confirmat.edgeDiameter"),
-                 cfDepth = c.hp("confirmat", "edgeDepth", "confirmat.edgeDepth");
-    int confirmats = 0;
 
     // ---------- корпус ----------
     Part& sideL = c.addPart("side.L", PartRole::Side, "Бок левый", "body", PanelOrient::Vertical, 0, 0, 0, Db, H);
@@ -249,26 +235,7 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
         return g.parts.front();
     };
 
-    // Конфирматы: боковины ↔ дно/крыша
-    for (const char* hk : {"bottom", "top"}) {
-        const double zc = (std::string(hk) == "bottom" ? plinth : H - t) + t / 2;
-        auto ys = fastenerPositions(Db, cfEO, cfP);
-        for (size_t i = 0; i < ys.size(); ++i) {
-            const std::string k = std::string(hk) + "." + std::to_string(i);
-            c.hole(P_("side.L"), "cf." + k, PartFace::B, ys[i], zc, cfFD, t, true, "конфирмат");
-            c.hole(P_("side.R"), "cf." + k, PartFace::A, ys[i], zc, cfFD, t, true, "конфирмат");
-            c.hole(P_(hk), "cf.L." + std::to_string(i), PartFace::UMin, ys[i], t / 2, cfED, cfDepth, false, "конфирмат");
-            c.hole(P_(hk), "cf.R." + std::to_string(i), PartFace::UMax, ys[i], t / 2, cfED, cfDepth, false, "конфирмат");
-            confirmats += 2;
-        }
-    }
-    if (plinth >= 30) {
-        c.hole(P_("side.L"), "cf.plinth", PartFace::B, c.rule("plinth.inset") + t / 2, plinth / 2, cfFD, t, true, "конфирмат");
-        c.hole(P_("side.R"), "cf.plinth", PartFace::A, c.rule("plinth.inset") + t / 2, plinth / 2, cfFD, t, true, "конфирмат");
-        c.hole(P_("plinth"), "cf.L", PartFace::UMin, plinth / 2, t / 2, cfED, cfDepth, false, "конфирмат");
-        c.hole(P_("plinth"), "cf.R", PartFace::UMax, plinth / 2, t / 2, cfED, cfDepth, false, "конфирмат");
-        confirmats += 2;
-    }
+    // крепёж корпуса и полкодержатели ставит механизм соединений (Joints) по фактической геометрии
 
     // ---------- перегородки ----------
     std::vector<double> secL(n);
@@ -279,18 +246,7 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
         Part& pt = c.addPart(key, PartRole::Partition, "Перегородка " + std::to_string(i), "body", PanelOrient::Vertical,
                              x0, 0, innerBottomZ, Db, innerTopZ - innerBottomZ);
         pt.edges = {eFront, Id{}, Id{}, Id{}};
-        auto ys = fastenerPositions(Db, cfEO, cfP);
-        for (size_t k = 0; k < ys.size(); ++k) {
-            const std::string ks = std::to_string(i) + "." + std::to_string(k);
-            const double u = x0 + t / 2 - t;  // координата u на дне/крыше (их x0 = t)
-            c.hole(P_("bottom"), "cf.p" + ks, PartFace::B, u, ys[k], cfFD, t, true, "конфирмат");
-            c.hole(P_("top"), "cf.p" + ks, PartFace::A, u, ys[k], cfFD, t, true, "конфирмат");
-            c.hole(P_(key), "cf.bot." + std::to_string(k), PartFace::VMin, ys[k], t / 2, cfED, cfDepth, false, "конфирмат");
-            c.hole(P_(key), "cf.top." + std::to_string(k), PartFace::VMax, ys[k], t / 2, cfED, cfDepth, false, "конфирмат");
-            confirmats += 2;
-        }
     }
-    c.hw(HardwareKind::Confirmat, "confirmat", "Конфирмат 7×50", "CF-7x50", Id{}, confirmats, 0, "confirmat");
 
     // ---------- фасадная сетка ----------
     const double gap = c.rule("door.gap"), eg = c.rule("door.edgeGap");
@@ -308,9 +264,7 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
     const double dpitch = c.rule("drawer.pitch");
     const double zoneH = hasDrawers ? dc * dpitch : 0;
 
-    int shelfPins = 0, hinges = 0, handles = 0;
-    const double spD = c.hp("shelfPin", "diameter", "shelfpin.diameter"), spDepth = c.hp("shelfPin", "depth", "shelfpin.depth"),
-                 spEO = c.rule("shelfpin.edgeOffset");
+    int hinges = 0, handles = 0;
     // ручки: межосевое и отверстия — из каталога
     const double hC = c.def("handle") ? c.def("handle")->p("centers") : 128.0;
     const double hD = c.def("handle") ? c.def("handle")->p("holeDiameter") : 5.0;
@@ -329,22 +283,6 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
                                  "body", PanelOrient::Horizontal, secL[i], 0, divZ, sw, Db);
             dv.edges = {Id{}, Id{}, eFront, Id{}};
             base = divZ + t;
-            // крепление перегородки к стенкам секции — конфирматы через стенки
-            // (стенки: бок/перегородка; отверстия в пласти, торцевые — в перегородке)
-            const std::string leftWall = i == 0 ? "side.L" : "partition." + std::to_string(i);
-            const std::string rightWall = i == n - 1 ? "side.R" : "partition." + std::to_string(i + 1);
-            auto ys = fastenerPositions(Db, cfEO, cfP);
-            for (size_t k = 0; k < ys.size(); ++k) {
-                Part& lw = P_(leftWall);
-                Part& rw = P_(rightWall);
-                c.hole(lw, "cf.div." + si + "." + std::to_string(k), i == 0 ? PartFace::B : PartFace::A, ys[k],
-                       divZ + t / 2 - lw.z0, cfFD, t, true, "конфирмат");
-                c.hole(rw, "cf.div." + si + "." + std::to_string(k), i == n - 1 ? PartFace::A : PartFace::B, ys[k],
-                       divZ + t / 2 - rw.z0, cfFD, t, true, "конфирмат");
-                c.hole(P_("divider." + si), "cf.L." + std::to_string(k), PartFace::UMin, ys[k], t / 2, cfED, cfDepth, false, "конфирмат");
-                c.hole(P_("divider." + si), "cf.R." + std::to_string(k), PartFace::UMax, ys[k], t / 2, cfED, cfDepth, false, "конфирмат");
-                confirmats += 2;
-            }
 
             // направляющие: стандартная длина ≤ глубины корпуса − 10
             const HardwareDef* rdef = c.def("runner");
@@ -444,21 +382,6 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
             Part& sh = c.addPart(key, PartRole::Shelf, "Полка " + std::to_string(k) + " секции " + std::to_string(i + 1), "body",
                                  PanelOrient::Horizontal, secL[i] + shelfGap, shelfFront, z0, sw - 2 * shelfGap, Db - shelfFront);
             sh.edges = {Id{}, Id{}, eFront, Id{}};
-            // полкодержатели: левая стенка секции — грань, смотрящая в секцию (+X);
-            // правая — (−X); на правой стенке смещение +32 мм (система 32),
-            // чтобы отверстия с двух сторон перегородки не встречались.
-            Part& lw = P_(leftWall);
-            Part& rw = P_(rightWall);
-            const double vz = z0 - spD / 2 - 1;
-            const std::array<double, 2> yL = {shelfFront + spEO, Db - spEO};
-            const std::array<double, 2> yR = {shelfFront + spEO + 32, Db - spEO - 32};
-            for (int j = 0; j < 2; ++j) {
-                c.hole(lw, "pin." + si + ".n" + std::to_string(k) + "." + std::to_string(j), PartFace::A, yL[j], vz - lw.z0, spD,
-                       spDepth, false, "полкодержатель");
-                c.hole(rw, "pin." + si + ".n" + std::to_string(k) + "." + std::to_string(j), PartFace::B, yR[j], vz - rw.z0, spD,
-                       spDepth, false, "полкодержатель");
-            }
-            shelfPins += 4;
         }
 
         // ---------- двери ----------
@@ -513,10 +436,6 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
             hinges += hingeCount;
         }
     }
-    // обновляем итоговое количество конфирматов (перегородки ящиков добавились после)
-    for (auto& h : g.hardware)
-        if (h.kind == HardwareKind::Confirmat) h.quantity = confirmats;
-    c.hw(HardwareKind::ShelfPin, "shelfpin", "Полкодержатель 5 мм", "SP-5", Id{}, shelfPins, 0, "shelfPin");
     (void)hinges; (void)handles;
 
     if (W > 2 * c.rule("section.targetWidth") * 6)
@@ -525,7 +444,9 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
         mirrorGenerated(g, W);
         g.notes.push_back("Зеркальное исполнение: секции, петли и ящики отражены по ширине");
     }
-    applyManualEdits(prj, a, g);
+    applyManualEdits(prj, a, g);   // размеры, положение, удаление, свои детали
+    applyJoints(prj, a, g);        // крепёж на стыках и полкодержатели — по фактической геометрии
+    applyManualOps(a, g);          // отверстия, добавленные/убранные вручную
     return g;
 }
 
@@ -578,8 +499,12 @@ void applyManualEdits(const Project& prj, const Assembly& a, GeneratedAssembly& 
                     g.diag.add(Severity::Warning, "edit.ops", "«" + p.name + "»: после ручного уменьшения убрано отверстий: " +
                                                                 std::to_string(before - p.ops.size()), p.id);
             }
-            if (e.dx != 0 || e.dy != 0 || e.dz != 0)
-                g.diag.add(Severity::Info, "edit.moved", "«" + p.name + "» сдвинута вручную: присадка соседних деталей не пересчитывается — проверьте", p.id);
+            // крепёж на стыках и полкодержатели пересчитываются по новому положению (Joints);
+            // петли и направляющие ставятся по правилам — для фасадов и ящиков предупреждаем
+            const bool hwBound = p.role == PartRole::Door || p.role == PartRole::DrawerFront || p.role == PartRole::DrawerSide ||
+                                 p.role == PartRole::DrawerBack || p.role == PartRole::DrawerBottom;
+            if (hwBound && (e.dx != 0 || e.dy != 0 || e.dz != 0))
+                g.diag.add(Severity::Info, "edit.moved", "«" + p.name + "» сдвинута вручную: петли/направляющие стоят по правилам — проверьте их положение", p.id);
         }
         if (!e.materialId.empty()) {
             if (const Material* m = prj.material(e.materialId)) { p.materialId = e.materialId; p.thickness = m->thickness; }
@@ -596,7 +521,7 @@ void applyManualEdits(const Project& prj, const Assembly& a, GeneratedAssembly& 
     removed = int(before - g.parts.size());
     // правки деталей, которых больше нет по правилам (например, полка исчезла)
     for (const auto& [key, e] : a.partEdits)
-        if (!e.empty() && !used.count(key))
+        if (!e.empty() && !used.count(key) && key.rfind("custom.", 0) != 0)
             g.diag.add(Severity::Info, "edit.orphan", "Ручная правка детали «" + key + "» не применена: такой детали больше нет в изделии", a.id);
     // свои детали
     for (const auto& c : a.customParts) {

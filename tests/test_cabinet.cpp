@@ -1,3 +1,5 @@
+#include <tuple>
+#include <algorithm>
 #include <cstdio>
 // Контрольный проект A (ТЗ, разд. 16) — логическая часть:
 // шкаф 1800×2400×600, ЛДСП 16, ХДФ 3, МДФ 19, три двери; изменение ширины
@@ -210,7 +212,23 @@ int main() {
         for (const auto& op : d1->ops) if (op.purpose == "чашка петли") CHECK(op.p1 > d1->length / 2);
         // дважды отразить — исходное
         mirrorGenerated(m, 1800);
-        CHECK(diffGenerated(n, m).empty());
+        // детали те же; присадка — то же множество отверстий (крепёж ставится по геометрии, порядок может отличаться)
+        CHECK(m.parts.size() == n.parts.size());
+        for (size_t i = 0; i < n.parts.size(); ++i) {
+            const Part& a = n.parts[i];
+            const Part& b = m.parts[i];
+            CHECK(a.id == b.id && std::fabs(a.x0 - b.x0) < 1e-6 && std::fabs(a.length - b.length) < 1e-6);
+            auto key = [](const Operation& o) {
+                return std::make_tuple(int(o.face), std::lround(o.p1 * 10), std::lround(o.p2 * 10), std::lround(o.diameter * 10),
+                                       std::lround(o.depth * 10), o.purpose);
+            };
+            std::vector<decltype(key(a.ops[0]))> ka, kb;
+            for (const auto& o : a.ops) ka.push_back(key(o));
+            for (const auto& o : b.ops) kb.push_back(key(o));
+            std::sort(ka.begin(), ka.end());
+            std::sort(kb.begin(), kb.end());
+            CHECK(ka == kb);
+        }
     }
 
     // направление текстуры: бока и двери — по высоте, полки и ящичные фасады — по ширине

@@ -194,6 +194,7 @@ const char* hwSlotName(const std::string& s) {
     if (s == "runner") return "Направляющие";
     if (s == "handle") return "Ручки";
     if (s == "confirmat") return "Крепёж корпуса";
+    if (s == "dowel") return "Шканты к эксцентрикам";
     if (s == "shelfPin") return "Полкодержатели";
     return "?";
 }
@@ -203,8 +204,14 @@ HwCategory hwSlotCategory(const std::string& s) {
     if (s == "runner") return HwCategory::Runner;
     if (s == "handle") return HwCategory::Handle;
     if (s == "confirmat") return HwCategory::Confirmat;
+    if (s == "dowel") return HwCategory::Dowel;
     if (s == "shelfPin") return HwCategory::ShelfPin;
     return HwCategory::Other;
+}
+
+bool hwSlotAccepts(const std::string& s, HwCategory c) {
+    if (s == "confirmat") return c == HwCategory::Confirmat || c == HwCategory::Cam || c == HwCategory::Dowel;
+    return hwSlotCategory(s) == c;
 }
 
 std::map<std::string, Id> defaultHardwareSlots() {
@@ -212,6 +219,7 @@ std::map<std::string, Id> defaultHardwareSlots() {
             {"runner", builtinHardwareId("generic.runner.ball")},
             {"handle", builtinHardwareId("generic.handle.128")},
             {"confirmat", builtinHardwareId("generic.confirmat.50")},
+            {"dowel", builtinHardwareId("generic.dowel.8x30")},
             {"shelfPin", builtinHardwareId("generic.shelfpin.5")}};
 }
 

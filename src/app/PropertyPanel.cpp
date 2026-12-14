@@ -8,6 +8,11 @@
 #include <QGridLayout>
 #include <array>
 #include <cmath>
+#include <QCheckBox>
+#include <set>
+#include <QApplication>
+#include <QEvent>
+#include <QAbstractSpinBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
@@ -390,6 +395,34 @@ void PropertyPanel::showObject(const QString& id) {
         }
     }
     lay_->addStretch(1);
+    guardWheel();
+}
+
+// Колесо мыши над списком или числовым полем без фокуса не должно менять значение (иначе при
+// прокрутке панели незаметно меняются петли, размеры и т. п.) — прокручивается панель.
+namespace {
+class WheelGuard : public QObject {
+public:
+    using QObject::QObject;
+    bool eventFilter(QObject* o, QEvent* e) override {
+        if (e->type() == QEvent::Wheel)
+            if (auto* w = qobject_cast<QWidget*>(o); w && !w->hasFocus()) {
+                e->ignore();
+                return true;  // не даём виджету, событие уходит прокрутке панели
+            }
+        return false;
+    }
+};
+}  // namespace
+
+void PropertyPanel::guardWheel() {
+    static WheelGuard* guard = nullptr;
+    if (!guard) guard = new WheelGuard(qApp);
+    for (QWidget* w : findChildren<QWidget*>())
+        if (qobject_cast<QComboBox*>(w) || qobject_cast<QAbstractSpinBox*>(w)) {
+            w->setFocusPolicy(Qt::StrongFocus);
+            w->installEventFilter(guard);
+        }
 }
 
 
@@ -682,9 +715,8 @@ void PropertyPanel::buildAssembly(const Assembly& a) {
         for (const char* slot : kHwSlots) {
             auto* cb = new QComboBox;
             cb->addItem("— по правилам проекта —", QString());
-            const HwCategory cat = hwSlotCategory(slot);
             for (const auto& h : prj.hardware) {
-                if (h.category != cat) continue;
+                if (!hwSlotAccepts(slot, h.category)) continue;
                 cb->addItem((h.verified ? "" : "⚠ ") + Q(h.name) + (h.article.empty() ? QString() : " · " + Q(h.article)), Q(h.id));
                 cb->setItemData(cb->count() - 1, Q(h.note.empty() ? h.name : h.note), Qt::ToolTipRole);
             }
@@ -923,16 +955,30 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
         lay_->addWidget(hb);
     }
 
-    auto* obox = new Section(QString("Операции (%1)").arg(p.ops.size()), false);
+    // ---- присадка: автоматическая (правила, соединения) + ручная правка ----
+    std::set<Id> manualIds;
+    bool hasManualOps = false;
+    if (a) {
+        if (auto it = a->partEdits.find(p.roleKey); it != a->partEdits.end()) {
+            for (const auto& o : it->second.opsAdded) manualIds.insert(o.id);
+            hasManualOps = it->second.hasOps();
+        }
+    }
+    auto* obox = new Section(QString("Операции (%1%2)").arg(p.ops.size()).arg(hasManualOps ? ", есть ручные" : ""), hasManualOps);
     auto* ol = new QVBoxLayout(obox->body());
     auto* t = new QTableWidget(int(p.ops.size()), 6);
     t->setHorizontalHeaderLabels({"Назначение", "Грань", "X", "Y", "Ø / ширина", "Глубина"});
     t->verticalHeader()->hide();
     t->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    t->setSelectionBehavior(QAbstractItemView::SelectRows);
+    t->setSelectionMode(QAbstractItemView::SingleSelection);
     t->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
     int r = 0;
     for (const auto& op : p.ops) {
-        t->setItem(r, 0, new QTableWidgetItem(Q(op.purpose)));
+        auto* it0 = new QTableWidgetItem((manualIds.count(op.id) ? "✎ " : "") + Q(op.purpose));
+        it0->setData(Qt::UserRole, Q(op.id));
+        if (manualIds.count(op.id)) it0->setForeground(QColor(224, 160, 64));
+        t->setItem(r, 0, it0);
         t->setItem(r, 1, new QTableWidgetItem(faceName(op.face)));
         if (op.type == OpType::Hole) {
             t->setItem(r, 2, new QTableWidgetItem(mm(op.p1)));
@@ -949,6 +995,103 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
     }
     t->setMinimumHeight(std::min(320, t->verticalHeader()->length() + t->horizontalHeader()->height() + 6));
     ol->addWidget(t);
+    // окно отверстия: грань, координаты, диаметр, глубина, насквозь, назначение
+    const Part pp = p;
+    auto opDialog = [this, pp](Operation& o, bool isNew) -> bool {
+        QDialog dlg(this);
+        dlg.setWindowTitle(isNew ? "Новое отверстие" : "Отверстие");
+        auto* f = new QFormLayout(&dlg);
+        auto* face = new QComboBox;
+        for (auto fc : {PartFace::A, PartFace::B, PartFace::UMin, PartFace::UMax, PartFace::VMin, PartFace::VMax})
+            face->addItem(faceName(fc), int(fc));
+        face->setCurrentIndex(face->findData(int(o.face)));
+        auto sp = [&](double v, const char* label, double lo, double hi) {
+            auto* b = new QDoubleSpinBox;
+            b->setRange(lo, hi); b->setDecimals(1); b->setSuffix(" мм"); b->setValue(v);
+            f->addRow(label, b);
+            return b;
+        };
+        f->addRow("Грань:", face);
+        auto* x = sp(o.p1, "X (вдоль грани):", -10000, 10000);
+        auto* y = sp(o.p2, "Y (вдоль грани):", -10000, 10000);
+        auto* d = sp(o.diameter, "Диаметр:", 1, 100);
+        auto* dep = sp(o.depth, "Глубина:", 0.5, 200);
+        auto* thr = new QCheckBox("Насквозь");
+        thr->setChecked(o.through);
+        f->addRow(thr);
+        auto* pur = new QLineEdit(Q(o.purpose));
+        f->addRow("Назначение:", pur);
+        auto* hint = new QLabel(QString("Пласть A/B: X — по длине (%1), Y — по ширине (%2). Торцы U: X — по ширине, Y — по толщине; "
+                                        "торцы V: X — по длине, Y — по толщине.").arg(mm(pp.length), mm(pp.width)));
+        hint->setWordWrap(true);
+        hint->setStyleSheet("color: gray");
+        f->addRow(hint);
+        auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        f->addRow(bb);
+        connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+        connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+        if (dlg.exec() != QDialog::Accepted) return false;
+        o.type = OpType::Hole;
+        o.face = PartFace(face->currentData().toInt());
+        o.p1 = x->value(); o.p2 = y->value(); o.diameter = d->value(); o.depth = dep->value();
+        o.through = thr->isChecked();
+        if (o.through) o.depth = pp.thickness;
+        o.purpose = pur->text().trimmed().isEmpty() ? std::string("вручную") : pur->text().trimmed().toStdString();
+        return true;
+    };
+    const QString pid = Q(p.id);
+    auto selectedOp = [t, pp]() -> const Operation* {
+        const int row = t->currentRow();
+        if (row < 0) return nullptr;
+        const std::string oid = t->item(row, 0)->data(Qt::UserRole).toString().toStdString();
+        for (const auto& o : pp.ops) if (o.id == oid) return &o;
+        return nullptr;
+    };
+    auto* ob = new QGridLayout;
+    auto* bAdd = new QPushButton("+ Отверстие");
+    auto* bEd = new QPushButton("Изменить…");
+    auto* bDel = new QPushButton("✕ Удалить");
+    auto* bRst = new QPushButton("↺ Автоматическая присадка");
+    bRst->setToolTip("Убрать все ручные правки отверстий этой детали");
+    bRst->setEnabled(hasManualOps);
+    ob->addWidget(bAdd, 0, 0);
+    ob->addWidget(bEd, 0, 1);
+    ob->addWidget(bDel, 1, 0);
+    ob->addWidget(bRst, 1, 1);
+    for (auto* b : {bAdd, bEd, bDel, bRst}) b->setEnabled(b->isEnabled() && !locked);
+    ol->addLayout(ob);
+    connect(bAdd, &QPushButton::clicked, this, [=] {
+        Operation o;
+        o.face = PartFace::A;
+        o.p1 = pp.length / 2;
+        o.p2 = pp.width / 2;
+        o.diameter = 5;
+        o.depth = 10;
+        o.purpose = "вручную";
+        if (!opDialog(o, true)) return;
+        QTimer::singleShot(0, this, [=] { ctl_->addPartOp(pid.toStdString(), o); });
+    });
+    auto editSel = [=] {
+        const Operation* sel = selectedOp();
+        if (!sel || sel->type != OpType::Hole) return;
+        Operation o = *sel;
+        if (!opDialog(o, false)) return;
+        QTimer::singleShot(0, this, [=] { ctl_->setPartOp(pid.toStdString(), o); });
+    };
+    connect(bEd, &QPushButton::clicked, this, editSel);
+    connect(t, &QTableWidget::cellDoubleClicked, this, [=] { if (!locked) editSel(); });
+    connect(bDel, &QPushButton::clicked, this, [=] {
+        const Operation* sel = selectedOp();
+        if (!sel) return;
+        const std::string oid = sel->id;
+        QTimer::singleShot(0, this, [=] { ctl_->removePartOp(pid.toStdString(), oid); });
+    });
+    connect(bRst, &QPushButton::clicked, this, [=] { QTimer::singleShot(0, this, [=] { ctl_->resetPartOps(pid.toStdString()); }); });
+    auto* onote = new QLabel("Автоматическая присадка пересчитывается по фактической геометрии (стыки, полки). "
+                             "Изменённое вручную отверстие (✎) заменяет автоматическое и сохраняется при пересчёте.");
+    onote->setWordWrap(true);
+    onote->setStyleSheet("color: gray");
+    ol->addWidget(onote);
     lay_->addWidget(obox);
 
     auto* goAsm = new QLabel(QString("<a href='#'>Перейти к изделию «%1»</a>").arg(a ? Q(a->name).toHtmlEscaped() : ""));

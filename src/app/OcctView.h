@@ -106,6 +106,7 @@ signals:
     void guidePicked(int tool, int plane, double x, double y, double z, const QString& pickedId);
     void guideTyped(int tool, int plane, double value);
     void guideToolEnded();
+    void guideMoved(const QString& id, double dx, double dy, double dz);
 
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -159,6 +160,15 @@ private:
     // перетаскивание изделий
     bool dragCandidate_ = false, dragging_ = false, pressShift_ = false;
     QString dragTop_;
+    // перетаскивание вспомогательной линии
+    bool guideDrag_ = false;
+    gp_Vec guidePerp_;        // направление сдвига (перпендикуляр к линии в её плоскости)
+    double guideStartC_ = 0;  // координата линии вдоль guidePerp_ в начале
+    double guideShift_ = 0;
+    bool snapGrid(Qt::KeyboardModifiers m) const;
+    double gridForCtrl() const;
+    void updateGuideDrag(const Graphic3d_Vec2i& pos, Qt::KeyboardModifiers mods);
+    void finishGuideDrag(double shift);
     QStringList dragIds_;
     Graphic3d_Vec2i dragPressPx_;
     gp_Pnt dragStart_;

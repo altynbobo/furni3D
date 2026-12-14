@@ -717,6 +717,7 @@ void MainWindow::buildActions() {
         styleGroup->addAction(a);
         tbStyle->addAction(a);
         connect(a, &QAction::triggered, this, [this, s = v.s] {
+            if (actRender_->isChecked()) setMode(WorkMode::Model3D);  // виды отображения — рабочие, рендер — «фото»
             view_->setDisplayStyle(s);
             QSettings().setValue("ui/displayStyle", int(s));
         });
@@ -771,6 +772,9 @@ void MainWindow::buildActions() {
     tbStyle->addAction(aGClear);
     connect(view_, &OcctView::guidePicked, this, &MainWindow::onGuidePicked);
     connect(view_, &OcctView::guideTyped, this, &MainWindow::onGuideTyped);
+    connect(view_, &OcctView::guideMoved, this, [this](const QString& id, double dx, double dy, double dz) {
+        ctl_->moveGuide(id.toStdString(), dx, dy, dz);
+    });
 
     renderBar_ = addToolBar("Рендер");
     renderBar_->setObjectName("tbRender");

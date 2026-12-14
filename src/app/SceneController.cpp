@@ -500,6 +500,18 @@ Id SceneController::addGuide(const GuideLine& g0, const std::string& label) {
     return g.id;
 }
 
+bool SceneController::moveGuide(const Id& id, double dx, double dy, double dz) {
+    for (auto& g : prj_.guides)
+        if (g.id == id) {
+            g.px += dx; g.py += dy; g.pz += dz;
+            history_.commit(prj_, "Перемещена вспомогательная линия");
+            emit guidesChanged();
+            emit modelChanged(QString("Линия сдвинута на %1 мм").arg(std::hypot(dx, dy, dz), 0, 'f', 0));
+            return true;
+        }
+    return false;
+}
+
 void SceneController::clearGuides() {
     if (prj_.guides.empty()) return;
     const size_t n = prj_.guides.size();

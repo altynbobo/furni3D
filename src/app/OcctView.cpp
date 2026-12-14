@@ -2,6 +2,8 @@
 
 #include <AIS_InteractiveObject.hxx>
 #include <AIS_TextLabel.hxx>
+#include <TopoDS.hxx>
+#include <BRepAdaptor_Curve.hxx>
 #include <Aspect_DisplayConnection.hxx>
 #include <Aspect_Grid.hxx>
 #include <Aspect_ScrollDelta.hxx>
@@ -82,8 +84,10 @@ OcctView::OcctView(QWidget* parent) : QWidget(parent) {
     progressive_.setInterval(0);
     connect(&progressive_, &QTimer::timeout, this, [this] {
         if (++progressiveSamples_ >= kMaxProgressiveSamples) progressive_.stop();
+        // Каждый вызов Redraw добавляет один проход трассировки путей; через update() OCCT
+        // перерисовывает только «испорченный» вид, и накопление стояло на первом кадре.
+        if (!view_.IsNull()) view_->Redraw();
         emit progressiveFrame(progressiveSamples_);
-        update();
     });
 }
 
@@ -360,6 +364,10 @@ void OcctView::setRooms(const Project& prj) {
             ctx_->Display(a, a->DisplayMode(), rs.floor ? -1 : 0, false);  // пол не выбирается
         }
     }
+    for (auto& l : wallLabels_) {  // подписи стен — рабочая информация, на «фото» не нужны
+        if (mode_ == WorkMode::Render && ctx_->IsDisplayed(l)) ctx_->Erase(l, false);
+        else if (mode_ != WorkMode::Render && !ctx_->IsDisplayed(l)) ctx_->Display(l, 0, -1, false);
+    }
     updateGround();
     updateGrid();
     updateNearWalls();
@@ -513,6 +521,10 @@ void OcctView::applyMode() {
                     break;
             }
         }
+    }
+    for (auto& l : wallLabels_) {
+        if (render && ctx_->IsDisplayed(l)) ctx_->Erase(l, false);
+        else if (!render && !ctx_->IsDisplayed(l)) ctx_->Display(l, 0, -1, false);
     }
     updateGround();
     updateGrid();
@@ -1053,6 +1065,63 @@ void OcctView::showGuides(const SnapResult& r) {
     }
 }
 
+bool OcctView::snapGrid(Qt::KeyboardModifiers m) const { return (m & Qt::ControlModifier) && !(m & Qt::AltModifier); }
+
+// Шаг для Ctrl: выбранный шаг сетки, а если привязка к сетке выключена — шаг видимой сетки (100 мм)
+double OcctView::gridForCtrl() const { return gridStep_ > 0 ? gridStep_ : 100.0; }
+
+void OcctView::updateGuideDrag(const Graphic3d_Vec2i& pos, Qt::KeyboardModifiers mods) {
+    gp_Pnt p;
+    if (!planePoint(pos, dragOrigin_, dragNormal_, p)) return;
+    double shift = gp_Vec(dragStart_, p).Dot(guidePerp_);
+    double c = guideStartC_ + shift;  // новая координата линии
+    QString how;
+    // ось, вдоль которой двигается линия (если она координатная)
+    int axis = -1;
+    for (int i = 0; i < 3; ++i)
+        if (std::fabs(std::fabs(guidePerp_.Coord(i + 1)) - 1) < 1e-6) axis = i;
+    if (snapGrid(mods)) {
+        const double g = gridForCtrl();
+        c = std::round(c / g) * g;
+        how = QString("по сетке %1").arg(g, 0, 'f', 0);
+    } else if (!(mods & Qt::AltModifier) && axis >= 0) {
+        // к краям изделий и стен
+        const double tol = std::max(5.0, view_->Convert(12));
+        double best = tol;
+        for (int k = 0; k < int(otherBoxes_.size()); ++k)
+            for (double e : {otherBoxes_[k].lo[axis], otherBoxes_[k].hi[axis]})
+                if (std::fabs(e - c) < best) {
+                    best = std::fabs(e - c);
+                    c = e;  // c меняется — дальше сравниваем с исходной точкой мыши
+                    how = "к краю «" + names_.value(otherIds_[k], "объекта") + "»";
+                }
+        if (how.isEmpty() && std::fabs(c) < tol) { c = 0; how = "к началу координат"; }
+    }
+    guideShift_ = c - guideStartC_;
+    if (Handle(AIS_Shape) s = guideShapes_.value(dragTop_); !s.IsNull()) {
+        gp_Trsf tr;
+        tr.SetTranslation(guidePerp_ * guideShift_);
+        ctx_->SetLocation(s, TopLoc_Location(tr));
+    }
+    static const char* an[] = {"X", "Y", "Z"};
+    emit dragInfo(QString("Линия: %1 = %2 мм (сдвиг %3)%4  ·  число+Enter — точный сдвиг, Ctrl — по сетке, Alt — без привязок, Esc — отмена")
+                      .arg(axis >= 0 ? an[axis] : "положение")
+                      .arg(QString::number(c, 'f', 0), QString::number(guideShift_, 'f', 0))
+                      .arg(how.isEmpty() ? QString() : "  ·  " + how));
+    view_->Invalidate();
+    update();
+}
+
+void OcctView::finishGuideDrag(double shift) {
+    guideDrag_ = false;
+    typed_.clear();
+    emit dragInfo(QString());
+    if (Handle(AIS_Shape) s = guideShapes_.value(dragTop_); !s.IsNull()) ctx_->SetLocation(s, TopLoc_Location());
+    if (std::fabs(shift) < 0.05) { view_->Invalidate(); update(); return; }
+    const gp_Vec m = guidePerp_ * shift;
+    emit guideMoved(dragTop_, m.X(), m.Y(), m.Z());  // линии перестроятся по guidesChanged
+}
+
 void OcctView::mousePressEvent(QMouseEvent* e) {
     if (view_.IsNull()) return;
     const Graphic3d_Vec2i pos = pixelPos(this, e->position());
@@ -1074,7 +1143,7 @@ void OcctView::mousePressEvent(QMouseEvent* e) {
         return;
     }
     // ЛКМ по изделию без Ctrl/Alt: кандидат на перетаскивание (или выбор, если мышь не сдвинется)
-    if (e->button() == Qt::LeftButton && !(e->modifiers() & (Qt::ControlModifier | Qt::AltModifier))) {
+    if (e->button() == Qt::LeftButton && !(e->modifiers() & Qt::AltModifier)) {
         ctx_->MoveTo(pos.x(), pos.y(), view_, false);
         if (ctx_->HasDetected() && ctx_->DetectedInteractive() != ground_) {
             Handle(TCollection_HAsciiString) owner =
@@ -1082,13 +1151,49 @@ void OcctView::mousePressEvent(QMouseEvent* e) {
             if (!owner.IsNull()) {
                 dragTop_ = topOf(QString::fromUtf8(owner->ToCString()));
                 dragCandidate_ = true;
-                if (guideShapes_.contains(dragTop_)) {  // линию не тащим — только выбираем щелчком
-                    pressShift_ = e->modifiers() & Qt::ShiftModifier;
+                if (guideShapes_.contains(dragTop_)) {  // линия: тянем поперёк неё самой
+                    pressShift_ = e->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier);
                     dragPressPx_ = pos;
-                    dragZ_ = 0;
-                    dragOrigin_ = gp_Pnt(0, 0, 0);
-                    dragNormal_ = gp_Dir(0, 0, 1);
-                    dragStart_ = gp_Pnt(0, 0, 0);
+                    dragging_ = false;
+                    gp_Pnt picked(0, 0, 0);
+                    if (ctx_->MainSelector()->NbPicked() > 0) picked = ctx_->MainSelector()->PickedPoint(1);
+                    const GuideLine* g = nullptr;
+                    for (const auto& x : guideData_) if (QString::fromStdString(x.id) == dragTop_) g = &x;
+                    if (!g) { dragCandidate_ = false; return; }
+                    // направление линии на экране — как она показана (в чужом виде это проекция)
+                    gp_Vec d(g->dx, g->dy, g->dz);
+                    if (Handle(AIS_Shape) s = guideShapes_.value(dragTop_); !s.IsNull()) {
+                        BRepAdaptor_Curve c(TopoDS::Edge(s->Shape()));
+                        d = gp_Vec(c.Value(c.FirstParameter()), c.Value(c.LastParameter()));
+                    }
+                    if (d.Magnitude() < 1e-9) { dragCandidate_ = false; return; }
+                    d.Normalize();
+                    // плоскость перетаскивания: плоскость линии, если на неё не смотрим «с ребра», иначе плоскость экрана
+                    gp_Dir h, v;
+                    planeAxes(g->plane, h, v);
+                    gp_Dir n = gp_Dir(gp_Vec(h).Crossed(gp_Vec(v)));
+                    const gp_Dir vd = view_->Camera()->Direction();
+                    if (std::fabs(vd.Dot(n)) < 0.3 || std::fabs(gp_Vec(n).Crossed(d).Magnitude()) < 1e-6) n = vd;
+                    guidePerp_ = d.Crossed(gp_Vec(n));
+                    if (guidePerp_.Magnitude() < 1e-9) { dragCandidate_ = false; return; }
+                    guidePerp_.Normalize();
+                    // аккуратные знаки: ось, близкая к координатной, — в положительную сторону
+                    {
+                        const double ax[3] = {guidePerp_.X(), guidePerp_.Y(), guidePerp_.Z()};
+                        int k = 0;
+                        for (int i = 1; i < 3; ++i) if (std::fabs(ax[i]) > std::fabs(ax[k])) k = i;
+                        if (ax[k] < 0) guidePerp_.Reverse();
+                    }
+                    dragOrigin_ = picked;
+                    dragNormal_ = n;
+                    if (!planePoint(pos, dragOrigin_, dragNormal_, dragStart_)) { dragCandidate_ = false; return; }
+                    guideStartC_ = gp_Vec(gp_Pnt(0, 0, 0), dragStart_).Dot(guidePerp_);
+                    // точка самой линии — для координаты, а не точка щелчка
+                    {
+                        BRepAdaptor_Curve c(TopoDS::Edge(guideShapes_.value(dragTop_)->Shape()));
+                        guideStartC_ = gp_Vec(gp_Pnt(0, 0, 0), c.Value(c.FirstParameter())).Dot(guidePerp_);
+                    }
+                    guideShift_ = 0;
                     return;
                 }
                 dragging_ = false;
@@ -1113,6 +1218,17 @@ void OcctView::mousePressEvent(QMouseEvent* e) {
 
 void OcctView::mouseReleaseEvent(QMouseEvent* e) {
     if (view_.IsNull()) return;
+    if (dragCandidate_ && e->button() == Qt::LeftButton && guideShapes_.contains(dragTop_)) {
+        dragCandidate_ = false;
+        if (guideDrag_) finishGuideDrag(guideShift_);
+        else {
+            ctx_->SelectDetected(pressShift_ ? AIS_SelectionScheme_XOR : AIS_SelectionScheme_Replace);
+            ctx_->UpdateCurrentViewer();
+            OnSelectionChanged(ctx_, view_);
+            update();
+        }
+        return;
+    }
     if (dragCandidate_ && e->button() == Qt::LeftButton) {
         dragCandidate_ = false;
         if (dragging_) {
@@ -1130,6 +1246,28 @@ void OcctView::mouseReleaseEvent(QMouseEvent* e) {
 }
 
 void OcctView::keyPressEvent(QKeyEvent* e) {
+    if (guideDrag_) {
+        const QString t = e->text();
+        if (e->key() == Qt::Key_Escape) {
+            guideDrag_ = dragCandidate_ = false;
+            typed_.clear();
+            if (Handle(AIS_Shape) s = guideShapes_.value(dragTop_); !s.IsNull()) ctx_->SetLocation(s, TopLoc_Location());
+            emit dragInfo(QString());
+            view_->Invalidate();
+            update();
+            return;
+        }
+        if (!t.isEmpty() && (t[0].isDigit() || t == "," || t == "." || t == "-")) typed_ += (t == "," ? QString(".") : t);
+        else if (e->key() == Qt::Key_Backspace) typed_.chop(1);
+        else if ((e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) && !typed_.isEmpty()) {
+            bool ok = false;
+            const double v = typed_.toDouble(&ok);
+            if (ok) { dragCandidate_ = false; finishGuideDrag((guideShift_ < 0 ? -1.0 : 1.0) * v); }
+            return;
+        }
+        emit dragInfo(QString("Сдвиг линии: %1 мм — Enter применить, Esc отмена").arg(typed_));
+        return;
+    }
     if (e->key() == Qt::Key_Escape && (dragging_ || dragCandidate_)) { cancelDrag(); return; }
     if (guideTool_ != GuideTool::None) {
         const QString t = e->text();
@@ -1186,7 +1324,18 @@ void OcctView::keyPressEvent(QKeyEvent* e) {
 void OcctView::mouseMoveEvent(QMouseEvent* e) {
     if (view_.IsNull()) return;
     const Graphic3d_Vec2i pos = pixelPos(this, e->position());
-    if (dragCandidate_ && (e->buttons() & Qt::LeftButton) && guideShapes_.contains(dragTop_)) return;
+    if (dragCandidate_ && (e->buttons() & Qt::LeftButton) && guideShapes_.contains(dragTop_)) {
+        if (!guideDrag_) {
+            const Graphic3d_Vec2i d = pos - dragPressPx_;
+            if (std::abs(d.x()) + std::abs(d.y()) < 5) return;
+            guideDrag_ = true;
+            typed_.clear();
+            dragIds_.clear();
+            collectDragBoxes();  // все изделия — кандидаты привязки
+        }
+        updateGuideDrag(pos, e->modifiers());
+        return;
+    }
     if (dragCandidate_ && (e->buttons() & Qt::LeftButton)) {
         if (!dragging_) {
             const Graphic3d_Vec2i d = pos - dragPressPx_;
@@ -1228,6 +1377,15 @@ void OcctView::mouseMoveEvent(QMouseEvent* e) {
             if (e->modifiers() & Qt::AltModifier) { so.objects = false; so.grid = 0; so.guidesX.clear(); so.guidesY.clear(); }
             so.tolerance = std::max(5.0, view_->Convert(12));  // 12 пикселей экрана в мм модели
             SnapResult sr = snapMove(movingBox_, otherBoxes_, dragDx_, dragDy_, so);
+            if (snapGrid(e->modifiers())) {
+                // Ctrl: левый передний угол изделия — строго в узлах сетки
+                const double g = gridForCtrl();
+                sr = SnapResult{};
+                sr.dx = std::round((movingBox_.lo[0] + dragDx_) / g) * g - movingBox_.lo[0];
+                sr.dy = std::round((movingBox_.lo[1] + dragDy_) / g) * g - movingBox_.lo[1];
+                sr.x = SnapAxis{SnapKind::Grid, -1, movingBox_.lo[0] + sr.dx};
+                sr.y = SnapAxis{SnapKind::Grid, -1, movingBox_.lo[1] + sr.dy};
+            }
             if (lockAxis == 0) { sr.dy = 0; sr.y = {}; }
             if (lockAxis == 1) { sr.dx = 0; sr.x = {}; }
             if (so.objects && so.noOverlap) {
@@ -1260,7 +1418,7 @@ void OcctView::mouseMoveEvent(QMouseEvent* e) {
             showGuides(sr);
             QStringList snaps;
             for (const QString& s : {snapText(sr.x, "X"), snapText(sr.y, "Y")}) if (!s.isEmpty()) snaps << s;
-            emit dragInfo(QString("ΔX %1  ΔY %2 мм%3  ·  число+Enter — точно, Shift — по оси, Alt — без привязок, Esc — отмена")
+            emit dragInfo(QString("ΔX %1  ΔY %2 мм%3  ·  число+Enter — точно, Shift — по оси, Ctrl — по сетке, Alt — без привязок, Esc — отмена")
                               .arg(QString::number(dragDx_, 'f', 0), QString::number(dragDy_, 'f', 0),
                                    snaps.isEmpty() ? QString() : "  ·  " + snaps.join(", ")));
         }

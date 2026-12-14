@@ -73,6 +73,7 @@ public:
     // вспомогательные линии
     Id addGuide(const GuideLine& g, const std::string& label);
     void clearGuides();
+    bool moveGuide(const Id& id, double dx, double dy, double dz);
     const GuideLine* guide(const Id& id) const;
 
     // Уровень детализации отображения: с присадкой (булевы операции) или бруски

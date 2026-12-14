@@ -57,6 +57,7 @@ private:
     void importGeometry();
     void exportGeometry(ExportFormat f);
     void exportSpecification();
+    void showPartDrawing(const QString& id);
     void exportHardware();
     void exportImage();
     void saveCamera();

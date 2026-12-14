@@ -16,7 +16,7 @@ else()
   add_compile_options(-Wall -Wextra -Wno-unused-parameter)
 endif()
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Concurrent)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Concurrent PrintSupport)
 find_package(OpenCASCADE CONFIG REQUIRED)
 message(STATUS "OpenCASCADE ${OpenCASCADE_VERSION}: ${OpenCASCADE_INCLUDE_DIR}")
 
@@ -32,7 +32,8 @@ set(F3D_OCCT_LIBS
 # ---- ядро модели: без Qt и без OCCT (переносимо, тестируемо) ----
 add_library(f3d_model STATIC
   src/core/Id.cpp src/core/Expression.cpp src/core/Parameters.cpp
-  src/furniture/Model.cpp src/furniture/CabinetGenerator.cpp src/furniture/Checks.cpp src/furniture/Snap.cpp src/furniture/Room.cpp)
+  src/furniture/Model.cpp src/furniture/CabinetGenerator.cpp src/furniture/Checks.cpp src/furniture/Snap.cpp src/furniture/Room.cpp
+  src/drawing/PartDrawing.cpp)
 target_include_directories(f3d_model PUBLIC src)
 
 # ---- хранение и документы (Qt Core: JSON) ----
@@ -58,8 +59,9 @@ if(F3D_BUILD_APP)
     src/app/PropertyPanel.cpp src/app/PropertyPanel.h
     src/app/CommandPalette.cpp src/app/CommandPalette.h
     src/app/Theme.cpp src/app/Theme.h
+    src/app/DrawingDialog.cpp src/app/DrawingDialog.h
     resources/furni3d.qrc)
-  target_link_libraries(Furni3D PRIVATE f3d_geom f3d_io Qt6::Widgets Qt6::Concurrent)
+  target_link_libraries(Furni3D PRIVATE f3d_geom f3d_io Qt6::Widgets Qt6::Concurrent Qt6::PrintSupport)
   if(WIN32)
     set_target_properties(Furni3D PROPERTIES WIN32_EXECUTABLE ON)
   endif()
@@ -67,7 +69,7 @@ endif()
 
 if(F3D_BUILD_TESTS)
   enable_testing()
-  foreach(t test_expression test_cabinet test_projectfile test_geometry test_snap test_room)
+  foreach(t test_expression test_cabinet test_projectfile test_geometry test_snap test_room test_drawing)
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE f3d_geom f3d_io)
     add_test(NAME ${t} COMMAND ${t})

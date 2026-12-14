@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "app/DrawingDialog.h"
 
 #include <QAction>
 #include <QActionGroup>
@@ -153,6 +154,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         if (!selected_.isEmpty()) {
             m.addSeparator();
             const Id id = selected_.toStdString();
+            if (ctl_->findPart(id)) {
+                QAction* dr = m.addAction("Чертёж детали", this, [this] { showPartDrawing(selected_); });
+                dr->setShortcut(QKeySequence("Ctrl+P"));
+            }
             QString asmId = selected_;
             if (const Part* part = ctl_->findPart(id)) asmId = Q(part->assemblyId);
             m.addAction("Скрыть изделие", this, [this, asmId] { ctl_->setVisible(asmId.toStdString(), false); });
@@ -165,6 +170,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         view_->focusSelection();
     });
     connect(props_, &PropertyPanel::toggleOperationsRequested, this, [this] { actShowOps_->trigger(); });
+    connect(props_, &PropertyPanel::drawingRequested, this, &MainWindow::showPartDrawing);
     connect(props_, &PropertyPanel::selectRequested, this, [this](const QString& id) {
         selectId(id, true);
         view_->selectObject(id.toStdString());
@@ -513,8 +519,8 @@ void MainWindow::buildActions() {
     QMenu* hw = menuBar()->addMenu("Ф&урнитура");
     act(hw, "Ведомость фурнитуры (CSV)…", QKeySequence(), [this] { exportHardware(); });
     QMenu* drw = menuBar()->addMenu("&Чертежи");
-    QAction* drwInfo = drw->addAction("Чертежи и деталировка — этап «Производство» (модуль 16)");
-    drwInfo->setEnabled(false);
+    act(drw, "Чертёж выбранной детали…", QKeySequence("Ctrl+P"), [this] { showPartDrawing(selected_); });
+    drw->addSeparator();
     act(drw, "Спецификация деталей (CSV)…", QKeySequence("Ctrl+E"), [this] { exportSpecification(); });
 
     // Рендер
@@ -1276,6 +1282,26 @@ void MainWindow::selectId(const QString& id, bool fromView) {
             }
         updating_ = false;
     }
+}
+
+// Чертёж детали: окно с листом, печать, PDF, DXF
+void MainWindow::showPartDrawing(const QString& id) {
+    const GeneratedAssembly* g = nullptr;
+    const Part* part = id.isEmpty() ? nullptr : ctl_->findPart(id.toStdString(), &g);
+    if (!part) {
+        statusBar()->showMessage(ctl_->project().assembly(id.toStdString())
+                                     ? "Чертёж делается для детали: двойной щелчок по детали шкафа, затем Ctrl+P"
+                                     : "Выберите деталь (двойной щелчок по детали шкафа), затем Ctrl+P",
+                                 7000);
+        return;
+    }
+    DrawingInfo info;
+    if (const Assembly* a = ctl_->project().assembly(part->assemblyId)) info.assemblyName = a->name;
+    info.projectName = ctl_->project().info.name;
+    info.date = QDate::currentDate().toString("dd.MM.yyyy").toStdString();
+    auto* dlg = new DrawingDialog(makePartDrawing(ctl_->project(), *part, info),
+                                  Q(part->name) + (info.assemblyName.empty() ? "" : " - " + Q(info.assemblyName)), this);
+    dlg->show();
 }
 
 void MainWindow::updateTitle() {

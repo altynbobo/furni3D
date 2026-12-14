@@ -22,6 +22,7 @@ signals:
     void selectRequested(const QString& id);
     void focusRequested(const QString& id);
     void toggleOperationsRequested();
+    void drawingRequested(const QString& partId);
 
 private:
     void clear();

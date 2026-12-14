@@ -792,10 +792,10 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
         const QString pid = Q(p.id);
         const double L0 = p.length, W0 = p.width, X0 = p.x0, Y0 = p.y0, Z0 = p.z0;
         for (auto* sb : {sL, sW, sX, sY, sZ})
-            connect(sb, &QDoubleSpinBox::valueChanged, this, [=, this] {
+            connect(sb, &QDoubleSpinBox::valueChanged, this, [=] {
                 const double L = sL->value(), W = sW->value(), X = sX->value(), Y = sY->value(), Z = sZ->value();
                 if (std::fabs(L - L0) < 0.05 && std::fabs(W - W0) < 0.05 && std::fabs(X - X0) < 0.05 && std::fabs(Y - Y0) < 0.05 && std::fabs(Z - Z0) < 0.05) return;
-                QTimer::singleShot(0, this, [=, this] { ctl_->setPartGeometry(pid.toStdString(), L, W, X, Y, Z); });
+                QTimer::singleShot(0, this, [=] { ctl_->setPartGeometry(pid.toStdString(), L, W, X, Y, Z); });
             });
     }
     // материал
@@ -805,10 +805,10 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
     matBox->setEnabled(!locked);
     {
         const QString pid = Q(p.id), cur = Q(p.materialId);
-        connect(matBox, &QComboBox::currentIndexChanged, this, [=, this] {
+        connect(matBox, &QComboBox::currentIndexChanged, this, [=] {
             const QString mid = matBox->currentData().toString();
             if (mid == cur) return;
-            QTimer::singleShot(0, this, [=, this] {
+            QTimer::singleShot(0, this, [=] {
                 ctl_->editPart(pid.toStdString(), [&](PartEdit& e) { e.materialId = mid.toStdString(); },
                                "«" + p.name + "»: материал вручную");
             });
@@ -828,11 +828,11 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
     }
     for (int i = 0; i < 4; ++i) {
         const QString pid = Q(p.id);
-        connect(eb[size_t(i)], &QComboBox::currentIndexChanged, this, [=, this] {
+        connect(eb[size_t(i)], &QComboBox::currentIndexChanged, this, [=] {
             std::array<Id, 4> e4;
             for (int k = 0; k < 4; ++k) e4[size_t(k)] = eb[size_t(k)]->currentData().toString().toStdString();
             if (e4 == p.edges) return;
-            QTimer::singleShot(0, this, [=, this] {
+            QTimer::singleShot(0, this, [=] {
                 ctl_->editPart(pid.toStdString(), [&](PartEdit& e) { e.edgesSet = true; e.edges = e4; }, "«" + p.name + "»: кромка вручную");
             });
         });
@@ -855,20 +855,20 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
             auto* b = new QPushButton("↺ Вернуть к правилу");
             b->setToolTip("Убрать все ручные правки этой детали");
             b->setEnabled(!locked);
-            connect(b, &QPushButton::clicked, this, [=, this] { QTimer::singleShot(0, this, [=, this] { ctl_->resetPart(pid.toStdString()); }); });
+            connect(b, &QPushButton::clicked, this, [=] { QTimer::singleShot(0, this, [=] { ctl_->resetPart(pid.toStdString()); }); });
             add(b);
         }
         if (conflict) {
             auto* b = new QPushButton("✓ Принять пересчёт");
             b->setToolTip("Правило изменило деталь после ручной правки. Принять: оставить правку и убрать предупреждение");
             b->setEnabled(!locked);
-            connect(b, &QPushButton::clicked, this, [=, this] { QTimer::singleShot(0, this, [=, this] { ctl_->acceptRule(pid.toStdString()); }); });
+            connect(b, &QPushButton::clicked, this, [=] { QTimer::singleShot(0, this, [=] { ctl_->acceptRule(pid.toStdString()); }); });
             add(b);
         }
         auto* del = new QPushButton("✕ Удалить деталь");
         del->setEnabled(!locked);
         del->setToolTip(p.custom ? "Удалить свою деталь" : "Деталь будет исключена из изделия (вернуть — в свойствах изделия)");
-        connect(del, &QPushButton::clicked, this, [=, this] { QTimer::singleShot(0, this, [=, this] { ctl_->removePart(pid.toStdString()); }); });
+        connect(del, &QPushButton::clicked, this, [=] { QTimer::singleShot(0, this, [=] { ctl_->removePart(pid.toStdString()); }); });
         add(del);
         auto* b = new QPushButton("Чертёж детали (Ctrl+P)");
         b->setToolTip("Лист А4: виды пласти и торцов, размеры, отверстия с координатами, кромка; печать, PDF, DXF");

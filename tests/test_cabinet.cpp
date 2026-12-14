@@ -212,5 +212,18 @@ int main() {
         CHECK(diffGenerated(n, m).empty());
     }
 
+    // направление текстуры: бока и двери — по высоте, полки и ящичные фасады — по ширине
+    {
+        Project tp = makeDefaultProject();
+        tp.assemblies.push_back(makeDefaultCabinet(tp));
+        auto tg = regenerateAll(tp);
+        for (const auto& p : tg[0].parts) {
+            if (p.role == PartRole::Side || p.role == PartRole::Door) {
+                CHECK(!p.grainAlongLength);
+                CHECK(p.width > p.length);  // ширина детали — это её высота в шкафу
+            }
+            if (p.role == PartRole::Shelf || p.role == PartRole::DrawerFront) CHECK(p.grainAlongLength);
+        }
+    }
     return testResult("test_cabinet");
 }

@@ -48,7 +48,9 @@ struct Ctx {
         p.materialId = it == a.materialSlots.end() ? Id{} : it->second;
         const Material* m = prj.material(p.materialId);
         p.thickness = m ? m->thickness : 16;
-        p.grainAlongLength = true;
+        // Текстура по мебельному обычаю: у вертикальных деталей и дверей — по высоте,
+        // у горизонтальных, ящичных фасадов и цоколя — по ширине изделия (ось X)
+        p.grainAlongLength = !(o == PanelOrient::Vertical || (o == PanelOrient::Frontal && role == PartRole::Door));
         p.orient = o;
         p.x0 = x0; p.y0 = y0; p.z0 = z0;
         p.length = len; p.width = wid;

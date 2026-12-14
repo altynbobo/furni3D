@@ -593,7 +593,7 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
     el->setWordWrap(true);
     f->addRow("Кромка:", el);
     f->addRow("Положение в изделии:", new QLabel(mm(p.x0) + "; " + mm(p.y0) + "; " + mm(p.z0)));
-    f->addRow("Текстура:", new QLabel(m && m->hasGrain ? (p.grainAlongLength ? "вдоль длины" : "поперёк") : "без направления"));
+    f->addRow("Текстура:", new QLabel(m && m->hasGrain ? (QString(p.grainAlongLength ? "вдоль длины, " : "вдоль ширины, ") + ((p.grainAlongLength ? p.orient != PanelOrient::Vertical : p.orient != PanelOrient::Horizontal) ? (p.grainAlongLength ? "горизонтально" : "вертикально") : "в глубину")) : "без направления"));
     {
         auto* b = new QPushButton("Чертёж детали (Ctrl+P)");
         b->setToolTip("Лист А4: виды пласти и торцов, размеры, отверстия с координатами, кромка; печать, PDF, DXF");

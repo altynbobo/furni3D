@@ -674,6 +674,39 @@ void PropertyPanel::buildAssembly(const Assembly& a) {
     pl->addWidget(deps);
     lay_->addWidget(pbox);
 
+    // Фурнитура и крепёж — позиции каталога
+    {
+        const Project& prj = ctl_->project();
+        auto* hbox = new Section("Фурнитура и крепёж", true);
+        auto* hf = new QFormLayout(hbox->body());
+        for (const char* slot : kHwSlots) {
+            auto* cb = new QComboBox;
+            cb->addItem("— по правилам проекта —", QString());
+            const HwCategory cat = hwSlotCategory(slot);
+            for (const auto& h : prj.hardware) {
+                if (h.category != cat) continue;
+                cb->addItem((h.verified ? "" : "⚠ ") + Q(h.name) + (h.article.empty() ? QString() : " · " + Q(h.article)), Q(h.id));
+                cb->setItemData(cb->count() - 1, Q(h.note.empty() ? h.name : h.note), Qt::ToolTipRole);
+            }
+            auto it = a.hardwareSlots.find(slot);
+            cb->setCurrentIndex(std::max(0, cb->findData(it == a.hardwareSlots.end() ? QString() : Q(it->second))));
+            cb->setEnabled(!a.locked);
+            const std::string sl = slot;
+            const QString cur = cb->currentData().toString();
+            connect(cb, &QComboBox::currentIndexChanged, this, [this, cb, id, sl, cur] {
+                const QString v = cb->currentData().toString();
+                if (v == cur) return;
+                QTimer::singleShot(0, this, [this, id, sl, v] { ctl_->setHardwareSlot(id, sl, v.toStdString()); });
+            });
+            hf->addRow(QString(hwSlotName(slot)) + ":", cb);
+        }
+        auto* hint = new QLabel("⚠ — размеры типовые, не сверены с каталогом производителя. Каталог: меню «Фурнитура → Каталог…».");
+        hint->setWordWrap(true);
+        hint->setStyleSheet("color: gray");
+        hf->addRow(hint);
+        lay_->addWidget(hbox);
+    }
+
     // Материалы и кромки
     auto* mbox = new Section("Материалы и кромка", false);
     auto* mf = new QFormLayout(mbox->body());

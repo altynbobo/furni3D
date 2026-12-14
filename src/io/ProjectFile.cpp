@@ -180,6 +180,7 @@ QJsonObject assemblyToJson(const Assembly& a) {
         }
         ao["partEdits"] = pe;
     }
+    if (!a.hardwareSlots.empty()) ao["hardwareSlots"] = mapToJson(a.hardwareSlots);
     if (!a.customParts.empty()) {
         static const char* orients[] = {"horizontal", "frontal", "vertical"};
         QJsonArray cp;
@@ -209,6 +210,8 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
     a.edgeSlots = mapFromJson(o["edgeSlots"].toObject());
     a.visible = o["visible"].toBool(true); a.locked = o["locked"].toBool(false);
     a.mirrored = o["mirrored"].toBool(false);
+    // фурнитура: в старых проектах слотов нет — типовые позиции каталога
+    a.hardwareSlots = o.contains("hardwareSlots") ? mapFromJson(o["hardwareSlots"].toObject()) : defaultHardwareSlots();
     auto edgesFrom = [](const QJsonArray& e) {
         std::array<Id, 4> r;
         for (int i = 0; i < 4 && i < e.size(); ++i) r[size_t(i)] = ss(e[i]);
@@ -268,6 +271,16 @@ QJsonObject projectToJson(const Project& p) {
         edges.append(QJsonObject{{"id", qs(e.id)}, {"name", qs(e.name)}, {"thickness", e.thickness}, {"width", e.width},
                                  {"pricePerM", e.pricePerM}});
     root["edges"] = edges;
+
+    QJsonArray hw;
+    for (const auto& h : p.hardware) {
+        QJsonObject prm;
+        for (const auto& [k, v] : h.params) prm[qs(k)] = v;
+        hw.append(QJsonObject{{"id", qs(h.id)}, {"category", hwCategoryKey(h.category)}, {"brand", qs(h.brand)}, {"series", qs(h.series)},
+                              {"article", qs(h.article)}, {"name", qs(h.name)}, {"price", h.price}, {"unit", qs(h.unit)},
+                              {"params", prm}, {"lengths", qs(h.lengths)}, {"note", qs(h.note)}, {"verified", h.verified}});
+    }
+    root["hardware"] = hw;
 
     QJsonObject rules;
     for (const auto& [k, r] : p.rules)
@@ -413,6 +426,21 @@ bool projectFromJson(QJsonObject root, Project& out, Diagnostics& diag) {
         e.pricePerM = o["pricePerM"].toDouble();
         p.edges.push_back(e);
     }
+    if (root.contains("hardware")) {
+        for (const auto& v : root["hardware"].toArray()) {
+            const QJsonObject o = v.toObject();
+            HardwareDef h;
+            h.id = ss(o["id"]); h.category = hwCategoryFromKey(ss(o["category"])); h.brand = ss(o["brand"]); h.series = ss(o["series"]);
+            h.article = ss(o["article"]); h.name = ss(o["name"]); h.price = o["price"].toDouble(); h.unit = o["unit"].toString("шт").toStdString();
+            const QJsonObject prm = o["params"].toObject();
+            for (auto it = prm.begin(); it != prm.end(); ++it) h.params[it.key().toStdString()] = it.value().toDouble();
+            h.lengths = ss(o["lengths"]); h.note = ss(o["note"]); h.verified = o["verified"].toBool(false);
+            p.hardware.push_back(h);
+        }
+    } else {
+        p.hardware = defaultHardwareCatalog();  // проект до каталога фурнитуры
+        diag.add(Severity::Info, "file.migrate", "Добавлен стартовый каталог фурнитуры и крепежа");
+    }
     // Правила: значения по умолчанию + сохранённые (новые правила программы добавляются при открытии старых проектов)
     p.rules = defaultRules();
     const QJsonObject rules = root["rules"].toObject();
@@ -533,6 +561,12 @@ void validateProject(const Project& p, Diagnostics& diag) {
             if (!c.materialId.empty() && !p.material(c.materialId))
                 diag.add(Severity::Error, "file.ref", "Своя деталь «" + c.name + "»: материал ссылается на отсутствующий объект", c.id);
         }
+    for (const auto& h : p.hardware) uniq(h.id, "Фурнитура «" + h.name + "»");
+    for (const auto& a : p.assemblies)
+        for (const auto& [slot, id] : a.hardwareSlots)
+            if (!id.empty() && !p.hardwareDef(id))
+                diag.add(Severity::Warning, "file.ref", "Изделие «" + a.name + "»: фурнитура «" + hwSlotName(slot) +
+                                                        "» не найдена в каталоге — будут размеры из правил", a.id);
     for (const auto& o : p.imported) uniq(o.id, "Объект «" + o.name + "»");
     for (const auto& g : p.guides) uniq(g.id, "Вспомогательная линия");
     for (const auto& r : p.rooms) {

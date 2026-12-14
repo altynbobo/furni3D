@@ -162,6 +162,19 @@ void SceneController::setMaterialSlot(const Id& asmId, const std::string& slot, 
     commit("«" + a->name + "»: материал " + slot + " → " + (m ? m->name : "?"), true);
 }
 
+void SceneController::setHardwareSlot(const Id& asmId, const std::string& slot, const Id& defId) {
+    Assembly* a = prj_.assembly(asmId);
+    if (!a || lockedMsg(this, a->locked, a->name)) return;
+    a->hardwareSlots[slot] = defId;
+    const HardwareDef* d = prj_.hardwareDef(defId);
+    commit("«" + a->name + "»: " + hwSlotName(slot) + " → " + (d ? d->name : "по правилам"), true);
+}
+
+void SceneController::setHardwareCatalog(const std::vector<HardwareDef>& lib, const std::string& label) {
+    prj_.hardware = lib;
+    commit(label, true);
+}
+
 void SceneController::setEdgeSlot(const Id& asmId, const std::string& slot, const Id& edgeId) {
     Assembly* a = prj_.assembly(asmId);
     if (!a || lockedMsg(this, a->locked, a->name)) return;

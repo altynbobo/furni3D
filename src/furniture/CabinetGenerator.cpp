@@ -69,11 +69,44 @@ struct Ctx {
         op.through = through; op.purpose = purpose;
         p.ops.push_back(op);
     }
+    // Свободное место для отверстия в пласти стенки: если с обратной стороны (или рядом на той же пласти)
+    // уже есть отверстие, с которым новое встретится в толще плиты, берём соседнее отверстие системы 32.
+    double freeU(const Part& w, PartFace face, double u, double v, double d, double depth, double uMin, double uMax) const {
+        const PartFace opp = face == PartFace::A ? PartFace::B : PartFace::A;
+        for (double du : {0.0, 32.0, -32.0, 64.0, -64.0, 96.0, -96.0}) {
+            const double uu = u + du;
+            if (uu < uMin || uu > uMax) continue;
+            bool ok = true;
+            for (const auto& o : w.ops) {
+                if (o.type != OpType::Hole) continue;
+                const double dist = std::hypot(o.p1 - uu, o.p2 - v), touch = (o.diameter + d) / 2 + 1;
+                if (o.face == face && dist < touch) ok = false;
+                if (o.face == opp && dist < touch && (o.through || o.depth + depth > w.thickness - 1)) ok = false;
+            }
+            if (ok) return uu;
+        }
+        return u;
+    }
+    // позиция каталога, выбранная в изделии для назначения (слота); нет — размеры из правил
+    const HardwareDef* def(const char* slot) const {
+        auto it = a.hardwareSlots.find(slot);
+        return it == a.hardwareSlots.end() ? nullptr : prj.hardwareDef(it->second);
+    }
+    double hp(const char* slot, const char* key, const char* ruleKey) const {
+        const HardwareDef* d = def(slot);
+        return d ? d->p(key) : rule(ruleKey);
+    }
     void hw(HardwareKind k, const std::string& key, const std::string& name, const std::string& art, const Id& host,
-            int qty, double len = 0) {
+            int qty, double len = 0, const char* slot = nullptr) {
         HardwareItem h;
         h.id = derivedId(a.id, "hw." + key);
         h.kind = k; h.name = name; h.article = art; h.hostPartId = host; h.quantity = qty; h.length = len;
+        if (const HardwareDef* d = slot ? def(slot) : nullptr) {
+            h.defId = d->id;
+            h.price = d->price;
+            h.name = d->name + (len > 0 ? " " + std::to_string(int(std::lround(len))) + " мм" : "");
+            h.article = d->article;
+        }
         g.hardware.push_back(h);
     }
 };
@@ -150,9 +183,10 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
     g.notes.push_back("Секций: " + std::to_string(n) + ", ширина секции в свету " + mm(sw) + " мм");
 
     const Id eFront = c.edge("bodyFront"), eHidden = c.edge("bodyHidden"), eFacade = c.edge("facade");
-    const double cfEO = c.rule("confirmat.edgeOffset"), cfP = c.rule("confirmat.pitch");
-    const double cfFD = c.rule("confirmat.faceDiameter"), cfED = c.rule("confirmat.edgeDiameter"),
-                 cfDepth = c.rule("confirmat.edgeDepth");
+    const double cfEO = c.hp("confirmat", "edgeOffset", "confirmat.edgeOffset"), cfP = c.hp("confirmat", "pitch", "confirmat.pitch");
+    const double cfFD = c.hp("confirmat", "faceDiameter", "confirmat.faceDiameter"),
+                 cfED = c.hp("confirmat", "edgeDiameter", "confirmat.edgeDiameter"),
+                 cfDepth = c.hp("confirmat", "edgeDepth", "confirmat.edgeDepth");
     int confirmats = 0;
 
     // ---------- корпус ----------
@@ -256,7 +290,7 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
             confirmats += 2;
         }
     }
-    c.hw(HardwareKind::Confirmat, "confirmat", "Конфирмат 7×50", "CF-7x50", Id{}, confirmats);
+    c.hw(HardwareKind::Confirmat, "confirmat", "Конфирмат 7×50", "CF-7x50", Id{}, confirmats, 0, "confirmat");
 
     // ---------- фасадная сетка ----------
     const double gap = c.rule("door.gap"), eg = c.rule("door.edgeGap");
@@ -275,7 +309,12 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
     const double zoneH = hasDrawers ? dc * dpitch : 0;
 
     int shelfPins = 0, hinges = 0, handles = 0;
-    const double spD = c.rule("shelfpin.diameter"), spDepth = c.rule("shelfpin.depth"), spEO = c.rule("shelfpin.edgeOffset");
+    const double spD = c.hp("shelfPin", "diameter", "shelfpin.diameter"), spDepth = c.hp("shelfPin", "depth", "shelfpin.depth"),
+                 spEO = c.rule("shelfpin.edgeOffset");
+    // ручки: межосевое и отверстия — из каталога
+    const double hC = c.def("handle") ? c.def("handle")->p("centers") : 128.0;
+    const double hD = c.def("handle") ? c.def("handle")->p("holeDiameter") : 5.0;
+    const double hEO = c.def("handle") ? c.def("handle")->p("edgeOffset") : 40.0;
     const double shelfFront = c.rule("shelf.frontInset"), shelfGap = c.rule("shelf.sideGap");
 
     for (int i = 0; i < n; ++i) {
@@ -308,12 +347,22 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
             }
 
             // направляющие: стандартная длина ≤ глубины корпуса − 10
+            const HardwareDef* rdef = c.def("runner");
+            std::vector<double> lens = rdef ? rdef->lengthList() : std::vector<double>{};
+            if (lens.empty()) for (double L = 250; L <= 650; L += 50) lens.push_back(L);
+            const double clearance = rdef ? rdef->p("minClearance") : 10.0;
             double runner = 0;
-            for (double L = 650; L >= 250; L -= 50) if (L <= Db - 10) { runner = L; break; }
+            for (double L : lens) if (L <= Db - clearance) runner = L;  // самая длинная, что помещается
             if (runner == 0) {
-                g.diag.add(Severity::Error, "rule.runner", "Глубина корпуса " + mm(Db) + " мм мала для направляющих (мин. 260)", a.id);
+                g.diag.add(Severity::Error, "rule.runner", "Глубина корпуса " + mm(Db) + " мм мала для направляющих «" +
+                                                               (rdef ? rdef->name : std::string("по правилам")) + "» (мин. " +
+                                                               mm(lens.front() + clearance) + ")", a.id);
             } else {
-                const double rg = c.rule("drawer.runnerGap");
+                const double rg = rdef ? rdef->p("sideGap") : c.rule("drawer.runnerGap");
+                const std::string wallL = i == 0 ? "side.L" : "partition." + std::to_string(i);
+                const std::string wallR = i == n - 1 ? "side.R" : "partition." + std::to_string(i + 1);
+                const double rhD = rdef ? rdef->p("holeDiameter") : 5, rhDepth = rdef ? rdef->p("holeDepth") : 12;
+                const double rhF = rdef ? rdef->p("holeFront") : 37, rhB = rdef ? rdef->p("holeBack") : 37;
                 const double bw = sw - 2 * rg;
                 const double boxH = dpitch - c.rule("drawer.boxReduce");
                 const double go = c.rule("drawer.grooveOffset"), gw = c.rule("drawer.grooveWidth"), gd = c.rule("drawer.grooveDepth");
@@ -326,8 +375,8 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
                                          facadeLeft(i), -tf, fzA, facadeRight(i) - facadeLeft(i), fh);
                     fr.edges = {eFacade, eFacade, eFacade, eFacade};
                     // ручка по центру фасада, межосевое 128
-                    c.hole(P_("dfront." + dk), "handle.1", PartFace::B, fr.length / 2 - 64, fh / 2, 5, tf, true, "ручка");
-                    c.hole(P_("dfront." + dk), "handle.2", PartFace::B, fr.length / 2 + 64, fh / 2, 5, tf, true, "ручка");
+                    c.hole(P_("dfront." + dk), "handle.1", PartFace::B, fr.length / 2 - hC / 2, fh / 2, hD, tf, true, "ручка");
+                    c.hole(P_("dfront." + dk), "handle.2", PartFace::B, fr.length / 2 + hC / 2, fh / 2, hD, tf, true, "ручка");
                     ++handles;
 
                     const double bz = std::max(innerBottomZ + 3, fzA + (fh - boxH) / 2);
@@ -361,8 +410,22 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
                                          bw - 2 * tdb + 2 * (gd - 1), runner);
                     (void)db;
                     c.hw(HardwareKind::Runner, "runner." + dk, "Направляющие шариковые " + mm(runner) + " мм (пара)",
-                         "BB-" + mm(runner), P_("dside.L." + dk).id, 1, runner);
-                    c.hw(HardwareKind::Handle, "handle." + dk, "Ручка-скоба 128 мм", "H-128", P_("dfront." + dk).id, 1);
+                         "BB-" + mm(runner), P_("dside.L." + dk).id, 1, runner, "runner");
+                    c.hw(HardwareKind::Handle, "handle." + dk, "Ручка-скоба 128 мм", "H-128", P_("dfront." + dk).id, 1, 0, "handle");
+                    // отверстия крепления направляющих на стенках секции — по оси ящика
+                    {
+                        const double rz = bz + boxH / 2;
+                        Part& wl = P_(wallL);
+                        Part& wr = P_(wallR);
+                        for (auto [pos, idx] : {std::pair<double, int>{rhF, 0}, std::pair<double, int>{runner - rhB, 1}}) {
+                            const double uL = c.freeU(wl, PartFace::A, pos, rz - wl.z0, rhD, rhDepth, 8, runner - 8);
+                            c.hole(wl, "runner." + dk + "." + std::to_string(idx), PartFace::A, uL, rz - wl.z0, rhD, rhDepth, false, "направляющая");
+                            // правая стенка — соседнее отверстие системы 32: с другой стороны перегородки петли соседней секции
+                            // ставятся позже на линии 37 мм
+                            const double uR = c.freeU(wr, PartFace::B, pos + (idx == 0 ? 32 : -32), rz - wr.z0, rhD, rhDepth, 8, runner - 8);
+                            c.hole(wr, "runner." + dk + "." + std::to_string(idx), PartFace::B, uR, rz - wr.z0, rhD, rhDepth, false, "направляющая");
+                        }
+                    }
                 }
                 g.notes.push_back("Ящиков: " + std::to_string(dc) + " в секции " + std::to_string(i + 1) +
                                   ", направляющие " + mm(runner) + " мм");
@@ -419,28 +482,41 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
                                  "facade", PanelOrient::Frontal, xl + k * (dw + gap), -tf, dz0, dw, dh);
             dr.edges = {eFacade, eFacade, eFacade, eFacade};
             const double eo = c.rule("hinge.edgeOffset");
-            const double cu = hingeLeft ? c.rule("hinge.cupOffset") : dw - c.rule("hinge.cupOffset");
+            const double cupOff = c.hp("hinge", "cupOffset", "hinge.cupOffset");
+            const double cu = hingeLeft ? cupOff : dw - cupOff;
+            const HardwareDef* hdef = c.def("hinge");
+            // стенка, на которую ставятся монтажные планки петель
+            const std::string hwall = hingeLeft ? (i == 0 ? "side.L" : "partition." + std::to_string(i))
+                                                : (i == n - 1 ? "side.R" : "partition." + std::to_string(i + 1));
             for (int h = 0; h < hingeCount; ++h) {
                 const double v = eo + (dh - 2 * eo) * h / (hingeCount - 1);
-                c.hole(P_(key), "hinge." + std::to_string(h), PartFace::B, cu, v, c.rule("hinge.cupDiameter"),
-                       c.rule("hinge.cupDepth"), false, "чашка петли");
+                c.hole(P_(key), "hinge." + std::to_string(h), PartFace::B, cu, v, c.hp("hinge", "cupDiameter", "hinge.cupDiameter"),
+                       c.hp("hinge", "cupDepth", "hinge.cupDepth"), false, "чашка петли");
+                if (hdef) {
+                    Part& w = P_(hwall);
+                    const double zc = dz0 + v - w.z0, sp = hdef->p("plateSpacing") / 2;
+                    for (int s2 = 0; s2 < 2; ++s2)
+                        c.hole(w, "plate." + key + "." + std::to_string(h) + "." + std::to_string(s2), hingeLeft ? PartFace::A : PartFace::B,
+                               hdef->p("plateOffset"), zc + (s2 == 0 ? -sp : sp), hdef->p("plateHoleDiameter"), hdef->p("plateHoleDepth"),
+                               false, "планка петли");
+                }
             }
             // ручка — со стороны, противоположной петлям
-            const double hu = hingeLeft ? dw - 40 : 40;
+            const double hu = hingeLeft ? dw - hEO : hEO;
             const double hv = std::min(dh / 2, 1000.0);
-            c.hole(P_(key), "handle.1", PartFace::B, hu, hv - 64, 5, tf, true, "ручка");
-            c.hole(P_(key), "handle.2", PartFace::B, hu, hv + 64, 5, tf, true, "ручка");
+            c.hole(P_(key), "handle.1", PartFace::B, hu, hv - hC / 2, hD, tf, true, "ручка");
+            c.hole(P_(key), "handle.2", PartFace::B, hu, hv + hC / 2, hD, tf, true, "ручка");
             ++handles;
             const Id did = P_(key).id;
-            c.hw(HardwareKind::Hinge, "hinge." + key, "Петля накладная 110° с доводчиком", "HG-110", did, hingeCount);
-            c.hw(HardwareKind::Handle, "handle." + key, "Ручка-скоба 128 мм", "H-128", did, 1);
+            c.hw(HardwareKind::Hinge, "hinge." + key, "Петля накладная 110° с доводчиком", "HG-110", did, hingeCount, 0, "hinge");
+            c.hw(HardwareKind::Handle, "handle." + key, "Ручка-скоба 128 мм", "H-128", did, 1, 0, "handle");
             hinges += hingeCount;
         }
     }
     // обновляем итоговое количество конфирматов (перегородки ящиков добавились после)
     for (auto& h : g.hardware)
         if (h.kind == HardwareKind::Confirmat) h.quantity = confirmats;
-    c.hw(HardwareKind::ShelfPin, "shelfpin", "Полкодержатель 5 мм", "SP-5", Id{}, shelfPins);
+    c.hw(HardwareKind::ShelfPin, "shelfpin", "Полкодержатель 5 мм", "SP-5", Id{}, shelfPins, 0, "shelfPin");
     (void)hinges; (void)handles;
 
     if (W > 2 * c.rule("section.targetWidth") * 6)

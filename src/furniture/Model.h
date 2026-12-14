@@ -14,6 +14,7 @@
 #include "core/Id.h"
 #include "core/Parameters.h"
 #include "drawing/DrawingDoc.h"
+#include "furniture/Hardware.h"
 
 namespace f3d {
 
@@ -109,6 +110,7 @@ struct Assembly {
     bool mirrored = false;  // зеркальное исполнение (отражение по ширине): петли, ящики, присадка — с другой стороны
     std::map<std::string, PartEdit> partEdits;  // ручные правки деталей (по roleKey)
     std::vector<CustomPart> customParts;        // свои детали
+    std::map<std::string, Id> hardwareSlots;    // фурнитура по назначению: hinge, runner, handle, confirmat, shelfPin
 };
 
 struct ImportedObject {     // справочная геометрия: техника, мойка, интерьер
@@ -219,6 +221,7 @@ struct Project {
     std::vector<Room> rooms;
     RenderSettings render;
     std::vector<ModelDim> dims;              // ручные размеры в модели
+    std::vector<HardwareDef> hardware;       // каталог фурнитуры и крепежа проекта
     std::vector<DrawingSheetDef> drawings;   // листы чертежей проекта
     DrawingStyle drawingStyle = defaultDrawingStyle();
 
@@ -226,6 +229,7 @@ struct Project {
     Room* room(const Id& id);
     const Room* room(const Id& id) const;
     const EdgeBand* edge(const Id& id) const;
+    const HardwareDef* hardwareDef(const Id& id) const;
     Assembly* assembly(const Id& id);
     const Assembly* assembly(const Id& id) const;
 };
@@ -297,6 +301,8 @@ struct HardwareItem {
     std::string article;   // артикул/модель
     std::string name;
     Id hostPartId;         // деталь, на которую ставится
+    Id defId;              // позиция каталога (пусто — по правилам)
+    double price = 0;      // за единицу, из каталога
     double length = 0;     // для направляющих
     int quantity = 1;
 };

@@ -127,6 +127,12 @@ const Material* Project::material(const Id& id) const {
     for (const auto& m : materials) if (m.id == id) return &m;
     return nullptr;
 }
+const HardwareDef* Project::hardwareDef(const Id& id) const {
+    if (id.empty()) return nullptr;
+    for (const auto& h : hardware) if (h.id == id) return &h;
+    return nullptr;
+}
+
 const EdgeBand* Project::edge(const Id& id) const {
     for (const auto& e : edges) if (e.id == id) return &e;
     return nullptr;
@@ -204,6 +210,7 @@ Project makeDefaultProject() {
     Project p;
     p.info.id = newId();
     p.rules = defaultRules();
+    p.hardware = defaultHardwareCatalog();
 
     auto mat = [&](const char* name, MaterialKind k, double t, const char* color, double rough, bool grain,
                    double dens, double price) {
@@ -269,6 +276,8 @@ Assembly makeDefaultCabinet(const Project& prj, const std::string& name) {
     a.edgeSlots["bodyFront"] = edgeByName("ПВХ 2 мм Белая");
     a.edgeSlots["bodyHidden"] = edgeByName("ПВХ 0,4 мм Белая");
     a.edgeSlots["facade"] = Id{};  // эмалированный МДФ без кромки
+    a.hardwareSlots = defaultHardwareSlots();
+    (void)prj;
     return a;
 }
 

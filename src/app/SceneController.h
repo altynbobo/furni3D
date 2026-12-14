@@ -46,6 +46,8 @@ public:
     void setPlacement(const Id& id, const Placement& pl);
     void setMaterialSlot(const Id& asmId, const std::string& slot, const Id& materialId);
     void setEdgeSlot(const Id& asmId, const std::string& slot, const Id& edgeId);
+    void setHardwareSlot(const Id& asmId, const std::string& slot, const Id& defId);
+    void setHardwareCatalog(const std::vector<HardwareDef>& lib, const std::string& label);
     void setRule(const std::string& key, double value);
     void setMaterial(const Material& m);
     void setEdge(const EdgeBand& e);

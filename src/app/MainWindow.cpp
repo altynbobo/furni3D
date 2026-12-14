@@ -3,6 +3,7 @@
 #include <Bnd_Box.hxx>
 #include "app/DrawingDialog.h"
 #include "app/DrawingEditor.h"
+#include "app/HardwareCatalog.h"
 #include <set>
 #include <QListWidget>
 #include <QPushButton>
@@ -544,6 +545,11 @@ void MainWindow::buildActions() {
         ctl_->setEdge(e);
     });
     QMenu* hw = menuBar()->addMenu("Ф&урнитура");
+    act(hw, "Каталог фурнитуры и крепежа…", QKeySequence("Ctrl+Shift+K"), [this] {
+        HardwareCatalogDialog dlg(ctl_, this);
+        dlg.exec();
+    });
+    hw->addSeparator();
     act(hw, "Ведомость фурнитуры (CSV)…", QKeySequence(), [this] { exportHardware(); });
     QMenu* drw = menuBar()->addMenu("&Чертежи");
     act(drw, "Чертёж выбранной детали…", QKeySequence("Ctrl+P"), [this] { showPartDrawing(selected_); });

@@ -1,3 +1,4 @@
+#include <cstdio>
 // Контрольный проект A (ТЗ, разд. 16) — логическая часть:
 // шкаф 1800×2400×600, ЛДСП 16, ХДФ 3, МДФ 19, три двери; изменение ширины
 // пересчитывает конструкцию по правилам; проверки; спецификация.
@@ -224,6 +225,59 @@ int main() {
             }
             if (p.role == PartRole::Shelf || p.role == PartRole::DrawerFront) CHECK(p.grainAlongLength);
         }
+    }
+    // фурнитура из каталога: присадка без конфликтов при любой раскладке секций и ящиков
+    {
+        Project tp = makeDefaultProject();
+        tp.assemblies.push_back(makeDefaultCabinet(tp));
+        int combos = 0;
+        for (int n = 2; n <= 5; ++n)
+            for (int ds = 0; ds <= n; ++ds)
+                for (bool mir : {false, true}) {
+                    Assembly& a = tp.assemblies[0];
+                    a.params.find("W")->formula = std::to_string(n * 550);
+                    a.params.find("sections")->formula = std::to_string(n);
+                    a.params.find("drawerSection")->formula = std::to_string(ds);
+                    a.mirrored = mir;
+                    auto g = regenerateAll(tp);
+                    Diagnostics d = runChecks(tp, g);
+                    bool bad = false;
+                    for (const auto& x : d.items)
+                        if (x.severity == Severity::Error) { bad = true; std::printf("  n=%d ящики=%d зерк=%d: %s\n", n, ds, int(mir), x.message.c_str()); }
+                    CHECK(!bad);
+                    ++combos;
+                }
+        CHECK(combos == 2 * (3 + 4 + 5 + 6));
+        // каталог задаёт размеры: глубже чашка петли и другое межосевое ручки
+        Project hp = makeDefaultProject();
+        hp.assemblies.push_back(makeDefaultCabinet(hp));
+        hp.assemblies[0].hardwareSlots["hinge"] = builtinHardwareId("hettich.hinge.sensys");
+        hp.assemblies[0].hardwareSlots["handle"] = builtinHardwareId("generic.handle.256");
+        hp.assemblies[0].hardwareSlots["runner"] = builtinHardwareId("blum.runner.tandem");
+        auto g = regenerateAll(hp);
+        bool cup = false, handle = false, plate = false;
+        for (const auto& p : g[0].parts)
+            for (const auto& o : p.ops) {
+                if (o.purpose == "чашка петли") cup = std::fabs(o.depth - 13.5) < 1e-9;
+                if (o.purpose == "ручка" && p.role == PartRole::Door) handle = true;
+                if (o.purpose == "планка петли") plate = true;
+            }
+        CHECK(cup && handle && plate);
+        // межосевое 256: два отверстия ручки на двери в 256 мм друг от друга
+        for (const auto& p : g[0].parts)
+            if (p.role == PartRole::Door) {
+                std::vector<double> v;
+                for (const auto& o : p.ops) if (o.purpose == "ручка") v.push_back(o.p2);
+                CHECK(v.size() == 2 && std::fabs(std::fabs(v[1] - v[0]) - 256) < 1e-9);
+                break;
+            }
+        bool runnerName = false;
+        for (const auto& h : g[0].hardware) runnerName |= h.kind == HardwareKind::Runner && h.name.find("TANDEM") != std::string::npos && h.defId == builtinHardwareId("blum.runner.tandem");
+        CHECK(runnerName);
+        // позиции нет в каталоге — размеры из правил, без падения
+        hp.assemblies[0].hardwareSlots["hinge"] = "нет-такой";
+        g = regenerateAll(hp);
+        CHECK(!g[0].parts.empty());
     }
     return testResult("test_cabinet");
 }

@@ -113,6 +113,7 @@ protected:
     void resizeEvent(QResizeEvent*) override;
     void mousePressEvent(QMouseEvent*) override;
     void mouseReleaseEvent(QMouseEvent*) override;
+    void mouseDoubleClickEvent(QMouseEvent*) override;
     void mouseMoveEvent(QMouseEvent*) override;
     void wheelEvent(QWheelEvent*) override;
     void showEvent(QShowEvent*) override;
@@ -160,6 +161,17 @@ private:
     // перетаскивание изделий
     bool dragCandidate_ = false, dragging_ = false, pressShift_ = false;
     QString dragTop_;
+    // Уровни выбора: щелчок — изделие целиком; двойной щелчок — «вход» в изделие и выбор детали
+    QString enteredAsm_;                 // изделие, внутри которого выбираем детали (пусто — уровень изделий)
+    Handle(AIS_Shape) enteredFrame_;     // рамка вокруг изделия, в которое вошли
+    QString detectedOwner(const Graphic3d_Vec2i& pos);
+    void clickSelect(const QString& ownerId, bool additive);
+    void setEnteredAssembly(const QString& asmId);
+    QStringList selectedOwners() const;
+public:
+    bool stepBackSelection();            // Esc: деталь → изделие → ничего; false — нечего отменять
+    QString enteredAssembly() const { return enteredAsm_; }
+private:
     // перетаскивание вспомогательной линии
     bool guideDrag_ = false;
     gp_Vec guidePerp_;        // направление сдвига (перпендикуляр к линии в её плоскости)

@@ -212,6 +212,8 @@ Handle(AIS_Shape) OcctView::makePresentation(const Project& prj, const PartShape
 void OcctView::clearScene() {
     if (ctx_.IsNull()) return;
     ctx_->RemoveAll(false);
+    enteredFrame_.Nullify();
+    enteredAsm_.clear();
     shapes_.clear();
     partAssembly_.clear();
     roomOf_.clear();
@@ -764,6 +766,8 @@ void OcctView::selectObject(const Id& id) {
     if (ctx_.IsNull()) return;
     ctx_->ClearSelected(false);
     const QString q = QString::fromStdString(id);
+    const QString wantAsm = partAssembly_.value(q);  // деталь — значит, «внутри» её изделия
+    setEnteredAssembly(wantAsm);  // рамка пересчитывается — изделие могло сдвинуться
     if (auto it = shapes_.find(q); it != shapes_.end()) {
         ctx_->AddOrRemoveSelected(it.value(), false);
     } else {  // ID изделия или помещения — выделяем все его детали/стены
@@ -1197,7 +1201,7 @@ void OcctView::mousePressEvent(QMouseEvent* e) {
                     return;
                 }
                 dragging_ = false;
-                pressShift_ = e->modifiers() & Qt::ShiftModifier;
+                pressShift_ = e->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier);
                 dragPressPx_ = pos;
                 dragZ_ = 0;
                 gp_Pnt picked(0, 0, 0);
@@ -1234,11 +1238,8 @@ void OcctView::mouseReleaseEvent(QMouseEvent* e) {
         if (dragging_) {
             finishDrag(dragDx_, dragDy_);
         } else {
-            // обычный щелчок: выбор (Shift — добавить/убрать из выбора)
-            ctx_->SelectDetected(pressShift_ ? AIS_SelectionScheme_XOR : AIS_SelectionScheme_Replace);
-            ctx_->UpdateCurrentViewer();
-            OnSelectionChanged(ctx_, view_);
-            update();
+            // обычный щелчок: изделие целиком, а внутри «вошедшего» изделия — деталь (Shift/Ctrl — добавить/убрать)
+            clickSelect(detectedOwner(pixelPos(this, e->position())), pressShift_);
         }
         return;
     }
@@ -1310,6 +1311,7 @@ void OcctView::keyPressEvent(QKeyEvent* e) {
                           .arg(typed_, std::fabs(dragDx_) >= std::fabs(dragDy_) ? "X" : "Y"));
         return;
     }
+    if (e->key() == Qt::Key_Escape && stepBackSelection()) return;
     const double step = (e->modifiers() & Qt::ShiftModifier) ? 100.0 : 10.0;
     switch (e->key()) {
         case Qt::Key_Left: emit nudgeRequested(-step, 0); return;
@@ -1442,9 +1444,111 @@ void OcctView::wheelEvent(QWheelEvent* e) {
     if (mode_ == WorkMode::Render && quality_ == 3) { progressiveSamples_ = 0; progressive_.start(); }
 }
 
+QString OcctView::detectedOwner(const Graphic3d_Vec2i& pos) {
+    ctx_->MoveTo(pos.x(), pos.y(), view_, false);
+    if (!ctx_->HasDetected() || ctx_->DetectedInteractive() == ground_) return {};
+    Handle(TCollection_HAsciiString) o = Handle(TCollection_HAsciiString)::DownCast(ctx_->DetectedInteractive()->GetOwner());
+    return o.IsNull() ? QString() : QString::fromUtf8(o->ToCString());
+}
+
+QStringList OcctView::selectedOwners() const {
+    QStringList out;
+    for (ctx_->InitSelected(); ctx_->MoreSelected(); ctx_->NextSelected())
+        if (Handle(TCollection_HAsciiString) o = Handle(TCollection_HAsciiString)::DownCast(ctx_->SelectedInteractive()->GetOwner()); !o.IsNull())
+            out << QString::fromUtf8(o->ToCString());
+    return out;
+}
+
+// Рамка вокруг изделия, внутри которого выбираются детали
+void OcctView::setEnteredAssembly(const QString& asmId) {
+    if (!enteredFrame_.IsNull()) { ctx_->Remove(enteredFrame_, false); enteredFrame_.Nullify(); }
+    enteredAsm_ = asmId;
+    if (asmId.isEmpty()) return;
+    Bnd_Box b;
+    for (auto pa = partAssembly_.cbegin(); pa != partAssembly_.cend(); ++pa)
+        if (pa.value() == asmId)
+            if (auto s = shapes_.find(pa.key()); s != shapes_.end() && ctx_->IsDisplayed(s.value()))
+                BRepBndLib::Add(s.value()->Shape().Moved(s.value()->LocalTransformation()), b, false);
+    if (b.IsVoid()) return;
+    double x0, y0, z0, x1, y1, z1;
+    b.Get(x0, y0, z0, x1, y1, z1);
+    const double m = 15;  // рамка чуть больше изделия
+    enteredFrame_ = new AIS_Shape(BRepPrimAPI_MakeBox(gp_Pnt(x0 - m, y0 - m, z0 - m), gp_Pnt(x1 + m, y1 + m, z1 + m)).Shape());
+    enteredFrame_->SetColor(Quantity_Color(0.13, 0.76, 0.90, Quantity_TOC_sRGB));
+    Handle(Prs3d_LineAspect) la = new Prs3d_LineAspect(Quantity_Color(0.13, 0.76, 0.90, Quantity_TOC_sRGB), Aspect_TOL_DASH, 1.2);
+    enteredFrame_->Attributes()->SetWireAspect(la);
+    enteredFrame_->Attributes()->SetFreeBoundaryAspect(la);
+    enteredFrame_->Attributes()->SetUnFreeBoundaryAspect(la);
+    enteredFrame_->Attributes()->SetLineAspect(la);
+    enteredFrame_->Attributes()->SetFaceBoundaryAspect(la);
+    enteredFrame_->SetInfiniteState(true);
+    ctx_->Display(enteredFrame_, AIS_WireFrame, -1, false);  // -1: рамка не выбирается
+}
+
+void OcctView::clickSelect(const QString& owner, bool additive) {
+    if (owner.isEmpty()) return;
+    const QString top = topOf(owner);
+    const bool partLevel = !enteredAsm_.isEmpty() && top == enteredAsm_ && partAssembly_.contains(owner);
+    if (partLevel) {
+        if (!additive) ctx_->ClearSelected(false);
+        if (auto s = shapes_.find(owner); s != shapes_.end()) ctx_->AddOrRemoveSelected(s.value(), false);
+    } else {
+        if (!enteredAsm_.isEmpty()) setEnteredAssembly(QString());
+        if (!additive) ctx_->ClearSelected(false);
+        // всё изделие (или помещение, или линию) целиком
+        QList<Handle(AIS_Shape)> parts;
+        for (auto it = shapes_.cbegin(); it != shapes_.cend(); ++it)
+            if (topOf(it.key()) == top && !floorKeys_.contains(it.key()) && ctx_->IsDisplayed(it.value())) parts << it.value();
+        if (auto g = guideShapes_.find(top); g != guideShapes_.end()) parts << g.value();
+        bool anySelected = false;
+        for (const auto& p : parts) anySelected |= ctx_->IsSelected(p);
+        for (const auto& p : parts)
+            if (!additive || anySelected == ctx_->IsSelected(p)) ctx_->AddOrRemoveSelected(p, false);
+    }
+    ctx_->UpdateCurrentViewer();
+    update();
+    const QStringList sel = selectedOwners();
+    if (sel.isEmpty()) emit objectSelected(QString());
+    else emit objectSelected(partLevel ? (sel.contains(owner) ? owner : sel.last()) : topOf(sel.last()));
+}
+
+void OcctView::mouseDoubleClickEvent(QMouseEvent* e) {
+    if (view_.IsNull() || e->button() != Qt::LeftButton || guideTool_ != GuideTool::None) return;
+    const QString owner = detectedOwner(pixelPos(this, e->position()));
+    dragCandidate_ = dragging_ = false;
+    if (owner.isEmpty() || !partAssembly_.contains(owner)) return;  // входить можно только в изделие
+    setEnteredAssembly(topOf(owner));
+    ctx_->ClearSelected(false);
+    clickSelect(owner, false);
+    emit dragInfo(QString("Выбор деталей «%1» · щелчок — другая деталь, Esc — снова всё изделие").arg(names_.value(enteredAsm_)));
+}
+
+bool OcctView::stepBackSelection() {
+    if (ctx_.IsNull()) return false;
+    const QStringList sel = selectedOwners();
+    if (!enteredAsm_.isEmpty()) {  // из детали — обратно к изделию
+        const QString a = enteredAsm_;
+        setEnteredAssembly(QString());
+        selectObject(a.toStdString());
+        emit dragInfo(QString());
+        emit objectSelected(a);
+        return true;
+    }
+    if (sel.isEmpty()) return false;
+    ctx_->ClearSelected(false);
+    ctx_->UpdateCurrentViewer();
+    update();
+    emit objectSelected(QString());
+    return true;
+}
+
 void OcctView::OnSelectionChanged(const Handle(AIS_InteractiveContext)& ctx, const Handle(V3d_View)&) {
     ctx->InitSelected();
-    if (!ctx->MoreSelected()) { emit objectSelected(QString()); return; }
+    if (!ctx->MoreSelected()) {
+        if (!enteredAsm_.isEmpty()) { setEnteredAssembly(QString()); emit dragInfo(QString()); }
+        emit objectSelected(QString());
+        return;
+    }
     Handle(AIS_InteractiveObject) obj = ctx->SelectedInteractive();
     Handle(TCollection_HAsciiString) owner = Handle(TCollection_HAsciiString)::DownCast(obj->GetOwner());
     emit objectSelected(owner.IsNull() ? QString() : QString::fromUtf8(owner->ToCString()));

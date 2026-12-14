@@ -26,6 +26,7 @@
 #include <QMessageBox>
 #include <QSet>
 #include <QSettings>
+#include <QShortcut>
 #include <QSpinBox>
 #include <QStandardPaths>
 #include <QStatusBar>
@@ -772,6 +773,10 @@ void MainWindow::buildActions() {
     tbStyle->addAction(aGClear);
     connect(view_, &OcctView::guidePicked, this, &MainWindow::onGuidePicked);
     connect(view_, &OcctView::guideTyped, this, &MainWindow::onGuideTyped);
+    {  // Esc в дереве — тот же шаг назад, что и в 3D
+        auto* esc = new QShortcut(QKeySequence(Qt::Key_Escape), tree_, nullptr, nullptr, Qt::WidgetWithChildrenShortcut);
+        connect(esc, &QShortcut::activated, view_, [this] { view_->stepBackSelection(); });
+    }
     connect(view_, &OcctView::guideMoved, this, [this](const QString& id, double dx, double dy, double dz) {
         ctl_->moveGuide(id.toStdString(), dx, dy, dz);
     });

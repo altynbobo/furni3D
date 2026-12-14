@@ -12,14 +12,16 @@ namespace f3d {
 
 enum class LineStyle { Contour, Thin, Hidden, Axis, Edge, Frame };
 
-struct DLine { double x1, y1, x2, y2; LineStyle style = LineStyle::Thin; };
-struct DCircle { double cx, cy, r; LineStyle style = LineStyle::Contour; };
+// key — устойчивый ключ элемента для выделения и ручных правок (пусто — не выбирается)
+struct DLine { double x1, y1, x2, y2; LineStyle style = LineStyle::Thin; std::string key; };
+struct DCircle { double cx, cy, r; LineStyle style = LineStyle::Contour; std::string key; };
 struct DText {
     double x, y, h;   // точка привязки и высота шрифта, мм
     std::string text;
     int halign = 0;   // 0 — влево, 1 — по центру, 2 — вправо
     int valign = 0;   // 0 — по низу, 1 — по центру, 2 — по верху
     double angle = 0; // градусы, против часовой
+    std::string key;
 };
 
 struct Sheet {

@@ -13,6 +13,7 @@
 #include "core/Diagnostics.h"
 #include "core/Id.h"
 #include "core/Parameters.h"
+#include "drawing/DrawingDoc.h"
 
 namespace f3d {
 
@@ -172,6 +173,8 @@ struct Project {
     std::vector<GuideLine> guides;
     std::vector<Room> rooms;
     RenderSettings render;
+    std::vector<DrawingSheetDef> drawings;   // листы чертежей проекта
+    DrawingStyle drawingStyle = defaultDrawingStyle();
 
     const Material* material(const Id& id) const;
     Room* room(const Id& id);

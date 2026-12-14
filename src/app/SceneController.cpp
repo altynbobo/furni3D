@@ -72,6 +72,7 @@ void SceneController::newProject(bool withSample) {
     emit importedChanged();
     emit guidesChanged();
     emit roomsChanged();
+    emit drawingsChanged();
 }
 
 bool SceneController::open(const QString& path, Diagnostics& diag, QString* error) {
@@ -87,6 +88,7 @@ bool SceneController::open(const QString& path, Diagnostics& diag, QString* erro
     emit importedChanged();
     emit guidesChanged();
     emit roomsChanged();
+    emit drawingsChanged();
     return true;
 }
 
@@ -311,6 +313,7 @@ void SceneController::undo() {
     emit importedChanged();
     emit guidesChanged();
     emit roomsChanged();
+    emit drawingsChanged();
     emit modelChanged(QString::fromStdString("Отменено: " + label));
 }
 
@@ -323,6 +326,7 @@ void SceneController::redo() {
     emit importedChanged();
     emit guidesChanged();
     emit roomsChanged();
+    emit drawingsChanged();
     emit modelChanged(QString::fromStdString("Повторено: " + label));
 }
 
@@ -498,6 +502,20 @@ Id SceneController::addGuide(const GuideLine& g0, const std::string& label) {
     emit guidesChanged();
     emit modelChanged(QString::fromStdString(label));
     return g.id;
+}
+
+void SceneController::setDrawings(const std::vector<DrawingSheetDef>& d, const std::string& label) {
+    prj_.drawings = d;
+    history_.commit(prj_, label);
+    emit drawingsChanged();
+    emit modelChanged(QString::fromStdString(label));
+}
+
+void SceneController::setDrawingStyle(const DrawingStyle& st, const std::string& label) {
+    prj_.drawingStyle = st;
+    history_.commit(prj_, label);
+    emit drawingsChanged();
+    emit modelChanged(QString::fromStdString(label));
 }
 
 bool SceneController::moveGuide(const Id& id, double dx, double dy, double dz) {

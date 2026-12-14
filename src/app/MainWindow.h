@@ -58,6 +58,8 @@ private:
     void exportGeometry(ExportFormat f);
     void exportSpecification();
     void showPartDrawing(const QString& id);
+    void showAssemblyDrawing(const QString& id);
+    class DrawingEditor* drawingEditor_ = nullptr;
     void exportHardware();
     void exportImage();
     void saveCamera();

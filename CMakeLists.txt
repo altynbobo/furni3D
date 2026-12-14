@@ -33,7 +33,7 @@ set(F3D_OCCT_LIBS
 add_library(f3d_model STATIC
   src/core/Id.cpp src/core/Expression.cpp src/core/Parameters.cpp
   src/furniture/Model.cpp src/furniture/CabinetGenerator.cpp src/furniture/Checks.cpp src/furniture/Snap.cpp src/furniture/Room.cpp
-  src/drawing/PartDrawing.cpp)
+  src/drawing/PartDrawing.cpp src/drawing/DrawingDoc.cpp src/drawing/AssemblyDrawing.cpp)
 target_include_directories(f3d_model PUBLIC src)
 
 # ---- хранение и документы (Qt Core: JSON) ----
@@ -60,6 +60,7 @@ if(F3D_BUILD_APP)
     src/app/CommandPalette.cpp src/app/CommandPalette.h
     src/app/Theme.cpp src/app/Theme.h
     src/app/DrawingDialog.cpp src/app/DrawingDialog.h
+    src/app/DrawingEditor.cpp src/app/DrawingEditor.h
     resources/furni3d.qrc)
   target_link_libraries(Furni3D PRIVATE f3d_geom f3d_io Qt6::Widgets Qt6::Concurrent Qt6::PrintSupport)
   if(WIN32)

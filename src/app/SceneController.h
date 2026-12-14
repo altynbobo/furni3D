@@ -74,6 +74,8 @@ public:
     Id addGuide(const GuideLine& g, const std::string& label);
     void clearGuides();
     bool moveGuide(const Id& id, double dx, double dy, double dz);
+    void setDrawings(const std::vector<DrawingSheetDef>& d, const std::string& label);
+    void setDrawingStyle(const DrawingStyle& st, const std::string& label);
     const GuideLine* guide(const Id& id) const;
 
     // Уровень детализации отображения: с присадкой (булевы операции) или бруски
@@ -93,6 +95,7 @@ signals:
     void shapesReady(const std::vector<f3d::PartShape>& changed, const std::vector<f3d::Id>& removed, bool full);
     void importedChanged();
     void guidesChanged();
+    void drawingsChanged();
     void roomsChanged();
     void diagnosticsChanged();
     void recomputeState(const QString& text, bool busy);

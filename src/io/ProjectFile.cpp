@@ -55,6 +55,98 @@ std::map<std::string, Id> mapFromJson(const QJsonObject& o) {
 }
 
 // FNV-1a 64 по каноническому JSON (без блока integrity) — для обнаружения повреждений.
+// ---- чертежи ----
+QJsonArray columnsToJson(const std::vector<TableColumn>& cols) {
+    QJsonArray a;
+    for (const auto& c : cols)
+        a.append(QJsonObject{{"key", qs(c.key)}, {"title", qs(c.title)}, {"width", c.width}, {"align", c.align}, {"visible", c.visible}});
+    return a;
+}
+std::vector<TableColumn> columnsFromJson(const QJsonArray& a, const std::vector<TableColumn>& def) {
+    if (a.isEmpty()) return def;
+    std::vector<TableColumn> out;
+    for (const auto& v : a) {
+        const QJsonObject o = v.toObject();
+        out.push_back({ss(o["key"]), ss(o["title"]), o["width"].toDouble(20), o["align"].toInt(0), o["visible"].toBool(true)});
+    }
+    return out;
+}
+const char* paperKey(PaperSize p) {
+    switch (p) {
+        case PaperSize::A4: return "A4"; case PaperSize::A3: return "A3"; case PaperSize::A2: return "A2";
+        case PaperSize::A1: return "A1"; case PaperSize::A0: return "A0"; case PaperSize::Custom: return "custom";
+    }
+    return "A3";
+}
+PaperSize paperFromKey(const QString& k) {
+    if (k == "A4") return PaperSize::A4;
+    if (k == "A2") return PaperSize::A2;
+    if (k == "A1") return PaperSize::A1;
+    if (k == "A0") return PaperSize::A0;
+    if (k == "custom") return PaperSize::Custom;
+    return PaperSize::A3;
+}
+QJsonObject drawingStyleToJson(const DrawingStyle& st) {
+    QJsonArray tf;
+    for (const auto& f : st.titleFields) tf.append(QJsonObject{{"label", qs(f.label)}, {"value", qs(f.value)}});
+    return QJsonObject{{"marginLeft", st.marginLeft}, {"margin", st.margin}, {"fontText", st.fontText}, {"fontTable", st.fontTable},
+                       {"fontTitle", st.fontTitle}, {"rowHeight", st.rowHeight}, {"titleWidth", st.titleWidth},
+                       {"titleRowHeight", st.titleRowHeight}, {"designer", qs(st.designer)}, {"titleFields", tf},
+                       {"specColumns", columnsToJson(st.specColumns)}, {"hardwareColumns", columnsToJson(st.hardwareColumns)}};
+}
+DrawingStyle drawingStyleFromJson(const QJsonObject& o) {
+    DrawingStyle st = defaultDrawingStyle();
+    if (o.isEmpty()) return st;
+    st.marginLeft = o["marginLeft"].toDouble(st.marginLeft); st.margin = o["margin"].toDouble(st.margin);
+    st.fontText = o["fontText"].toDouble(st.fontText); st.fontTable = o["fontTable"].toDouble(st.fontTable);
+    st.fontTitle = o["fontTitle"].toDouble(st.fontTitle); st.rowHeight = o["rowHeight"].toDouble(st.rowHeight);
+    st.titleWidth = o["titleWidth"].toDouble(st.titleWidth); st.titleRowHeight = o["titleRowHeight"].toDouble(st.titleRowHeight);
+    st.designer = ss(o["designer"]);
+    if (const QJsonArray tf = o["titleFields"].toArray(); !tf.isEmpty()) {
+        st.titleFields.clear();
+        for (const auto& v : tf) st.titleFields.push_back({ss(v.toObject()["label"]), ss(v.toObject()["value"])});
+    }
+    st.specColumns = columnsFromJson(o["specColumns"].toArray(), st.specColumns);
+    st.hardwareColumns = columnsFromJson(o["hardwareColumns"].toArray(), st.hardwareColumns);
+    return st;
+}
+QJsonObject sheetToJson(const DrawingSheetDef& d) {
+    QJsonObject tv, ov;
+    for (const auto& [k, v] : d.titleValues) tv[qs(k)] = qs(v);
+    for (const auto& [k, o] : d.overrides) {
+        QJsonObject x{{"dx", o.dx}, {"dy", o.dy}};
+        if (o.hidden) x["hidden"] = true;
+        if (o.hasText) x["text"] = qs(o.text);
+        ov[qs(k)] = x;
+    }
+    static const char* content[] = {"views", "spec", "blank"};
+    return QJsonObject{{"id", qs(d.id)}, {"name", qs(d.name)}, {"assembly", qs(d.assemblyId)}, {"content", content[int(d.content)]},
+                       {"paper", paperKey(d.paper)}, {"landscape", d.landscape}, {"customW", d.customW}, {"customH", d.customH},
+                       {"scale", d.scaleDen}, {"views", int(d.views)}, {"spec", d.showSpec}, {"hardware", d.showHardware},
+                       {"titleValues", tv}, {"overrides", ov}};
+}
+DrawingSheetDef sheetFromJson(const QJsonObject& o) {
+    DrawingSheetDef d;
+    d.id = ss(o["id"]); d.name = ss(o["name"]); d.assemblyId = ss(o["assembly"]);
+    const QString c = o["content"].toString("views");
+    d.content = c == "spec" ? SheetContent::Specification : c == "blank" ? SheetContent::Blank : SheetContent::AssemblyViews;
+    d.paper = paperFromKey(o["paper"].toString("A3")); d.landscape = o["landscape"].toBool(true);
+    d.customW = o["customW"].toDouble(420); d.customH = o["customH"].toDouble(297);
+    d.scaleDen = o["scale"].toInt(0); d.views = unsigned(o["views"].toInt(15));
+    d.showSpec = o["spec"].toBool(true); d.showHardware = o["hardware"].toBool(true);
+    const QJsonObject tv = o["titleValues"].toObject();
+    for (auto it = tv.begin(); it != tv.end(); ++it) d.titleValues[it.key().toStdString()] = it.value().toString().toStdString();
+    const QJsonObject ov = o["overrides"].toObject();
+    for (auto it = ov.begin(); it != ov.end(); ++it) {
+        const QJsonObject x = it.value().toObject();
+        ItemOverride io;
+        io.dx = x["dx"].toDouble(); io.dy = x["dy"].toDouble(); io.hidden = x["hidden"].toBool(false);
+        io.hasText = x.contains("text"); io.text = ss(x["text"]);
+        d.overrides[it.key().toStdString()] = io;
+    }
+    return d;
+}
+
 QString checksum(QJsonObject root) {
     root.remove("integrity");
     const QByteArray data = QJsonDocument(root).toJson(QJsonDocument::Compact);
@@ -145,6 +237,12 @@ QJsonObject projectToJson(const Project& p) {
                                  {"openings", ops}, {"columns", cols}});
     }
     root["rooms"] = rooms;
+    if (!p.drawings.empty()) {
+        QJsonArray dr;
+        for (const auto& d : p.drawings) dr.append(sheetToJson(d));
+        root["drawings"] = dr;
+    }
+    root["drawingStyle"] = drawingStyleToJson(p.drawingStyle);
     root["render"] = QJsonObject{{"quality", p.render.quality}, {"exposure", p.render.exposure},
                                  {"shadows", p.render.shadows}, {"width", p.render.outWidth}, {"height", p.render.outHeight}};
 
@@ -319,6 +417,8 @@ bool projectFromJson(QJsonObject root, Project& out, Diagnostics& diag) {
         }
         p.rooms.push_back(rm);
     }
+    for (const auto& v : root["drawings"].toArray()) p.drawings.push_back(sheetFromJson(v.toObject()));
+    p.drawingStyle = drawingStyleFromJson(root["drawingStyle"].toObject());
     const QJsonObject r = root["render"].toObject();
     p.render.quality = r["quality"].toInt(1); p.render.exposure = r["exposure"].toDouble(0);
     p.render.shadows = r["shadows"].toBool(true); p.render.outWidth = r["width"].toInt(1920); p.render.outHeight = r["height"].toInt(1080);
@@ -352,6 +452,11 @@ void validateProject(const Project& p, Diagnostics& diag) {
         if (r.points.size() < 3) diag.add(Severity::Error, "file.room", "Помещение «" + r.name + "»: в контуре меньше 3 точек", r.id);
         for (const auto& o : r.openings) uniq(o.id, "Проём помещения «" + r.name + "»");
         for (const auto& c : r.columns) uniq(c.id, "Колонна помещения «" + r.name + "»");
+    }
+    for (const auto& d : p.drawings) {
+        uniq(d.id, "Лист чертежа «" + d.name + "»");
+        if (d.content != SheetContent::Blank && !p.assembly(d.assemblyId))
+            diag.add(Severity::Warning, "file.drawing", "Лист «" + d.name + "»: изделие удалено — лист будет пустым", d.id);
     }
 }
 

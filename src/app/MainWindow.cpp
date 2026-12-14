@@ -1,5 +1,6 @@
 #include "MainWindow.h"
 #include "app/DrawingDialog.h"
+#include "app/DrawingEditor.h"
 
 #include <QAction>
 #include <QActionGroup>
@@ -160,6 +161,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             }
             QString asmId = selected_;
             if (const Part* part = ctl_->findPart(id)) asmId = Q(part->assemblyId);
+            if (ctl_->project().assembly(asmId.toStdString()))
+                m.addAction("Сборочный чертёж", this, [this, asmId] { showAssemblyDrawing(asmId); })->setShortcut(QKeySequence("Ctrl+Shift+P"));
             m.addAction("Скрыть изделие", this, [this, asmId] { ctl_->setVisible(asmId.toStdString(), false); });
             m.addAction("Удалить изделие", this, [this, asmId] { ctl_->removeObject(asmId.toStdString()); });
         }
@@ -520,6 +523,8 @@ void MainWindow::buildActions() {
     act(hw, "Ведомость фурнитуры (CSV)…", QKeySequence(), [this] { exportHardware(); });
     QMenu* drw = menuBar()->addMenu("&Чертежи");
     act(drw, "Чертёж выбранной детали…", QKeySequence("Ctrl+P"), [this] { showPartDrawing(selected_); });
+    act(drw, "Сборочный чертёж изделия…", QKeySequence("Ctrl+Shift+P"), [this] { showAssemblyDrawing(selected_); });
+    act(drw, "Все чертежи проекта…", QKeySequence(), [this] { showAssemblyDrawing(QString()); });
     drw->addSeparator();
     act(drw, "Спецификация деталей (CSV)…", QKeySequence("Ctrl+E"), [this] { exportSpecification(); });
 
@@ -1281,6 +1286,21 @@ void MainWindow::selectId(const QString& id, bool fromView) {
                 break;
             }
         updating_ = false;
+    }
+}
+
+// Сборочный чертёж: окно чертежей; для выбранного изделия (или изделия выбранной детали) — его листы
+void MainWindow::showAssemblyDrawing(const QString& id) {
+    if (!drawingEditor_) drawingEditor_ = new DrawingEditor(ctl_, this);
+    drawingEditor_->setWindowFlag(Qt::Window, true);
+    QString asmId = id;
+    if (const Part* p = id.isEmpty() ? nullptr : ctl_->findPart(id.toStdString())) asmId = Q(p->assemblyId);
+    if (asmId.isEmpty() && ctl_->project().assemblies.size() == 1 && ctl_->project().drawings.empty())
+        asmId = Q(ctl_->project().assemblies.front().id);
+    if (!asmId.isEmpty() && ctl_->project().assembly(asmId.toStdString())) drawingEditor_->openSheetsFor(asmId);
+    else {
+        drawingEditor_->show();
+        drawingEditor_->raise();
     }
 }
 

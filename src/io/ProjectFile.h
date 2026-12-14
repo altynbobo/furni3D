@@ -16,6 +16,9 @@ constexpr const char* kFormatName = "Furni3D project";
 constexpr const char* kFileSuffix = "furni3d";
 
 QJsonObject projectToJson(const Project& p);
+// Изделие отдельно (для шаблонов): тот же формат, что внутри проекта
+QJsonObject assemblyToJson(const Assembly& a);
+Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag);
 // Чтение с миграцией; diag получает предупреждения о миграции и целостности.
 bool projectFromJson(QJsonObject root, Project& out, Diagnostics& diag);
 

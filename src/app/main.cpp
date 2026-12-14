@@ -1,5 +1,7 @@
 #include <QApplication>
 #include <QIcon>
+#include <QLibraryInfo>
+#include <QTranslator>
 #include <QLocale>
 #include <QSettings>
 #include <QSurfaceFormat>
@@ -11,6 +13,11 @@ int main(int argc, char** argv) {
     QApplication::setHighDpiScaleFactorRoundingPolicy(Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
     QApplication app(argc, argv);
     QLocale::setDefault(QLocale(QLocale::Russian, QLocale::Russia));  // десятичная запятая в полях ввода
+    // Русские подписи стандартных кнопок и окон Qt (Да/Нет, Сохранить/Отмена, выбор файла)
+    static QTranslator qtTr;
+    if (qtTr.load(QLocale(QLocale::Russian), "qtbase", "_", QCoreApplication::applicationDirPath() + "/translations") ||
+        qtTr.load(QLocale(QLocale::Russian), "qtbase", "_", QLibraryInfo::path(QLibraryInfo::TranslationsPath)))
+        app.installTranslator(&qtTr);
     QApplication::setOrganizationName("Furni3D");
     QApplication::setApplicationName("Furni3D");
     QApplication::setApplicationVersion("0.1.0");

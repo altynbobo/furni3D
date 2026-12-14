@@ -92,7 +92,7 @@ jobs:
           Copy-Item build/Release/Furni3D.exe dist/
           Copy-Item build/vcpkg_installed/x64-windows-rel/bin/*.dll dist/
           Copy-Item build/Release/*.dll dist/ -ErrorAction SilentlyContinue
-          windeployqt --release --no-translations --compiler-runtime dist/Furni3D.exe
+          windeployqt --release --translations ru --compiler-runtime dist/Furni3D.exe
           Copy-Item README.md dist/
           Copy-Item docs -Recurse dist/docs
 

@@ -22,6 +22,10 @@ namespace f3d {
 
 class SceneController;
 
+// Все листы в один PDF (каждая страница своего формата); pages — сколько листов вышло
+QByteArray drawingsPdf(const Project& prj, const std::vector<GeneratedAssembly>& gen, const std::vector<DrawingSheetDef>& defs,
+                       int* pages = nullptr);
+
 // Холст листа: просмотр, выделение элементов, перетаскивание, скрытие, правка текста
 class SheetCanvas : public QWidget {
     Q_OBJECT

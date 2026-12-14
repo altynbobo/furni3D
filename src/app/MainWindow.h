@@ -60,6 +60,10 @@ private:
     void showPartDrawing(const QString& id);
     void showAssemblyDrawing(const QString& id);
     void updateModelDims();
+    void saveAsTemplate(const QString& asmId);
+    void templateLibrary();
+    void exportArchive();
+    void openArchive();
     class DrawingEditor* drawingEditor_ = nullptr;
     void exportHardware();
     void exportImage();

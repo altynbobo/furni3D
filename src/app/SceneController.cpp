@@ -604,6 +604,18 @@ bool SceneController::restorePart(const Id& asmId, const std::string& roleKey) {
     return true;
 }
 
+Id SceneController::insertTemplate(const AssemblyTemplate& t, std::vector<std::string>* notes) {
+    double x = 0;
+    bool any = false;
+    for (const auto& a : prj_.assemblies) {
+        Box3 b;
+        if (worldBox(a.id, b)) { x = any ? std::max(x, b.hi[0]) : b.hi[0]; any = true; }
+    }
+    const Id id = f3d::insertTemplate(prj_, t, any ? x + 50 : 0, 0, notes);
+    commit("Вставлен шаблон «" + t.name + "»", true);
+    return id;
+}
+
 Id SceneController::addCustomPart(const Id& asmId, const CustomPart& c0) {
     Assembly* a = prj_.assembly(asmId);
     if (!a || lockedMsg(this, a->locked, a->name)) return {};

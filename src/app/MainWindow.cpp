@@ -3,6 +3,15 @@
 #include <Bnd_Box.hxx>
 #include "app/DrawingDialog.h"
 #include "app/DrawingEditor.h"
+#include <set>
+#include <QListWidget>
+#include <QPushButton>
+#include <QHBoxLayout>
+#include <QVBoxLayout>
+#include <QUrl>
+#include <QDesktopServices>
+#include "io/Templates.h"
+#include "io/Archive.h"
 
 #include <QAction>
 #include <QActionGroup>
@@ -163,6 +172,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             }
             QString asmId = selected_;
             if (const Part* part = ctl_->findPart(id)) asmId = Q(part->assemblyId);
+            if (ctl_->project().assembly(asmId.toStdString()))
+                m.addAction("Сохранить как шаблон…", this, [this, asmId] { saveAsTemplate(asmId); });
             if (ctl_->project().assembly(asmId.toStdString()))
                 m.addAction("Сборочный чертёж", this, [this, asmId] { showAssemblyDrawing(asmId); })->setShortcut(QKeySequence("Ctrl+Shift+P"));
             m.addAction("Скрыть изделие", this, [this, asmId] { ctl_->setVisible(asmId.toStdString(), false); });
@@ -403,6 +414,9 @@ void MainWindow::buildActions() {
     aSave->setIcon(icon("save"));
     act(file, "Сохранить как…", QKeySequence::SaveAs, [this] { saveProjectAs(); });
     file->addSeparator();
+    act(file, "Архив проекта (.zip)…", QKeySequence(), [this] { exportArchive(); });
+    act(file, "Открыть архив проекта…", QKeySequence(), [this] { openArchive(); });
+    file->addSeparator();
     QAction* aImport = act(file, "Импорт геометрии (STEP, IGES, STL, OBJ, glTF)…", QKeySequence("Ctrl+I"), [this] { importGeometry(); },
         "Импорт справочной геометрии: техника, мойка, интерьер");
     file->addSeparator();
@@ -537,6 +551,30 @@ void MainWindow::buildActions() {
     act(drw, "Все чертежи проекта…", QKeySequence(), [this] { showAssemblyDrawing(QString()); });
     drw->addSeparator();
     act(drw, "Спецификация деталей (CSV)…", QKeySequence("Ctrl+E"), [this] { exportSpecification(); });
+
+    // Шаблоны изделий
+    QMenu* tpl = menuBar()->addMenu("Ш&аблоны");
+    act(tpl, "Вставить из библиотеки…", QKeySequence("Ctrl+T"), [this] { templateLibrary(); });
+    act(tpl, "Сохранить изделие как шаблон…", QKeySequence("Ctrl+Alt+T"), [this] {
+        QString id = selected_;
+        if (const Part* p = ctl_->findPart(id.toStdString())) id = Q(p->assemblyId);
+        if (!ctl_->project().assembly(id.toStdString()) && ctl_->project().assemblies.size() == 1) id = Q(ctl_->project().assemblies[0].id);
+        saveAsTemplate(id);
+    });
+    tpl->addSeparator();
+    act(tpl, "Папка шаблонов…", QKeySequence(), [this] {
+        const QString cur = QSettings().value("templates/dir", defaultTemplatesDir()).toString();
+        const QString d = QFileDialog::getExistingDirectory(this, "Папка шаблонов (например, общая сетевая папка цеха)", cur);
+        if (!d.isEmpty()) {
+            QSettings().setValue("templates/dir", d);
+            statusBar()->showMessage("Папка шаблонов: " + d, 6000);
+        }
+    });
+    act(tpl, "Открыть папку шаблонов", QKeySequence(), [this] {
+        const QString d = QSettings().value("templates/dir", defaultTemplatesDir()).toString();
+        QDir().mkpath(d);
+        QDesktopServices::openUrl(QUrl::fromLocalFile(d));
+    });
 
     // Рендер
     QMenu* rnd = menuBar()->addMenu("&Рендер");
@@ -1345,6 +1383,229 @@ void MainWindow::selectId(const QString& id, bool fromView) {
             }
         updating_ = false;
     }
+}
+
+// ---------- шаблоны ----------
+
+static QString templatesDir() { return QSettings().value("templates/dir", defaultTemplatesDir()).toString(); }
+
+void MainWindow::saveAsTemplate(const QString& asmId) {
+    const Assembly* a = ctl_->project().assembly(asmId.toStdString());
+    if (!a) {
+        statusBar()->showMessage("Выберите изделие, чтобы сохранить его как шаблон", 6000);
+        return;
+    }
+    QDialog dlg(this);
+    dlg.setWindowTitle("Сохранить как шаблон");
+    auto* f = new QFormLayout(&dlg);
+    auto* name = new QLineEdit(Q(a->name));
+    auto* desc = new QLineEdit;
+    desc->setPlaceholderText("например: с антресолью, под ТВ");
+    f->addRow("Название:", name);
+    f->addRow("Описание:", desc);
+    auto* where = new QLabel("Папка: " + templatesDir());
+    where->setWordWrap(true);
+    where->setStyleSheet("color: gray");
+    f->addRow(where);
+    auto* note = new QLabel("В шаблон войдут параметры, материалы, кромка, ручные правки деталей и свои детали.");
+    note->setWordWrap(true);
+    note->setStyleSheet("color: gray");
+    f->addRow(note);
+    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    f->addRow(bb);
+    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted) return;
+    const QString n = name->text().trimmed().isEmpty() ? Q(a->name) : name->text().trimmed();
+    QString file = n;
+    for (QChar& c : file) if (!(c.isLetterOrNumber() || c == ' ' || c == '-' || c == '_' || c == '.')) c = ' ';
+    const QString path = templatesDir() + "/" + file.simplified() + "." + kTemplateSuffix;
+    if (QFileInfo::exists(path) &&
+        QMessageBox::question(this, "Шаблон", "Шаблон «" + n + "» уже есть. Заменить?") != QMessageBox::Yes)
+        return;
+    QString err;
+    if (!saveTemplateFile(path, templateToJson(ctl_->project(), *a, n.toStdString(), desc->text().trimmed().toStdString()), &err)) {
+        QMessageBox::critical(this, "Шаблон", "Не удалось сохранить шаблон:\n" + err);
+        return;
+    }
+    statusBar()->showMessage("Шаблон сохранён: " + path, 8000);
+}
+
+void MainWindow::templateLibrary() {
+    QDialog dlg(this);
+    dlg.setWindowTitle("Библиотека шаблонов");
+    dlg.resize(620, 460);
+    auto* lay = new QVBoxLayout(&dlg);
+    auto* where = new QLabel;
+    where->setWordWrap(true);
+    where->setStyleSheet("color: gray");
+    lay->addWidget(where);
+    auto* list = new QListWidget;
+    lay->addWidget(list, 1);
+    auto* row = new QHBoxLayout;
+    auto* bIns = new QPushButton("Вставить в проект");
+    auto* bDel = new QPushButton("Удалить шаблон");
+    auto* bDir = new QPushButton("Открыть папку");
+    auto* bClose = new QPushButton("Закрыть");
+    row->addWidget(bIns);
+    row->addWidget(bDel);
+    row->addWidget(bDir);
+    row->addStretch(1);
+    row->addWidget(bClose);
+    lay->addLayout(row);
+    auto fill = [list, where] {
+        list->clear();
+        const QString dir = templatesDir();
+        where->setText("Папка шаблонов: " + dir + "  (сменить — меню «Шаблоны → Папка шаблонов…»)");
+        for (const auto& t : listTemplates(dir)) {
+            auto* it = new QListWidgetItem(QString("%1   ·   %2 × %3 × %4 мм%5")
+                                               .arg(Q(t.name)).arg(t.W).arg(t.H).arg(t.D)
+                                               .arg(t.description.empty() ? QString() : "   ·   " + Q(t.description)));
+            it->setData(Qt::UserRole, t.path);
+            it->setToolTip(t.path + "\nизменён " + t.modified.toString("dd.MM.yyyy hh:mm"));
+            list->addItem(it);
+        }
+        if (list->count() == 0) {
+            auto* it = new QListWidgetItem("Шаблонов пока нет. Сохраните изделие: правой кнопкой по шкафу → «Сохранить как шаблон…»");
+            it->setFlags(Qt::NoItemFlags);
+            list->addItem(it);
+        }
+    };
+    fill();
+    auto insert = [this, list, &dlg] {
+        auto* it = list->currentItem();
+        if (!it || it->data(Qt::UserRole).toString().isEmpty()) return;
+        QFile f(it->data(Qt::UserRole).toString());
+        AssemblyTemplate t;
+        Diagnostics d;
+        if (!f.open(QIODevice::ReadOnly) || !templateFromJson(f.readAll(), t, d)) {
+            QMessageBox::critical(this, "Шаблон", "Не удалось прочитать шаблон.");
+            return;
+        }
+        std::vector<std::string> notes;
+        const Id id = ctl_->insertTemplate(t, &notes);
+        for (const auto& n : notes) statusBar()->showMessage(Q(n), 8000);
+        selectId(Q(id), true);
+        view_->selectObject(id);
+        dlg.accept();
+    };
+    connect(bIns, &QPushButton::clicked, &dlg, insert);
+    connect(list, &QListWidget::itemDoubleClicked, &dlg, insert);
+    connect(bDel, &QPushButton::clicked, &dlg, [this, list, fill] {
+        auto* it = list->currentItem();
+        if (!it || it->data(Qt::UserRole).toString().isEmpty()) return;
+        if (QMessageBox::question(this, "Удалить шаблон", "Удалить файл шаблона?\n" + it->data(Qt::UserRole).toString()) != QMessageBox::Yes) return;
+        QFile::remove(it->data(Qt::UserRole).toString());
+        fill();
+    });
+    connect(bDir, &QPushButton::clicked, &dlg, [] {
+        QDir().mkpath(templatesDir());
+        QDesktopServices::openUrl(QUrl::fromLocalFile(templatesDir()));
+    });
+    connect(bClose, &QPushButton::clicked, &dlg, &QDialog::reject);
+    dlg.exec();
+}
+
+// ---------- архив проекта ----------
+
+void MainWindow::exportArchive() {
+    const Project& prj = ctl_->project();
+    QString base = Q(prj.info.name);
+    for (QChar& c : base) if (!(c.isLetterOrNumber() || c == ' ' || c == '-' || c == '_')) c = ' ';
+    base = base.simplified();
+    if (base.isEmpty()) base = "Проект";
+    const QString dir = ctl_->filePath().isEmpty() ? QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation)
+                                                   : QFileInfo(ctl_->filePath()).absolutePath();
+    const QString fn = QFileDialog::getSaveFileName(this, "Архив проекта", dir + "/" + base + " " + QDate::currentDate().toString("yyyy-MM-dd") + ".zip",
+                                                    "Архив ZIP (*.zip)");
+    if (fn.isEmpty()) return;
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    ZipWriter z;
+    QStringList contents;
+    z.add(base + ".furni3d", serializeProject(prj), false);  // без сжатия — Furni3D откроет прямо из архива
+    contents << base + ".furni3d — проект (открывается в Furni3D: «Файл → Открыть архив проекта»)";
+    const QByteArray bom("\xEF\xBB\xBF");  // UTF-8 с BOM — Excel откроет кириллицу правильно
+    z.add("Спецификация деталей.csv", bom + specificationCsv(prj, ctl_->generated()).toUtf8());
+    z.add("Фурнитура.csv", bom + hardwareCsv(prj, ctl_->generated()).toUtf8());
+    contents << "Спецификация деталей.csv, Фурнитура.csv — таблицы для Excel";
+    // чертежи: листы проекта, а если их нет — сборочный чертёж каждого изделия
+    std::vector<DrawingSheetDef> defs = prj.drawings;
+    if (defs.empty())
+        for (const auto& a : prj.assemblies) {
+            auto s = makeAssemblySheets(a.id, a.name);
+            defs.insert(defs.end(), s.begin(), s.end());
+        }
+    int pages = 0;
+    const QByteArray pdf = drawingsPdf(prj, ctl_->generated(), defs, &pages);
+    if (pages > 0) {
+        z.add("Чертежи.pdf", pdf);
+        contents << QString("Чертежи.pdf — листов: %1").arg(pages);
+    }
+    // исходные файлы импортированных моделей (если доступны на этом компьютере)
+    int models = 0;
+    std::set<QString> used;
+    for (const auto& o : prj.imported) {
+        const QFileInfo fi(Q(o.sourceFile));
+        if (o.sourceFile.empty() || !fi.exists() || used.count(fi.absoluteFilePath())) continue;
+        QFile f(fi.absoluteFilePath());
+        if (!f.open(QIODevice::ReadOnly)) continue;
+        used.insert(fi.absoluteFilePath());
+        z.add("Модели/" + fi.fileName(), f.readAll());
+        ++models;
+    }
+    if (models) contents << QString("Модели/ — исходные файлы импортированных моделей: %1").arg(models);
+    else if (!prj.imported.empty()) contents << "Импортированные модели встроены в файл проекта";
+    QString txt = "Архив проекта Furni3D\n" + Q(prj.info.name) + "\nСоздан " + QDateTime::currentDateTime().toString("dd.MM.yyyy hh:mm") +
+                  "\n\nСостав:\n";
+    for (const auto& c : contents) txt += " • " + c + "\n";
+    txt += QString("\nИзделий: %1\n").arg(prj.assemblies.size());
+    z.add("Состав архива.txt", bom + txt.toUtf8());
+    QFile f(fn);
+    const bool ok = f.open(QIODevice::WriteOnly) && f.write(z.finish()) > 0;
+    f.close();
+    QApplication::restoreOverrideCursor();
+    if (!ok) {
+        QMessageBox::critical(this, "Архив", "Не удалось записать архив:\n" + fn);
+        return;
+    }
+    statusBar()->showMessage(QString("Архив сохранён (%1 файлов): %2").arg(z.count()).arg(fn), 10000);
+}
+
+void MainWindow::openArchive() {
+    if (!maybeSave()) return;
+    const QString fn = QFileDialog::getOpenFileName(this, "Открыть архив проекта", QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation),
+                                                    "Архив ZIP (*.zip)");
+    if (fn.isEmpty()) return;
+    QFile f(fn);
+    if (!f.open(QIODevice::ReadOnly)) {
+        QMessageBox::critical(this, "Архив", f.errorString());
+        return;
+    }
+    std::vector<ZipEntry> entries;
+    QString err;
+    if (!readZip(f.readAll(), entries, &err)) {
+        QMessageBox::critical(this, "Архив", "Не удалось прочитать архив: " + err);
+        return;
+    }
+    const ZipEntry* proj = nullptr;
+    for (const auto& e : entries)
+        if (e.name.endsWith(".furni3d") && e.stored && !e.name.contains('/')) proj = &e;
+    if (!proj) {
+        QMessageBox::warning(this, "Архив", "В архиве нет файла проекта Furni3D.");
+        return;
+    }
+    // проект распаковывается рядом с архивом и открывается
+    const QFileInfo fi(fn);
+    QString out = fi.absolutePath() + "/" + QFileInfo(proj->name).completeBaseName() + " (из архива).furni3d";
+    for (int k = 2; QFileInfo::exists(out); ++k)
+        out = fi.absolutePath() + "/" + QFileInfo(proj->name).completeBaseName() + QString(" (из архива %1).furni3d").arg(k);
+    QFile o(out);
+    if (!o.open(QIODevice::WriteOnly) || o.write(proj->data) != proj->data.size()) {
+        QMessageBox::critical(this, "Архив", "Не удалось распаковать проект:\n" + out);
+        return;
+    }
+    o.close();
+    if (openFile(out)) statusBar()->showMessage("Проект распакован из архива: " + out, 10000);
 }
 
 // Закреплённые размеры: концы привязаны к деталям (доли их габарита в мире) — пересчёт после каждого изменения

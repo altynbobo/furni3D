@@ -14,6 +14,7 @@
 #include "furniture/Checks.h"
 #include "geom/ShapeBuilder.h"
 #include "io/ProjectFile.h"
+#include "io/Templates.h"
 
 namespace f3d {
 
@@ -70,6 +71,8 @@ public:
     bool removePart(const Id& partId);
     bool restorePart(const Id& asmId, const std::string& roleKey);
     Id addCustomPart(const Id& asmId, const CustomPart& c);
+    // Вставить шаблон изделия правее всех изделий (зазор 50 мм); notes — что сделано с материалами и правилами
+    Id insertTemplate(const AssemblyTemplate& t, std::vector<std::string>* notes = nullptr);
     bool setCustomPart(const Id& asmId, const CustomPart& c, const std::string& label);
     // Ручные размеры в модели
     Id addModelDim(const ModelDim& d);

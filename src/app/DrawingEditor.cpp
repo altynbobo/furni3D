@@ -4,6 +4,7 @@
 #include "app/SceneController.h"
 
 #include <QAction>
+#include <QBuffer>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QContextMenuEvent>
@@ -46,6 +47,43 @@
 namespace f3d {
 
 static QString Q(const std::string& s) { return QString::fromStdString(s); }
+
+QByteArray drawingsPdf(const Project& prj, const std::vector<GeneratedAssembly>& gen, const std::vector<DrawingSheetDef>& defs, int* pages) {
+    QByteArray bytes;
+    if (pages) *pages = 0;
+    if (defs.empty()) return bytes;
+    const std::string date = QDate::currentDate().toString("dd.MM.yyyy").toStdString();
+    std::vector<BuiltSheet> sheets;
+    for (int i = 0; i < int(defs.size()); ++i) {
+        SheetContext c;
+        c.date = date;
+        int n = 0;
+        for (int j = 0; j < int(defs.size()); ++j)
+            if (defs[size_t(j)].assemblyId == defs[size_t(i)].assemblyId) { ++n; if (j == i) c.sheetNo = n; }
+        c.sheetCount = n;
+        sheets.push_back(buildDrawingSheet(prj, gen, defs[size_t(i)], c));
+    }
+    QBuffer buf(&bytes);
+    buf.open(QIODevice::WriteOnly);
+    QPdfWriter w(&buf);
+    w.setResolution(600);
+    w.setCreator("Furni3D");
+    auto layout = [](const Sheet& s) {
+        const QPageSize ps(QSizeF(std::min(s.width, s.height), std::max(s.width, s.height)), QPageSize::Millimeter);
+        return QPageLayout(ps, s.width > s.height ? QPageLayout::Landscape : QPageLayout::Portrait, QMarginsF(0, 0, 0, 0));
+    };
+    w.setPageLayout(layout(sheets[0].sheet));
+    {
+        QPainter p(&w);
+        for (size_t i = 0; i < sheets.size(); ++i) {
+            if (i > 0) { w.setPageLayout(layout(sheets[i].sheet)); w.newPage(); }
+            paintSheet(p, sheets[i].sheet, QRectF(0, 0, w.width(), w.height()));
+        }
+    }
+    buf.close();
+    if (pages) *pages = int(sheets.size());
+    return bytes;
+}
 
 // ================= холст =================
 

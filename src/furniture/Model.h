@@ -66,6 +66,36 @@ struct Placement {
 
 enum class AssemblyType { Cabinet };
 
+// Ориентация плиты (как в Базисе): горизонтальная, фронтальная, вертикальная.
+// Локальные оси детали: u — длина, v — ширина, w — толщина.
+enum class PanelOrient { Horizontal, Frontal, Vertical };
+
+// Ручная правка детали поверх правил (ключ — roleKey детали). Размер и положение хранятся
+// как отклонения от правила, поэтому правка переживает пересчёт изделия. base* — значения
+// правила на момент правки: если правило их изменило, выдаётся предупреждение (не молча).
+struct PartEdit {
+    double dLength = 0, dWidth = 0;
+    double dx = 0, dy = 0, dz = 0;      // в координатах изделия
+    Id materialId;                      // пусто — по правилу
+    bool edgesSet = false;
+    std::array<Id, 4> edges;
+    bool removed = false;
+    double baseLength = 0, baseWidth = 0, baseX = 0, baseY = 0, baseZ = 0;
+    bool hasGeometry() const { return dLength != 0 || dWidth != 0 || dx != 0 || dy != 0 || dz != 0; }
+    bool empty() const { return !hasGeometry() && materialId.empty() && !edgesSet && !removed; }
+};
+
+// Своя деталь, добавленная вручную в изделие
+struct CustomPart {
+    Id id;
+    std::string name = "Деталь";
+    PanelOrient orient = PanelOrient::Horizontal;
+    double x0 = 0, y0 = 0, z0 = 0;      // мин. угол в координатах изделия
+    double length = 500, width = 300;
+    Id materialId;                      // пусто — материал корпуса
+    std::array<Id, 4> edges;
+};
+
 struct Assembly {
     Id id;
     std::string name;
@@ -77,6 +107,8 @@ struct Assembly {
     bool visible = true;
     bool locked = false;
     bool mirrored = false;  // зеркальное исполнение (отражение по ширине): петли, ящики, присадка — с другой стороны
+    std::map<std::string, PartEdit> partEdits;  // ручные правки деталей (по roleKey)
+    std::vector<CustomPart> customParts;        // свои детали
 };
 
 struct ImportedObject {     // справочная геометрия: техника, мойка, интерьер
@@ -162,6 +194,19 @@ struct ProjectInfo {
     std::string units = "mm";
 };
 
+// Ручной размер в модели (линейка → «закрепить»). Каждый конец привязан к детали — точка задана
+// долями её габарита (0…1 по X, Y, Z изделия), поэтому размер следует за деталью; без детали — точка в мире.
+struct DimAnchor {
+    Id partId;                       // пусто — точка в мире
+    double fx = 0, fy = 0, fz = 0;   // доли габарита детали
+    double x = 0, y = 0, z = 0;      // мировые координаты (если partId пусто)
+};
+struct ModelDim {
+    Id id;
+    DimAnchor a, b;
+    int axis = -1;                   // −1 — расстояние по прямой; 0/1/2 — только по X/Y/Z
+};
+
 struct Project {
     ProjectInfo info;
     std::vector<Material> materials;
@@ -173,6 +218,7 @@ struct Project {
     std::vector<GuideLine> guides;
     std::vector<Room> rooms;
     RenderSettings render;
+    std::vector<ModelDim> dims;              // ручные размеры в модели
     std::vector<DrawingSheetDef> drawings;   // листы чертежей проекта
     DrawingStyle drawingStyle = defaultDrawingStyle();
 
@@ -191,9 +237,6 @@ Assembly makeDefaultCabinet(const Project& prj, const std::string& name = "Шк�
 
 // ---------- производная модель ----------
 
-// Ориентация плиты (как в Базисе): горизонтальная, фронтальная, вертикальная.
-// Локальные оси детали: u — длина, v — ширина, w — толщина.
-enum class PanelOrient { Horizontal, Frontal, Vertical };
 const char* orientName(PanelOrient o);
 
 // Грани детали: A — лицевая пласть (w = T), B — тыльная (w = 0), торцы по u/v.
@@ -236,6 +279,10 @@ struct Part {
     // Кромка по торцам: UMin, UMax, VMin, VMax (пустой ID — без кромки)
     std::array<Id, 4> edges;
     std::vector<Operation> ops;
+    bool edited = false;   // есть ручная правка
+    bool custom = false;   // своя деталь (добавлена вручную)
+    // значения по правилу (до ручной правки) — для «вернуть к правилу» и показа отклонений
+    double ruleLength = 0, ruleWidth = 0, ruleX = 0, ruleY = 0, ruleZ = 0;
 
     // Габарит в координатах сборки (dx, dy, dz)
     std::array<double, 3> extent() const;

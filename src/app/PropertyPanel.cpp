@@ -5,6 +5,9 @@
 #include <QSpinBox>
 #include <functional>
 #include <algorithm>
+#include <QGridLayout>
+#include <array>
+#include <cmath>
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
@@ -462,6 +465,90 @@ void PropertyPanel::buildAssembly(const Assembly& a) {
     al->addStretch(1);
     lay_->addWidget(actSec);
 
+    // Ручные правки деталей: сводка, удалённые детали, свои детали
+    {
+        int edited = 0;
+        std::vector<std::string> removedKeys;
+        for (const auto& [k, e] : a.partEdits) {
+            if (e.removed) removedKeys.push_back(k);
+            else if (!e.empty()) ++edited;
+        }
+        auto* es = new Section(QString("Ручные правки деталей (%1)").arg(edited + int(removedKeys.size()) + int(a.customParts.size())),
+                               edited + removedKeys.size() + a.customParts.size() > 0);
+        auto* el = new QVBoxLayout(es->body());
+        el->setContentsMargins(4, 0, 4, 0);
+        auto* info = new QLabel(QString("Изменено деталей: %1 · удалено: %2 · своих: %3\n"
+                                        "Двойной щелчок по детали в 3D — выбрать её и править в свойствах или тянуть мышью.")
+                                    .arg(edited).arg(removedKeys.size()).arg(a.customParts.size()));
+        info->setWordWrap(true);
+        info->setStyleSheet("color: gray");
+        el->addWidget(info);
+        for (const auto& k : removedKeys) {
+            auto* row = new QWidget;
+            auto* rl = new QHBoxLayout(row);
+            rl->setContentsMargins(0, 0, 0, 0);
+            rl->addWidget(new QLabel("Удалена: " + Q(k)), 1);
+            auto* rb = new QPushButton("Вернуть");
+            rb->setEnabled(!a.locked);
+            connect(rb, &QPushButton::clicked, this, [this, id, k] { QTimer::singleShot(0, this, [this, id, k] { ctl_->restorePart(id, k); }); });
+            rl->addWidget(rb);
+            el->addWidget(row);
+        }
+        auto* add = new QPushButton("+ Своя деталь…");
+        add->setEnabled(!a.locked);
+        connect(add, &QPushButton::clicked, this, [this, id] {
+            const Assembly* as = ctl_->project().assembly(id);
+            if (!as) return;
+            QDialog dlg(this);
+            dlg.setWindowTitle("Своя деталь");
+            auto* f = new QFormLayout(&dlg);
+            auto* name = new QLineEdit("Деталь");
+            f->addRow("Название:", name);
+            auto* orient = new QComboBox;
+            orient->addItems({"Горизонтальная (полка)", "Фронтальная (как задняя стенка)", "Вертикальная (как боковина)"});
+            f->addRow("Ориентация:", orient);
+            auto sp = [&](double v, const char* label) {
+                auto* sb = new QDoubleSpinBox;
+                sb->setRange(-100000, 100000); sb->setDecimals(1); sb->setSuffix(" мм"); sb->setValue(v);
+                f->addRow(label, sb);
+                return sb;
+            };
+            const double W = as->params.get("W"), H = as->params.get("H"), D = as->params.get("D");
+            auto* L = sp(std::max(100.0, W / 3), "Длина (u):");
+            auto* Wd = sp(std::max(100.0, D - 20), "Ширина (v):");
+            auto* X = sp(16, "X (от левого края изделия):");
+            auto* Y = sp(0, "Y (от переда):");
+            auto* Z = sp(H / 2, "Z (от пола):");
+            L->setMinimum(1);
+            Wd->setMinimum(1);
+            auto* mat = new QComboBox;
+            mat->addItem("Как корпус", QString());
+            for (const auto& m : ctl_->project().materials) mat->addItem(Q(m.name), Q(m.id));
+            f->addRow("Материал:", mat);
+            auto* hint = new QLabel("Горизонтальная: длина — по ширине шкафа, ширина — в глубину. Вертикальная: длина — в глубину, "
+                                    "ширина — по высоте. Фронтальная: длина — по ширине, ширина — по высоте.");
+            hint->setWordWrap(true);
+            hint->setStyleSheet("color: gray");
+            f->addRow(hint);
+            auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+            f->addRow(bb);
+            connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+            connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+            if (dlg.exec() != QDialog::Accepted) return;
+            CustomPart c;
+            c.name = name->text().trimmed().isEmpty() ? std::string("Деталь") : name->text().trimmed().toStdString();
+            c.orient = PanelOrient(orient->currentIndex());
+            c.length = L->value(); c.width = Wd->value(); c.x0 = X->value(); c.y0 = Y->value(); c.z0 = Z->value();
+            c.materialId = mat->currentData().toString().toStdString();
+            QTimer::singleShot(0, this, [this, id, c] {
+                const Id pid = ctl_->addCustomPart(id, c);
+                if (!pid.empty()) emit selectRequested(Q(pid));
+            });
+        });
+        el->addWidget(add);
+        lay_->addWidget(es);
+    }
+
     // Параметры с формулами
     auto* pbox = new Section("Формулы и правила", false);
     auto* pl = new QVBoxLayout(pbox->body());
@@ -577,30 +664,149 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
     const Project& prj = ctl_->project();
     const Assembly* a = prj.assembly(g.assemblyId);
     lay_->addWidget(title(Q(p.name), QString(roleName(p.role)) + " · " + (a ? Q(a->name) : QString()) + " · ID " + Q(p.id).left(8)));
+    const bool locked = a && a->locked;
+    // ---- отметка ручной правки ----
+    if (p.edited) {
+        QStringList dev;
+        if (p.custom) dev << "своя деталь (добавлена вручную)";
+        else {
+            auto d = [&](double v, const char* n) { if (std::fabs(v) > 0.05) dev << QString("%1 %2%3").arg(n, v > 0 ? "+" : "", mm(v)); };
+            d(p.length - p.ruleLength, "длина");
+            d(p.width - p.ruleWidth, "ширина");
+            d(p.x0 - p.ruleX, "X");
+            d(p.y0 - p.ruleY, "Y");
+            d(p.z0 - p.ruleZ, "Z");
+            if (auto it = a ? a->partEdits.find(p.roleKey) : decltype(a->partEdits.end()){}; a && it != a->partEdits.end()) {
+                if (!it->second.materialId.empty()) dev << "материал";
+                if (it->second.edgesSet) dev << "кромка";
+            }
+        }
+        auto* badge = new QLabel("✎ Изменена вручную: " + dev.join(", "));
+        badge->setWordWrap(true);
+        badge->setStyleSheet("color: #e0a040; font-weight: bold");
+        lay_->addWidget(badge);
+    }
+    bool conflict = false;
+    for (const auto& x : g.diag.items) conflict |= x.code == "edit.conflict" && x.objectId == p.id;
+
     auto* box = new Section("Деталь", true);
     auto* f = new QFormLayout(box->body());
     const Material* m = prj.material(p.materialId);
-    f->addRow("Материал:", new QLabel(m ? Q(m->name) : "— не назначен —"));
     f->addRow("Ориентация:", new QLabel(orientName(p.orient)));
-    f->addRow("Размер (Д×Ш×Т):", new QLabel(mm(p.length) + " × " + mm(p.width) + " × " + mm(p.thickness) + " мм"));
+    // размер и положение — правятся вручную поверх правил
+    auto spin = [&](double v) {
+        auto* sb = new QDoubleSpinBox;
+        sb->setRange(-100000, 100000);
+        sb->setDecimals(1);
+        sb->setSingleStep(1);
+        sb->setSuffix(" мм");
+        sb->setKeyboardTracking(false);
+        sb->setValue(v);
+        sb->setEnabled(!locked);
+        return sb;
+    };
+    auto* sL = spin(p.length);
+    auto* sW = spin(p.width);
+    sL->setMinimum(1);
+    sW->setMinimum(1);
+    f->addRow("Длина (u):", sL);
+    f->addRow("Ширина (v):", sW);
+    f->addRow("Толщина:", new QLabel(mm(p.thickness) + " мм — от материала"));
+    auto* sX = spin(p.x0);
+    auto* sY = spin(p.y0);
+    auto* sZ = spin(p.z0);
+    f->addRow("X в изделии:", sX);
+    f->addRow("Y в изделии:", sY);
+    f->addRow("Z в изделии:", sZ);
+    {
+        const QString pid = Q(p.id);
+        const double L0 = p.length, W0 = p.width, X0 = p.x0, Y0 = p.y0, Z0 = p.z0;
+        for (auto* sb : {sL, sW, sX, sY, sZ})
+            connect(sb, &QDoubleSpinBox::valueChanged, this, [=, this] {
+                const double L = sL->value(), W = sW->value(), X = sX->value(), Y = sY->value(), Z = sZ->value();
+                if (std::fabs(L - L0) < 0.05 && std::fabs(W - W0) < 0.05 && std::fabs(X - X0) < 0.05 && std::fabs(Y - Y0) < 0.05 && std::fabs(Z - Z0) < 0.05) return;
+                QTimer::singleShot(0, this, [=, this] { ctl_->setPartGeometry(pid.toStdString(), L, W, X, Y, Z); });
+            });
+    }
+    // материал
+    auto* matBox = new QComboBox;
+    for (const auto& mt : prj.materials) matBox->addItem(Q(mt.name) + " · " + mm(mt.thickness), Q(mt.id));
+    matBox->setCurrentIndex(matBox->findData(Q(p.materialId)));
+    matBox->setEnabled(!locked);
+    {
+        const QString pid = Q(p.id), cur = Q(p.materialId);
+        connect(matBox, &QComboBox::currentIndexChanged, this, [=, this] {
+            const QString mid = matBox->currentData().toString();
+            if (mid == cur) return;
+            QTimer::singleShot(0, this, [=, this] {
+                ctl_->editPart(pid.toStdString(), [&](PartEdit& e) { e.materialId = mid.toStdString(); },
+                               "«" + p.name + "»: материал вручную");
+            });
+        });
+    }
+    f->addRow("Материал:", matBox);
+    // кромка по четырём торцам
+    static const char* sideNames[4] = {"Торец U− (лев.)", "Торец U+ (прав.)", "Торец V− (ниж.)", "Торец V+ (верх.)"};
+    std::array<QComboBox*, 4> eb{};
+    for (int i = 0; i < 4; ++i) {
+        eb[size_t(i)] = new QComboBox;
+        eb[size_t(i)]->addItem("— нет —", QString());
+        for (const auto& e : prj.edges) eb[size_t(i)]->addItem(Q(e.name), Q(e.id));
+        eb[size_t(i)]->setCurrentIndex(std::max(0, eb[size_t(i)]->findData(Q(p.edges[size_t(i)]))));
+        eb[size_t(i)]->setEnabled(!locked);
+        f->addRow(QString(sideNames[i]) + ":", eb[size_t(i)]);
+    }
+    for (int i = 0; i < 4; ++i) {
+        const QString pid = Q(p.id);
+        connect(eb[size_t(i)], &QComboBox::currentIndexChanged, this, [=, this] {
+            std::array<Id, 4> e4;
+            for (int k = 0; k < 4; ++k) e4[size_t(k)] = eb[size_t(k)]->currentData().toString().toStdString();
+            if (e4 == p.edges) return;
+            QTimer::singleShot(0, this, [=, this] {
+                ctl_->editPart(pid.toStdString(), [&](PartEdit& e) { e.edgesSet = true; e.edges = e4; }, "«" + p.name + "»: кромка вручную");
+            });
+        });
+    }
     const CutSize cs = cutSize(prj, p);
     f->addRow("Заготовка:", new QLabel(mm(cs.length) + " × " + mm(cs.width) + " мм"));
-    QStringList edges;
-    static const char* sides[4] = {"U−", "U+", "V−", "V+"};
-    for (int i = 0; i < 4; ++i)
-        if (const EdgeBand* e = prj.edge(p.edges[i])) edges << QString(sides[i]) + ": " + Q(e->name);
-    auto* el = new QLabel(edges.isEmpty() ? "нет" : edges.join("\n"));
-    el->setWordWrap(true);
-    f->addRow("Кромка:", el);
-    f->addRow("Положение в изделии:", new QLabel(mm(p.x0) + "; " + mm(p.y0) + "; " + mm(p.z0)));
     f->addRow("Текстура:", new QLabel(m && m->hasGrain ? (QString(p.grainAlongLength ? "вдоль длины, " : "вдоль ширины, ") + ((p.grainAlongLength ? p.orient != PanelOrient::Vertical : p.orient != PanelOrient::Horizontal) ? (p.grainAlongLength ? "горизонтально" : "вертикально") : "в глубину")) : "без направления"));
+    // действия
     {
+        const QString pid = Q(p.id);
+        auto* row = new QWidget;
+        auto* rl = new QGridLayout(row);
+        rl->setContentsMargins(0, 4, 0, 0);
+        int col = 0, rr = 0;
+        auto add = [&](QPushButton* b) {
+            rl->addWidget(b, rr, col);
+            if (++col == 2) { col = 0; ++rr; }
+        };
+        if (p.edited && !p.custom) {
+            auto* b = new QPushButton("↺ Вернуть к правилу");
+            b->setToolTip("Убрать все ручные правки этой детали");
+            b->setEnabled(!locked);
+            connect(b, &QPushButton::clicked, this, [=, this] { QTimer::singleShot(0, this, [=, this] { ctl_->resetPart(pid.toStdString()); }); });
+            add(b);
+        }
+        if (conflict) {
+            auto* b = new QPushButton("✓ Принять пересчёт");
+            b->setToolTip("Правило изменило деталь после ручной правки. Принять: оставить правку и убрать предупреждение");
+            b->setEnabled(!locked);
+            connect(b, &QPushButton::clicked, this, [=, this] { QTimer::singleShot(0, this, [=, this] { ctl_->acceptRule(pid.toStdString()); }); });
+            add(b);
+        }
+        auto* del = new QPushButton("✕ Удалить деталь");
+        del->setEnabled(!locked);
+        del->setToolTip(p.custom ? "Удалить свою деталь" : "Деталь будет исключена из изделия (вернуть — в свойствах изделия)");
+        connect(del, &QPushButton::clicked, this, [=, this] { QTimer::singleShot(0, this, [=, this] { ctl_->removePart(pid.toStdString()); }); });
+        add(del);
         auto* b = new QPushButton("Чертёж детали (Ctrl+P)");
         b->setToolTip("Лист А4: виды пласти и торцов, размеры, отверстия с координатами, кромка; печать, PDF, DXF");
-        const QString pid = Q(p.id);
         connect(b, &QPushButton::clicked, this, [this, pid] { emit drawingRequested(pid); });
-        f->addRow(b);
+        add(b);
+        f->addRow(row);
     }
+    if (locked) f->addRow(new QLabel("Изделие заблокировано — правка недоступна"));
     lay_->addWidget(box);
 
     // фурнитура детали
@@ -646,7 +852,8 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
     const QString aid = Q(g.assemblyId);
     connect(goAsm, &QLabel::linkActivated, this, [this, aid] { emit selectRequested(aid); });
     lay_->addWidget(goAsm);
-    auto* note = new QLabel("Размеры детали задаются правилами изделия. Измените параметры шкафа или правила — деталь пересчитается.");
+    auto* note = new QLabel("Размеры детали задаются правилами изделия. Ручная правка хранится как отклонение от правила и "
+                            "сохраняется при пересчёте шкафа; если правило изменит деталь — будет предупреждение в журнале.");
     note->setWordWrap(true);
     note->setStyleSheet("color: gray");
     lay_->addWidget(note);

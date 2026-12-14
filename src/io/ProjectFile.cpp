@@ -193,10 +193,34 @@ QJsonObject projectToJson(const Project& p) {
         for (const auto& pr : a.params.all())
             params.append(QJsonObject{{"name", qs(pr.name)}, {"formula", qs(pr.formula)}, {"unit", qs(pr.unit)},
                                       {"label", qs(pr.label)}, {"min", pr.minValue}, {"max", pr.maxValue}});
-        asms.append(QJsonObject{{"id", qs(a.id)}, {"name", qs(a.name)}, {"type", "cabinet"},
-                                {"placement", placementToJson(a.placement)}, {"params", params},
-                                {"materialSlots", mapToJson(a.materialSlots)}, {"edgeSlots", mapToJson(a.edgeSlots)},
-                                {"visible", a.visible}, {"locked", a.locked}, {"mirrored", a.mirrored}});
+        QJsonObject ao{{"id", qs(a.id)}, {"name", qs(a.name)}, {"type", "cabinet"},
+                       {"placement", placementToJson(a.placement)}, {"params", params},
+                       {"materialSlots", mapToJson(a.materialSlots)}, {"edgeSlots", mapToJson(a.edgeSlots)},
+                       {"visible", a.visible}, {"locked", a.locked}, {"mirrored", a.mirrored}};
+        auto edgesJson = [](const std::array<Id, 4>& e) { return QJsonArray{qs(e[0]), qs(e[1]), qs(e[2]), qs(e[3])}; };
+        if (!a.partEdits.empty()) {
+            QJsonObject pe;
+            for (const auto& [k, e] : a.partEdits) {
+                if (e.empty()) continue;
+                QJsonObject o{{"dLength", e.dLength}, {"dWidth", e.dWidth}, {"dx", e.dx}, {"dy", e.dy}, {"dz", e.dz},
+                              {"base", QJsonArray{e.baseLength, e.baseWidth, e.baseX, e.baseY, e.baseZ}}};
+                if (!e.materialId.empty()) o["material"] = qs(e.materialId);
+                if (e.edgesSet) o["edges"] = edgesJson(e.edges);
+                if (e.removed) o["removed"] = true;
+                pe[qs(k)] = o;
+            }
+            ao["partEdits"] = pe;
+        }
+        if (!a.customParts.empty()) {
+            static const char* orients[] = {"horizontal", "frontal", "vertical"};
+            QJsonArray cp;
+            for (const auto& c : a.customParts)
+                cp.append(QJsonObject{{"id", qs(c.id)}, {"name", qs(c.name)}, {"orient", orients[int(c.orient)]},
+                                      {"pos", QJsonArray{c.x0, c.y0, c.z0}}, {"length", c.length}, {"width", c.width},
+                                      {"material", qs(c.materialId)}, {"edges", edgesJson(c.edges)}});
+            ao["customParts"] = cp;
+        }
+        asms.append(ao);
     }
     root["assemblies"] = asms;
 
@@ -237,6 +261,15 @@ QJsonObject projectToJson(const Project& p) {
                                  {"openings", ops}, {"columns", cols}});
     }
     root["rooms"] = rooms;
+    if (!p.dims.empty()) {
+        auto anc = [](const DimAnchor& a) {
+            return a.partId.empty() ? QJsonObject{{"world", QJsonArray{a.x, a.y, a.z}}}
+                                    : QJsonObject{{"part", qs(a.partId)}, {"f", QJsonArray{a.fx, a.fy, a.fz}}};
+        };
+        QJsonArray dm;
+        for (const auto& d : p.dims) dm.append(QJsonObject{{"id", qs(d.id)}, {"a", anc(d.a)}, {"b", anc(d.b)}, {"axis", d.axis}});
+        root["dims"] = dm;
+    }
     if (!p.drawings.empty()) {
         QJsonArray dr;
         for (const auto& d : p.drawings) dr.append(sheetToJson(d));
@@ -355,6 +388,38 @@ bool projectFromJson(QJsonObject root, Project& out, Diagnostics& diag) {
         a.edgeSlots = mapFromJson(o["edgeSlots"].toObject());
         a.visible = o["visible"].toBool(true); a.locked = o["locked"].toBool(false);
         a.mirrored = o["mirrored"].toBool(false);
+        auto edgesFrom = [](const QJsonArray& e) {
+            std::array<Id, 4> r;
+            for (int i = 0; i < 4 && i < e.size(); ++i) r[size_t(i)] = ss(e[i]);
+            return r;
+        };
+        const QJsonObject pe = o["partEdits"].toObject();
+        for (auto it = pe.begin(); it != pe.end(); ++it) {
+            const QJsonObject x = it.value().toObject();
+            PartEdit e;
+            e.dLength = x["dLength"].toDouble(); e.dWidth = x["dWidth"].toDouble();
+            e.dx = x["dx"].toDouble(); e.dy = x["dy"].toDouble(); e.dz = x["dz"].toDouble();
+            const QJsonArray b = x["base"].toArray();
+            if (b.size() == 5) { e.baseLength = b[0].toDouble(); e.baseWidth = b[1].toDouble(); e.baseX = b[2].toDouble(); e.baseY = b[3].toDouble(); e.baseZ = b[4].toDouble(); }
+            e.materialId = ss(x["material"]);
+            e.edgesSet = x.contains("edges");
+            if (e.edgesSet) e.edges = edgesFrom(x["edges"].toArray());
+            e.removed = x["removed"].toBool(false);
+            a.partEdits[it.key().toStdString()] = e;
+        }
+        for (const auto& cv : o["customParts"].toArray()) {
+            const QJsonObject x = cv.toObject();
+            CustomPart c;
+            c.id = ss(x["id"]); c.name = ss(x["name"]);
+            const QString orr = x["orient"].toString("horizontal");
+            c.orient = orr == "vertical" ? PanelOrient::Vertical : orr == "frontal" ? PanelOrient::Frontal : PanelOrient::Horizontal;
+            const QJsonArray ps = x["pos"].toArray();
+            if (ps.size() == 3) { c.x0 = ps[0].toDouble(); c.y0 = ps[1].toDouble(); c.z0 = ps[2].toDouble(); }
+            c.length = x["length"].toDouble(500); c.width = x["width"].toDouble(300);
+            c.materialId = ss(x["material"]);
+            c.edges = edgesFrom(x["edges"].toArray());
+            a.customParts.push_back(c);
+        }
         p.assemblies.push_back(std::move(a));
     }
     for (const auto& v : root["imported"].toArray()) {
@@ -417,6 +482,20 @@ bool projectFromJson(QJsonObject root, Project& out, Diagnostics& diag) {
         }
         p.rooms.push_back(rm);
     }
+    for (const auto& v : root["dims"].toArray()) {
+        const QJsonObject o = v.toObject();
+        auto anc = [](const QJsonObject& x) {
+            DimAnchor a;
+            a.partId = ss(x["part"]);
+            const QJsonArray f = x["f"].toArray(), w = x["world"].toArray();
+            if (f.size() == 3) { a.fx = f[0].toDouble(); a.fy = f[1].toDouble(); a.fz = f[2].toDouble(); }
+            if (w.size() == 3) { a.x = w[0].toDouble(); a.y = w[1].toDouble(); a.z = w[2].toDouble(); }
+            return a;
+        };
+        ModelDim d;
+        d.id = ss(o["id"]); d.a = anc(o["a"].toObject()); d.b = anc(o["b"].toObject()); d.axis = o["axis"].toInt(-1);
+        p.dims.push_back(d);
+    }
     for (const auto& v : root["drawings"].toArray()) p.drawings.push_back(sheetFromJson(v.toObject()));
     p.drawingStyle = drawingStyleFromJson(root["drawingStyle"].toObject());
     const QJsonObject r = root["render"].toObject();
@@ -445,6 +524,12 @@ void validateProject(const Project& p, Diagnostics& diag) {
             if (!eid.empty() && !p.edge(eid))
                 diag.add(Severity::Error, "file.ref", "Изделие «" + a.name + "»: кромка «" + slot + "» ссылается на отсутствующий объект", a.id);
     }
+    for (const auto& a : p.assemblies)
+        for (const auto& c : a.customParts) {
+            uniq(c.id, "Своя деталь «" + c.name + "»");
+            if (!c.materialId.empty() && !p.material(c.materialId))
+                diag.add(Severity::Error, "file.ref", "Своя деталь «" + c.name + "»: материал ссылается на отсутствующий объект", c.id);
+        }
     for (const auto& o : p.imported) uniq(o.id, "Объект «" + o.name + "»");
     for (const auto& g : p.guides) uniq(g.id, "Вспомогательная линия");
     for (const auto& r : p.rooms) {
@@ -453,6 +538,7 @@ void validateProject(const Project& p, Diagnostics& diag) {
         for (const auto& o : r.openings) uniq(o.id, "Проём помещения «" + r.name + "»");
         for (const auto& c : r.columns) uniq(c.id, "Колонна помещения «" + r.name + "»");
     }
+    for (const auto& d : p.dims) uniq(d.id, "Размер");
     for (const auto& d : p.drawings) {
         uniq(d.id, "Лист чертежа «" + d.name + "»");
         if (d.content != SheetContent::Blank && !p.assembly(d.assemblyId))
@@ -514,6 +600,14 @@ std::vector<std::string> compareProjects(const Project& a, const Project& b) {
             if (!px) out.push_back("«" + y.name + "»: добавлен параметр " + py.name + " = " + py.formula);
             else if (px->formula != py.formula)
                 out.push_back("«" + y.name + "»: " + py.name + " " + px->formula + " → " + py.formula);
+        }
+        {
+            size_t ex = 0, ey = 0;
+            for (const auto& [k, e] : x.partEdits) ex += !e.empty();
+            for (const auto& [k, e] : y.partEdits) ey += !e.empty();
+            if (ex != ey) out.push_back("«" + y.name + "»: ручных правок деталей " + std::to_string(ex) + " → " + std::to_string(ey));
+            if (x.customParts.size() != y.customParts.size())
+                out.push_back("«" + y.name + "»: своих деталей " + std::to_string(x.customParts.size()) + " → " + std::to_string(y.customParts.size()));
         }
         if (x.mirrored != y.mirrored) out.push_back("«" + y.name + "»: " + (y.mirrored ? "зеркальное исполнение" : "обычное исполнение"));
         if (x.materialSlots != y.materialSlots) out.push_back("«" + y.name + "»: изменены материалы");

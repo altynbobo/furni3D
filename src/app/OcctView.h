@@ -15,6 +15,7 @@
 #include <QTimer>
 #include <QWidget>
 
+#include "furniture/Checks.h"
 #include "furniture/Snap.h"
 #include "geom/ShapeBuilder.h"
 
@@ -25,6 +26,14 @@ enum class WorkMode { Plan2D, Model3D, Render };
 enum class DisplayStyle { Wireframe, Shaded, ShadedEdges, HiddenLines, XRay };
 // Инструмент построения вспомогательных линий
 enum class GuideTool { None, Horizontal, Vertical, Parallel, Angled };
+
+// Точка, указанная линейкой: привязана к детали (доли её габарита в мире) или просто точка в мире
+struct DimPick {
+    QString partId;
+    double fx = 0, fy = 0, fz = 0;
+    double x = 0, y = 0, z = 0;
+};
+struct DimView { QString id; gp_Pnt a, b; };
 
 class OcctView : public QWidget, public AIS_ViewController {
     Q_OBJECT
@@ -57,6 +66,11 @@ public:
     void setPerspective(bool on);
 
     void selectObject(const Id& id);    // выделить из дерева/журнала
+    // Линейка: два щелчка с привязкой к углам, серединам рёбер и центрам граней деталей
+    void setRulerMode(bool on);
+    bool rulerMode() const { return ruler_; }
+    // Закреплённые размеры модели (точки уже в мировых координатах)
+    void setModelDims(const std::vector<DimView>& dims);
     // Выбранные изделия и импортированные объекты (верхний уровень, без повторов)
     std::vector<Id> selectedObjects() const;
     void setLockedIds(const QSet<QString>& ids) { lockedIds_ = ids; }
@@ -107,6 +121,10 @@ signals:
     void guideTyped(int tool, int plane, double value);
     void guideToolEnded();
     void guideMoved(const QString& id, double dx, double dy, double dz);
+    // Деталь внутри изделия сдвинута мышью или стрелками — в координатах изделия, мм
+    void partMoveFinished(const QString& partId, double dx, double dy, double dz);
+    void dimPicked(const f3d::DimPick& a, const f3d::DimPick& b, int axis);  // линейка → закрепить размер
+    void rulerEnded();
 
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -161,6 +179,37 @@ private:
     // перетаскивание изделий
     bool dragCandidate_ = false, dragging_ = false, pressShift_ = false;
     QString dragTop_;
+    // перетаскивание детали внутри изделия
+    bool partCand_ = false, partDrag_ = false;
+    QString dragPart_;
+    gp_Vec partDelta_;
+    int partNormalAxis_ = 1;
+    Box3 partBox_;
+    std::vector<Box3> partOthers_;
+    QStringList partOtherIds_;
+    QHash<QString, gp_Trsf> asmTrsf_;   // изделие → мир
+    std::vector<Handle(AIS_InteractiveObject)> autoDims_;
+    Box3 worldBox(const QString& key) const;
+    void collectPartBoxes(const QString& partId);
+    void updatePartDrag(const Graphic3d_Vec2i& pos, Qt::KeyboardModifiers mods);
+    void finishPartDrag(const gp_Vec& worldDelta);
+    void cancelPartDrag();
+    void showPartDistances(const QString& partId, const gp_Vec& offset);
+    void clearAutoDims();
+    gp_Vec toAssembly(const QString& asmId, const gp_Vec& world) const;
+    Handle(AIS_InteractiveObject) makeDim(const gp_Pnt& a, const gp_Pnt& b, const Quantity_Color& col, const QString& owner);
+    // линейка
+    bool ruler_ = false;
+    int rulerStage_ = 0, rulerAxis_ = -1;
+    DimPick rulerA_, rulerB_;
+    Handle(AIS_InteractiveObject) rulerDim_, rulerMarker_;
+    QHash<QString, Box3> rulerBoxes_;
+    DimPick snapPoint(const Graphic3d_Vec2i& pos, QString* how = nullptr);
+    void updateRuler(const Graphic3d_Vec2i& pos);
+    void showRulerDim(const DimPick& a, const DimPick& b);
+    // закреплённые размеры
+    QHash<QString, Handle(AIS_InteractiveObject)> modelDims_;
+    std::vector<DimView> modelDimData_;
     // Уровни выбора: щелчок — изделие целиком; двойной щелчок — «вход» в изделие и выбор детали
     QString enteredAsm_;                 // изделие, внутри которого выбираем детали (пусто — уровень изделий)
     Handle(AIS_Shape) enteredFrame_;     // рамка вокруг изделия, в которое вошли
@@ -187,6 +236,7 @@ private:
     double dragZ_ = 0, dragDx_ = 0, dragDy_ = 0;
     QSet<QString> lockedIds_;
     QHash<QString, QString> names_;
+    QHash<QString, QString> partNames_;   // имена деталей (для подсказок)
     SnapOptions snapOpt_;
     Box3 movingBox_;
     std::vector<Box3> otherBoxes_;

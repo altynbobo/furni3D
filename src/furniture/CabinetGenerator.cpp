@@ -449,7 +449,104 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
         mirrorGenerated(g, W);
         g.notes.push_back("Зеркальное исполнение: секции, петли и ящики отражены по ширине");
     }
+    applyManualEdits(prj, a, g);
     return g;
+}
+
+// Ручные правки поверх правил: сдвиг и размер — отклонения от правила, материал и кромка — замена,
+// удаление; свои детали. Конфликт с пересчётом — предупреждение, правка сохраняется.
+void applyManualEdits(const Project& prj, const Assembly& a, GeneratedAssembly& g) {
+    auto fmt = [](double v) {
+        char b[32];
+        std::snprintf(b, sizeof b, std::fabs(v - std::round(v)) < 0.05 ? "%.0f" : "%.1f", v);
+        return std::string(b);
+    };
+    for (auto& p : g.parts) { p.ruleLength = p.length; p.ruleWidth = p.width; p.ruleX = p.x0; p.ruleY = p.y0; p.ruleZ = p.z0; }
+    int edited = 0, removed = 0;
+    std::set<std::string> used;
+    for (auto& p : g.parts) {
+        auto it = a.partEdits.find(p.roleKey);
+        if (it == a.partEdits.end() || it->second.empty()) continue;
+        used.insert(p.roleKey);
+        const PartEdit& e = it->second;
+        if (e.removed) continue;
+        ++edited;
+        p.edited = true;
+        if (e.hasGeometry()) {
+            const bool sizeChanged = std::fabs(e.baseLength - p.length) > 0.05 || std::fabs(e.baseWidth - p.width) > 0.05;
+            const bool posChanged = std::fabs(e.baseX - p.x0) > 0.05 || std::fabs(e.baseY - p.y0) > 0.05 || std::fabs(e.baseZ - p.z0) > 0.05;
+            if (sizeChanged || posChanged)
+                g.diag.add(Severity::Warning, "edit.conflict",
+                           "«" + p.name + "» изменена вручную, а правила её пересчитали (" +
+                               (sizeChanged ? "размер по правилу " + fmt(e.baseLength) + "×" + fmt(e.baseWidth) + " → " + fmt(p.length) + "×" + fmt(p.width)
+                                            : std::string("положение")) +
+                               "). Ручная правка применена поверх; проверьте деталь или нажмите «Принять»",
+                           p.id);
+            p.length = std::max(1.0, p.length + e.dLength);
+            p.width = std::max(1.0, p.width + e.dWidth);
+            p.x0 += e.dx; p.y0 += e.dy; p.z0 += e.dz;
+            // отверстия за пределами новой детали — отбросить с предупреждением, а не молча
+            if (e.dLength < 0 || e.dWidth < 0) {
+                size_t before = p.ops.size();
+                p.ops.erase(std::remove_if(p.ops.begin(), p.ops.end(), [&](const Operation& o) {
+                    if (o.type != OpType::Hole) return false;
+                    double u = 0, v = 0;
+                    switch (o.face) {
+                        case PartFace::A: case PartFace::B: u = o.p1; v = o.p2; break;
+                        case PartFace::VMin: case PartFace::VMax: u = o.p1; v = 0; break;
+                        case PartFace::UMin: case PartFace::UMax: u = 0; v = o.p1; break;
+                    }
+                    return u > p.length + 1e-6 || v > p.width + 1e-6;
+                }), p.ops.end());
+                if (p.ops.size() != before)
+                    g.diag.add(Severity::Warning, "edit.ops", "«" + p.name + "»: после ручного уменьшения убрано отверстий: " +
+                                                                std::to_string(before - p.ops.size()), p.id);
+            }
+            if (e.dx != 0 || e.dy != 0 || e.dz != 0)
+                g.diag.add(Severity::Info, "edit.moved", "«" + p.name + "» сдвинута вручную: присадка соседних деталей не пересчитывается — проверьте", p.id);
+        }
+        if (!e.materialId.empty()) {
+            if (const Material* m = prj.material(e.materialId)) { p.materialId = e.materialId; p.thickness = m->thickness; }
+            else g.diag.add(Severity::Warning, "edit.material", "«" + p.name + "»: материал ручной правки не найден — оставлен по правилу", p.id);
+        }
+        if (e.edgesSet) p.edges = e.edges;
+    }
+    // удалённые детали
+    const size_t before = g.parts.size();
+    g.parts.erase(std::remove_if(g.parts.begin(), g.parts.end(), [&](const Part& p) {
+        auto it = a.partEdits.find(p.roleKey);
+        return it != a.partEdits.end() && it->second.removed;
+    }), g.parts.end());
+    removed = int(before - g.parts.size());
+    // правки деталей, которых больше нет по правилам (например, полка исчезла)
+    for (const auto& [key, e] : a.partEdits)
+        if (!e.empty() && !used.count(key))
+            g.diag.add(Severity::Info, "edit.orphan", "Ручная правка детали «" + key + "» не применена: такой детали больше нет в изделии", a.id);
+    // свои детали
+    for (const auto& c : a.customParts) {
+        Part p;
+        p.id = c.id;
+        p.roleKey = "custom." + c.id;
+        p.role = c.orient == PanelOrient::Horizontal ? PartRole::Shelf : c.orient == PanelOrient::Vertical ? PartRole::Partition : PartRole::Back;
+        p.name = c.name;
+        p.assemblyId = a.id;
+        Id mid = c.materialId;
+        if (mid.empty()) if (auto it = a.materialSlots.find("body"); it != a.materialSlots.end()) mid = it->second;
+        p.materialId = mid;
+        const Material* m = prj.material(mid);
+        p.thickness = m ? m->thickness : 16;
+        p.orient = c.orient;
+        p.grainAlongLength = c.orient != PanelOrient::Vertical;
+        p.x0 = c.x0; p.y0 = c.y0; p.z0 = c.z0;
+        p.length = c.length; p.width = c.width;
+        p.edges = c.edges;
+        p.custom = p.edited = true;
+        p.ruleLength = p.length; p.ruleWidth = p.width; p.ruleX = p.x0; p.ruleY = p.y0; p.ruleZ = p.z0;
+        g.parts.push_back(p);
+    }
+    if (edited || removed || !a.customParts.empty())
+        g.notes.push_back("Ручные правки: изменено " + std::to_string(edited) + ", удалено " + std::to_string(removed) +
+                          ", своих деталей " + std::to_string(a.customParts.size()));
 }
 
 static void swapLeftRight(std::string& s) {

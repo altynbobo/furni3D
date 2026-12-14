@@ -1,4 +1,6 @@
 #include "MainWindow.h"
+
+#include <Bnd_Box.hxx>
 #include "app/DrawingDialog.h"
 #include "app/DrawingEditor.h"
 
@@ -422,6 +424,14 @@ void MainWindow::buildActions() {
     actRedo_->setIcon(icon("redo"));
     edit->addSeparator();
     QAction* aDel = act(edit, "Удалить выбранное", QKeySequence::Delete, [this] {
+        // внутри изделия (двойной щелчок) Delete удаляет выбранную деталь, а не изделие
+        if (!view_->enteredAssembly().isEmpty())
+            if (const Part* p = ctl_->findPart(selected_.toStdString())) {
+                const Id pid = p->id;
+                selected_.clear();
+                ctl_->removePart(pid);
+                return;
+            }
         const auto ids = targets();
         if (ids.empty()) return;
         selected_.clear();
@@ -790,6 +800,41 @@ void MainWindow::buildActions() {
     }
     connect(view_, &OcctView::guideMoved, this, [this](const QString& id, double dx, double dy, double dz) {
         ctl_->moveGuide(id.toStdString(), dx, dy, dz);
+    });
+
+    // Линейка и закреплённые размеры
+    tbStyle->addSeparator();
+    QAction* aRuler = act(vw, "Линейка (измерить расстояние)", QKeySequence("L"), [] {});
+    aRuler->setIcon(icon("dimension"));
+    aRuler->setCheckable(true);
+    aRuler->setToolTip("Линейка (L): два щелчка — расстояние; притягивается к углам, серединам рёбер и центрам граней деталей. "
+                       "X/Y/Z — только по оси, Enter — закрепить размер в модели, Esc — выход");
+    tbStyle->addAction(aRuler);
+    connect(aRuler, &QAction::toggled, this, [this](bool on) {
+        if (on && view_->guideTool() != GuideTool::None)
+            if (QAction* c = guideGroup_->checkedAction()) c->setChecked(false);
+        view_->setRulerMode(on);
+        if (on) view_->setFocus();
+    });
+    connect(view_, &OcctView::rulerEnded, this, [aRuler] { aRuler->setChecked(false); });
+    connect(view_, &OcctView::dimPicked, this, [this](const DimPick& a, const DimPick& b, int axis) {
+        auto anc = [](const DimPick& p) {
+            DimAnchor x;
+            x.partId = p.partId.toStdString();
+            x.fx = p.fx; x.fy = p.fy; x.fz = p.fz;
+            x.x = p.x; x.y = p.y; x.z = p.z;
+            return x;
+        };
+        ModelDim d;
+        d.a = anc(a);
+        d.b = anc(b);
+        d.axis = axis;
+        ctl_->addModelDim(d);
+    });
+    connect(ctl_, &SceneController::dimsChanged, this, &MainWindow::updateModelDims);
+    connect(ctl_, &SceneController::shapesReady, this, [this] { updateModelDims(); });
+    connect(view_, &OcctView::partMoveFinished, this, [this](const QString& id, double dx, double dy, double dz) {
+        ctl_->movePart(id.toStdString(), dx, dy, dz);
     });
 
     renderBar_ = addToolBar("Рендер");
@@ -1287,6 +1332,42 @@ void MainWindow::selectId(const QString& id, bool fromView) {
             }
         updating_ = false;
     }
+}
+
+// Закреплённые размеры: концы привязаны к деталям (доли их габарита в мире) — пересчёт после каждого изменения
+void MainWindow::updateModelDims() {
+    std::vector<DimView> out;
+    auto point = [this](const DimAnchor& a, gp_Pnt& p) {
+        if (a.partId.empty()) { p.SetCoord(a.x, a.y, a.z); return true; }
+        const GeneratedAssembly* g = nullptr;
+        const Part* part = ctl_->findPart(a.partId, &g);
+        if (!part) return false;
+        const Assembly* as = ctl_->project().assembly(part->assemblyId);
+        if (!as) return false;
+        const gp_Trsf tr = assemblyTrsf(as->placement);
+        const auto e = part->extent();
+        Bnd_Box b;
+        for (int i = 0; i < 8; ++i) {
+            gp_Pnt c(part->x0 + (i & 1 ? e[0] : 0), part->y0 + (i & 2 ? e[1] : 0), part->z0 + (i & 4 ? e[2] : 0));
+            b.Add(c.Transformed(tr));
+        }
+        double x0, y0, z0, x1, y1, z1;
+        b.Get(x0, y0, z0, x1, y1, z1);
+        p.SetCoord(x0 + a.fx * (x1 - x0), y0 + a.fy * (y1 - y0), z0 + a.fz * (z1 - z0));
+        return true;
+    };
+    for (const auto& d : ctl_->project().dims) {
+        DimView v;
+        v.id = Q(d.id);
+        if (!point(d.a, v.a) || !point(d.b, v.b)) continue;  // деталь удалена — размер не показываем
+        if (d.axis >= 0) {
+            gp_Pnt q = v.a;
+            q.SetCoord(d.axis + 1, v.b.Coord(d.axis + 1));
+            v.b = q;
+        }
+        out.push_back(v);
+    }
+    view_->setModelDims(out);
 }
 
 // Сборочный чертёж: окно чертежей; для выбранного изделия (или изделия выбранной детали) — его листы

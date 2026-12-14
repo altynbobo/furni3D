@@ -6,6 +6,8 @@
 #include <QFutureWatcher>
 #include <QHash>
 #include <QObject>
+
+#include <functional>
 #include <QString>
 
 #include "furniture/CabinetGenerator.h"
@@ -58,6 +60,21 @@ public:
     void undo();
     void redo();
 
+    // ---- ручные правки деталей (этап 2, часть 4) ----
+    // Правка детали: fn меняет PartEdit (база — значения правила на момент правки)
+    bool editPart(const Id& partId, const std::function<void(PartEdit&)>& fn, const std::string& label);
+    bool movePart(const Id& partId, double dx, double dy, double dz);           // в координатах изделия
+    bool setPartGeometry(const Id& partId, double length, double width, double x0, double y0, double z0);
+    bool resetPart(const Id& partId);                                           // вернуть к правилу
+    bool acceptRule(const Id& partId);                                          // принять пересчёт правила
+    bool removePart(const Id& partId);
+    bool restorePart(const Id& asmId, const std::string& roleKey);
+    Id addCustomPart(const Id& asmId, const CustomPart& c);
+    bool setCustomPart(const Id& asmId, const CustomPart& c, const std::string& label);
+    // Ручные размеры в модели
+    Id addModelDim(const ModelDim& d);
+    bool removeModelDim(const Id& id);
+
     // ---- операции над группой изделий/объектов (этап 2.1), каждая — один шаг истории ----
     bool worldBox(const Id& id, Box3& out) const;            // габарит изделия или объекта в мире
     bool isLocked(const Id& id) const;
@@ -96,6 +113,7 @@ signals:
     void importedChanged();
     void guidesChanged();
     void drawingsChanged();
+    void dimsChanged();
     void roomsChanged();
     void diagnosticsChanged();
     void recomputeState(const QString& text, bool busy);

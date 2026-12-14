@@ -59,6 +59,7 @@ private:
     void exportSpecification();
     void showPartDrawing(const QString& id);
     void showAssemblyDrawing(const QString& id);
+    void updateModelDims();
     class DrawingEditor* drawingEditor_ = nullptr;
     void exportHardware();
     void exportImage();

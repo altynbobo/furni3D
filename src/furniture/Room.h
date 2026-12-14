@@ -51,4 +51,21 @@ double signedArea(const Room& r);
 // Нормализовать обход: против часовой стрелки (стены уходят наружу)
 void normalizeRoom(Room& r);
 
+// ---- правка контура (этап 2): стена i — от точки i к точке i+1 ----
+double wallLength(const Room& r, int wall);
+// Внутренний угол в точке i (между стеной i−1 и стеной i), градусы
+double cornerAngle(const Room& r, int corner);
+// Длина стены: конец стены сдвигается вдоль неё, следующая стена подстраивается
+bool setWallLength(Room& r, int wall, double length);
+// Внутренний угол в начале стены: стена поворачивается вокруг своего начала, длина сохраняется
+bool setCornerAngle(Room& r, int corner, double degrees);
+// Сдвинуть угол / всю стену (по нормали); проёмы остаются на своих стенах
+void moveCorner(Room& r, int corner, double x, double y);
+void moveWall(Room& r, int wall, double dist);   // > 0 — наружу (комната больше)
+// Добавить угол посередине стены / убрать угол; номера стен у проёмов пересчитываются
+bool insertCorner(Room& r, int wall, double t = 0.5);
+bool removeCorner(Room& r, int corner);
+// Контур допустим: не меньше 3 точек, стены не короче 10 мм, без самопересечений, площадь > 0
+bool contourValid(const Room& r, std::string* why = nullptr);
+
 }  // namespace f3d

@@ -125,6 +125,8 @@ signals:
     void partMoveFinished(const QString& partId, double dx, double dy, double dz);
     void dimPicked(const f3d::DimPick& a, const f3d::DimPick& b, int axis);  // линейка → закрепить размер
     void rulerEnded();
+    // Контур помещения изменён мышью (углы/стены на плане)
+    void roomContourEdited(const QString& roomId, const std::vector<std::array<double, 2>>& points, const QString& what);
 
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -207,6 +209,19 @@ private:
     DimPick snapPoint(const Graphic3d_Vec2i& pos, QString* how = nullptr);
     void updateRuler(const Graphic3d_Vec2i& pos);
     void showRulerDim(const DimPick& a, const DimPick& b);
+    // правка контура помещения мышью
+    QHash<QString, Room> roomData_;
+    QString handlesRoom_;
+    std::vector<Handle(AIS_InteractiveObject)> roomHandles_, roomPreview_;
+    bool roomDrag_ = false, roomCand_ = false;
+    int roomDragKind_ = 0, roomDragIndex_ = -1;   // 0 — угол, 1 — стена
+    Room roomDragStart_, roomDragNow_;
+    gp_Pnt roomDragFrom_;
+    void showRoomHandles(const QString& roomId);
+    void clearRoomHandles();
+    bool pickRoomHandle(const Graphic3d_Vec2i& pos, int& kind, int& index) const;
+    void updateRoomDrag(const Graphic3d_Vec2i& pos, Qt::KeyboardModifiers mods);
+    void showRoomPreview(const Room& r);
     // закреплённые размеры
     QHash<QString, Handle(AIS_InteractiveObject)> modelDims_;
     std::vector<DimView> modelDimData_;

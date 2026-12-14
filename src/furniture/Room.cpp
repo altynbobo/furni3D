@@ -159,4 +159,119 @@ std::vector<WallGeom> roomWalls(const Room& r0) {
     return out;
 }
 
+// ---------------- правка контура ----------------
+
+double wallLength(const Room& r, int i) {
+    const int n = int(r.points.size());
+    if (n < 2 || i < 0 || i >= n) return 0;
+    const auto& a = r.points[size_t(i)];
+    const auto& b = r.points[size_t((i + 1) % n)];
+    return std::hypot(b[0] - a[0], b[1] - a[1]);
+}
+
+double cornerAngle(const Room& r, int i) {
+    const int n = int(r.points.size());
+    if (n < 3 || i < 0 || i >= n) return 0;
+    const auto& p = r.points[size_t((i + n - 1) % n)];
+    const auto& c = r.points[size_t(i)];
+    const auto& q = r.points[size_t((i + 1) % n)];
+    const double ux = c[0] - p[0], uy = c[1] - p[1], vx = q[0] - c[0], vy = q[1] - c[1];
+    // поворот от входящего направления к исходящему (против часовой > 0); внутренний угол = 180 − поворот
+    const double turn = std::atan2(ux * vy - uy * vx, ux * vx + uy * vy) * 180 / M_PI;
+    return 180 - turn;
+}
+
+bool setWallLength(Room& r, int i, double L) {
+    const int n = int(r.points.size());
+    const double cur = wallLength(r, i);
+    if (n < 3 || cur < 1e-9 || L < 10) return false;
+    auto& a = r.points[size_t(i)];
+    auto& b = r.points[size_t((i + 1) % n)];
+    const double ux = (b[0] - a[0]) / cur, uy = (b[1] - a[1]) / cur;
+    b = {a[0] + ux * L, a[1] + uy * L};
+    return true;
+}
+
+bool setCornerAngle(Room& r, int i, double deg) {
+    const int n = int(r.points.size());
+    if (n < 3 || i < 0 || i >= n || deg <= 0 || deg >= 360) return false;
+    const auto& p = r.points[size_t((i + n - 1) % n)];
+    const auto& c = r.points[size_t(i)];
+    auto& q = r.points[size_t((i + 1) % n)];
+    const double L = wallLength(r, i);
+    double ux = c[0] - p[0], uy = c[1] - p[1];
+    const double ul = std::hypot(ux, uy);
+    if (ul < 1e-9) return false;
+    ux /= ul; uy /= ul;
+    const double turn = (180 - deg) * M_PI / 180;  // поворот против часовой
+    const double vx = ux * std::cos(turn) - uy * std::sin(turn), vy = ux * std::sin(turn) + uy * std::cos(turn);
+    q = {c[0] + vx * L, c[1] + vy * L};
+    return true;
+}
+
+void moveCorner(Room& r, int i, double x, double y) {
+    if (i >= 0 && i < int(r.points.size())) r.points[size_t(i)] = {x, y};
+}
+
+void moveWall(Room& r, int i, double dist) {
+    const int n = int(r.points.size());
+    const double L = wallLength(r, i);
+    if (n < 3 || L < 1e-9) return;
+    auto& a = r.points[size_t(i)];
+    auto& b = r.points[size_t((i + 1) % n)];
+    // наружная нормаль для обхода против часовой стрелки — справа от направления стены
+    const double nx = (b[1] - a[1]) / L, ny = -(b[0] - a[0]) / L;
+    a = {a[0] + nx * dist, a[1] + ny * dist};
+    b = {b[0] + nx * dist, b[1] + ny * dist};
+}
+
+bool insertCorner(Room& r, int wall, double t) {
+    const int n = int(r.points.size());
+    if (wall < 0 || wall >= n || t <= 0 || t >= 1) return false;
+    const double L = wallLength(r, wall), L1 = L * t;
+    const auto a = r.points[size_t(wall)], b = r.points[size_t((wall + 1) % n)];
+    r.points.insert(r.points.begin() + wall + 1, {a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t});
+    for (auto& o : r.openings) {
+        if (o.wall > wall) ++o.wall;
+        else if (o.wall == wall && o.offset >= L1) { o.wall = wall + 1; o.offset -= L1; }
+    }
+    return true;
+}
+
+bool removeCorner(Room& r, int c) {
+    const int n = int(r.points.size());
+    if (n <= 3 || c < 0 || c >= n) return false;
+    const int prev = (c + n - 1) % n;
+    const double Lprev = wallLength(r, prev);
+    r.points.erase(r.points.begin() + c);
+    for (auto& o : r.openings) {
+        if (o.wall == c) { o.wall = prev; o.offset += Lprev; }   // стена c сливается с предыдущей
+        if (o.wall > c) --o.wall;
+        if (c == 0 && o.wall == n - 1) o.wall = n - 2;           // слилась последняя
+    }
+    return true;
+}
+
+bool contourValid(const Room& r, std::string* why) {
+    const int n = int(r.points.size());
+    auto fail = [&](const char* m) { if (why) *why = m; return false; };
+    if (n < 3) return fail("в контуре меньше 3 углов");
+    for (int i = 0; i < n; ++i) if (wallLength(r, i) < 10) return fail("стена короче 10 мм");
+    if (std::fabs(signedArea(r)) < 1e4) return fail("площадь комнаты почти нулевая");
+    if (signedArea(r) < 0) return fail("контур вывернут (стены оказались бы внутри комнаты)");
+    auto cross = [](double ax, double ay, double bx, double by) { return ax * by - ay * bx; };
+    for (int i = 0; i < n; ++i)
+        for (int j = i + 1; j < n; ++j) {
+            if (j == i + 1 || (i == 0 && j == n - 1)) continue;  // соседние стены
+            const auto &a = r.points[size_t(i)], &b = r.points[size_t((i + 1) % n)];
+            const auto &c = r.points[size_t(j)], &d = r.points[size_t((j + 1) % n)];
+            const double d1 = cross(b[0] - a[0], b[1] - a[1], c[0] - a[0], c[1] - a[1]);
+            const double d2 = cross(b[0] - a[0], b[1] - a[1], d[0] - a[0], d[1] - a[1]);
+            const double d3 = cross(d[0] - c[0], d[1] - c[1], a[0] - c[0], a[1] - c[1]);
+            const double d4 = cross(d[0] - c[0], d[1] - c[1], b[0] - c[0], b[1] - c[1]);
+            if (((d1 > 0) != (d2 > 0)) && ((d3 > 0) != (d4 > 0))) return fail("стены пересекаются");
+        }
+    return true;
+}
+
 }  // namespace f3d

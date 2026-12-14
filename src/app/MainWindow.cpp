@@ -833,6 +833,19 @@ void MainWindow::buildActions() {
     });
     connect(ctl_, &SceneController::dimsChanged, this, &MainWindow::updateModelDims);
     connect(ctl_, &SceneController::shapesReady, this, [this] { updateModelDims(); });
+    connect(view_, &OcctView::roomContourEdited, this,
+            [this](const QString& id, const std::vector<std::array<double, 2>>& pts, const QString& what) {
+                const Room* r = ctl_->project().room(id.toStdString());
+                if (!r) return;
+                Room n = *r;
+                n.points = pts;
+                std::string why;
+                if (!contourValid(n, &why)) {
+                    statusBar()->showMessage("Контур не изменён: " + Q(why), 6000);
+                    return;
+                }
+                ctl_->setRoom(n, "Помещение «" + n.name + "»: " + what.toStdString());
+            });
     connect(view_, &OcctView::partMoveFinished, this, [this](const QString& id, double dx, double dy, double dz) {
         ctl_->movePart(id.toStdString(), dx, dy, dz);
     });

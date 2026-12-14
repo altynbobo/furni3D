@@ -218,6 +218,9 @@ void OcctView::clearScene() {
     if (ctx_.IsNull()) return;
     ctx_->RemoveAll(false);
     enteredFrame_.Nullify();
+    roomHandles_.clear();
+    roomPreview_.clear();
+    handlesRoom_.clear();
     autoDims_.clear();
     modelDims_.clear();
     rulerDim_.Nullify();
@@ -333,6 +336,8 @@ void OcctView::setRooms(const Project& prj) {
     floorKeys_.clear();
     wallNormal_.clear();
     hiddenWalls_.clear();
+    roomData_.clear();
+    for (const auto& r : prj.rooms) roomData_.insert(QString::fromStdString(r.id), r);
     for (auto& l : wallLabels_) ctx_->Remove(l, false);
     wallLabels_.clear();
     for (const auto& r : prj.rooms) {
@@ -391,6 +396,11 @@ void OcctView::setRooms(const Project& prj) {
     updateNearWalls();
     view_->Invalidate();
     update();
+    if (!handlesRoom_.isEmpty()) {  // маркеры контура — по новым данным помещения
+        const QString h = handlesRoom_;
+        if (roomData_.contains(h)) showRoomHandles(h);
+        else clearRoomHandles();
+    }
 }
 
 void OcctView::setHideNearWalls(bool on) {
@@ -782,6 +792,8 @@ void OcctView::selectObject(const Id& id) {
     if (ctx_.IsNull()) return;
     ctx_->ClearSelected(false);
     const QString q = QString::fromStdString(id);
+    if (roomData_.contains(q)) showRoomHandles(q);
+    else clearRoomHandles();
     const QString wantAsm = partAssembly_.value(q);  // деталь — значит, «внутри» её изделия
     setEnteredAssembly(wantAsm);  // рамка пересчитывается — изделие могло сдвинуться
     if (!wantAsm.isEmpty()) QMetaObject::invokeMethod(this, [this, q] { if (enteredAsm_ == partAssembly_.value(q)) showPartDistances(q, gp_Vec()); }, Qt::QueuedConnection);
@@ -1185,6 +1197,23 @@ void OcctView::mousePressEvent(QMouseEvent* e) {
         }
         return;
     }
+    // Маркеры контура помещения: угол или середина стены
+    if (e->button() == Qt::LeftButton && !handlesRoom_.isEmpty()) {
+        int kind = 0, index = -1;
+        if (pickRoomHandle(pos, kind, index)) {
+            gp_Pnt p;
+            if (planePoint(pos, gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1), p)) {
+                roomCand_ = true;
+                roomDrag_ = false;
+                roomDragKind_ = kind;
+                roomDragIndex_ = index;
+                roomDragStart_ = roomDragNow_ = roomData_.value(handlesRoom_);
+                roomDragFrom_ = p;
+                dragPressPx_ = pos;
+                return;
+            }
+        }
+    }
     // ЛКМ по изделию без Ctrl/Alt: кандидат на перетаскивание (или выбор, если мышь не сдвинется)
     if (e->button() == Qt::LeftButton && !(e->modifiers() & Qt::AltModifier)) {
         ctx_->MoveTo(pos.x(), pos.y(), view_, false);
@@ -1289,6 +1318,20 @@ void OcctView::mouseReleaseEvent(QMouseEvent* e) {
         }
         return;
     }
+    if (roomCand_ && e->button() == Qt::LeftButton) {
+        roomCand_ = false;
+        if (roomDrag_) {
+            roomDrag_ = false;
+            for (auto& o : roomPreview_) ctx_->Remove(o, false);
+            roomPreview_.clear();
+            emit dragInfo(QString());
+            emit roomContourEdited(handlesRoom_, roomDragNow_.points,
+                                   roomDragKind_ == 0 ? QString("угол %1").arg(roomDragIndex_ + 1) : QString("стена %1").arg(roomDragIndex_ + 1));
+        }
+        view_->Invalidate();
+        update();
+        return;
+    }
     if (partCand_ && e->button() == Qt::LeftButton) {
         partCand_ = false;
         if (partDrag_) {
@@ -1311,6 +1354,37 @@ void OcctView::mouseReleaseEvent(QMouseEvent* e) {
 }
 
 void OcctView::keyPressEvent(QKeyEvent* e) {
+    if (roomDrag_ || roomCand_) {
+        if (e->key() == Qt::Key_Escape) {
+            roomDrag_ = roomCand_ = false;
+            for (auto& o : roomPreview_) ctx_->Remove(o, false);
+            roomPreview_.clear();
+            emit dragInfo(QString());
+            view_->Invalidate();
+            update();
+            return;
+        }
+        const QString t = e->text();
+        if (!t.isEmpty() && (t[0].isDigit() || t == "," || t == "." || t == "-")) typed_ += (t == "," ? QString(".") : t);
+        else if (e->key() == Qt::Key_Backspace) typed_.chop(1);
+        else if ((e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) && !typed_.isEmpty() && roomDragKind_ == 1) {
+            // стена: точный сдвиг по нормали
+            bool ok = false;
+            const double v = typed_.toDouble(&ok);
+            if (ok) {
+                Room r = roomDragStart_;
+                moveWall(r, roomDragIndex_, v);
+                roomDrag_ = roomCand_ = false;
+                for (auto& o : roomPreview_) ctx_->Remove(o, false);
+                roomPreview_.clear();
+                emit dragInfo(QString());
+                emit roomContourEdited(handlesRoom_, r.points, QString("стена %1").arg(roomDragIndex_ + 1));
+            }
+            return;
+        }
+        if (roomDragKind_ == 1) emit dragInfo(QString("Сдвиг стены наружу: %1 мм (минус — внутрь) — Enter применить, Esc отмена").arg(typed_));
+        return;
+    }
     if (ruler_) {
         if (e->key() == Qt::Key_Escape) { setRulerMode(false); emit rulerEnded(); return; }
         if ((e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) && rulerStage_ == 2) {
@@ -1445,6 +1519,16 @@ void OcctView::keyPressEvent(QKeyEvent* e) {
 void OcctView::mouseMoveEvent(QMouseEvent* e) {
     if (view_.IsNull()) return;
     const Graphic3d_Vec2i pos = pixelPos(this, e->position());
+    if (roomCand_ && (e->buttons() & Qt::LeftButton)) {
+        if (!roomDrag_) {
+            const Graphic3d_Vec2i d = pos - dragPressPx_;
+            if (std::abs(d.x()) + std::abs(d.y()) < 4) return;
+            roomDrag_ = true;
+            typed_.clear();
+        }
+        updateRoomDrag(pos, e->modifiers());
+        return;
+    }
     if (partCand_ && (e->buttons() & Qt::LeftButton)) {
         if (!partDrag_) {
             const Graphic3d_Vec2i d = pos - dragPressPx_;
@@ -1628,6 +1712,8 @@ void OcctView::clickSelect(const QString& owner, bool additive) {
     } else {
         if (!enteredAsm_.isEmpty()) setEnteredAssembly(QString());
         if (!additive) ctx_->ClearSelected(false);
+        if (roomData_.contains(top)) showRoomHandles(top);
+        else clearRoomHandles();
         // всё изделие (или помещение, или линию) целиком
         QList<Handle(AIS_Shape)> parts;
         for (auto it = shapes_.cbegin(); it != shapes_.cend(); ++it)
@@ -1674,6 +1760,7 @@ bool OcctView::stepBackSelection() {
         return true;
     }
     if (sel.isEmpty()) return false;
+    clearRoomHandles();
     ctx_->ClearSelected(false);
     ctx_->UpdateCurrentViewer();
     update();
@@ -1970,9 +2057,151 @@ void OcctView::setModelDims(const std::vector<DimView>& dims) {
     update();
 }
 
+// ================= контур помещения мышью =================
+
+void OcctView::clearRoomHandles() {
+    for (auto& h : roomHandles_) ctx_->Remove(h, false);
+    roomHandles_.clear();
+    handlesRoom_.clear();
+}
+
+void OcctView::showRoomHandles(const QString& roomId) {
+    clearRoomHandles();
+    auto it = roomData_.find(roomId);
+    if (it == roomData_.end()) return;
+    handlesRoom_ = roomId;
+    const Room& r = it.value();
+    const int n = int(r.points.size());
+    const Quantity_Color col(0.13, 0.76, 0.90, Quantity_TOC_sRGB);
+    for (int i = 0; i < n; ++i) {
+        const auto& a = r.points[size_t(i)];
+        const auto& b = r.points[size_t((i + 1) % n)];
+        for (int k = 0; k < 2; ++k) {
+            const gp_Pnt p = k == 0 ? gp_Pnt(a[0], a[1], 5) : gp_Pnt((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, 5);
+            Handle(AIS_Shape) m = new AIS_Shape(BRepBuilderAPI_MakeVertex(p).Vertex());
+            m->Attributes()->SetPointAspect(new Prs3d_PointAspect(k == 0 ? Aspect_TOM_O_PLUS : Aspect_TOM_O, col, k == 0 ? 3.5 : 2.5));
+            m->SetZLayer(Graphic3d_ZLayerId_Topmost);
+            ctx_->Display(m, 0, -1, false);
+            roomHandles_.push_back(m);
+        }
+    }
+    emit dragInfo("Помещение: тяните углы ⊕ и середины стен ○ мышью (лучше на плане сверху) · Ctrl — по сетке, Shift — по оси");
+    view_->Invalidate();
+    update();
+}
+
+bool OcctView::pickRoomHandle(const Graphic3d_Vec2i& pos, int& kind, int& index) const {
+    auto it = roomData_.find(handlesRoom_);
+    if (it == roomData_.end()) return false;
+    const Room& r = it.value();
+    const int n = int(r.points.size());
+    double best = 11 * devicePixelRatioF();
+    bool found = false;
+    for (int i = 0; i < n; ++i) {
+        const auto& a = r.points[size_t(i)];
+        const auto& b = r.points[size_t((i + 1) % n)];
+        for (int k = 0; k < 2; ++k) {
+            const double x = k == 0 ? a[0] : (a[0] + b[0]) / 2, y = k == 0 ? a[1] : (a[1] + b[1]) / 2;
+            Standard_Integer px, py;
+            view_->Convert(x, y, 5.0, px, py);
+            const double d = std::hypot(px - pos.x(), py - pos.y());
+            if (d < best || (k == 0 && d < best + 2 && found && kind == 1)) {  // угол важнее середины рядом
+                best = d;
+                kind = k;
+                index = i;
+                found = true;
+            }
+        }
+    }
+    return found;
+}
+
+void OcctView::updateRoomDrag(const Graphic3d_Vec2i& pos, Qt::KeyboardModifiers mods) {
+    gp_Pnt p;
+    if (!planePoint(pos, gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1), p)) return;
+    Room r = roomDragStart_;
+    const int n = int(r.points.size());
+    const double tol = std::max(5.0, view_->Convert(12));
+    const bool grid = (mods & Qt::ControlModifier) && !(mods & Qt::AltModifier);
+    const double g = gridStep_ > 0 ? gridStep_ : 100.0;
+    QString how;
+    if (roomDragKind_ == 0) {
+        const auto start = r.points[size_t(roomDragIndex_)];
+        double x = start[0] + (p.X() - roomDragFrom_.X()), y = start[1] + (p.Y() - roomDragFrom_.Y());
+        if (mods & Qt::ShiftModifier) (std::fabs(x - start[0]) >= std::fabs(y - start[1]) ? y : x) = (std::fabs(x - start[0]) >= std::fabs(y - start[1]) ? start[1] : start[0]);
+        if (grid) {
+            x = std::round(x / g) * g;
+            y = std::round(y / g) * g;
+            how = "по сетке";
+        } else if (!(mods & Qt::AltModifier)) {
+            // выравнивание по соседним углам (прямые углы сохраняются)
+            double bx = tol, by = tol;
+            for (int j = 0; j < n; ++j) {
+                if (j == roomDragIndex_) continue;
+                const auto& q = r.points[size_t(j)];
+                if (std::fabs(q[0] - x) < bx) { bx = std::fabs(q[0] - x); x = q[0]; how = "по углу"; }
+                if (std::fabs(q[1] - y) < by) { by = std::fabs(q[1] - y); y = q[1]; how = "по углу"; }
+            }
+        }
+        moveCorner(r, roomDragIndex_, x, y);
+    } else {
+        const int i = roomDragIndex_;
+        const auto& a = r.points[size_t(i)];
+        const auto& b = r.points[size_t((i + 1) % n)];
+        const double L = std::hypot(b[0] - a[0], b[1] - a[1]);
+        if (L < 1e-9) return;
+        const double nx = (b[1] - a[1]) / L, ny = -(b[0] - a[0]) / L;  // наружу
+        double dist = (p.X() - roomDragFrom_.X()) * nx + (p.Y() - roomDragFrom_.Y()) * ny;
+        if (grid) { dist = std::round(dist / 10) * 10; how = "шаг 10 мм"; }
+        else dist = std::round(dist);
+        moveWall(r, i, dist);
+    }
+    std::string why;
+    const bool ok = contourValid(r, &why);
+    if (ok) roomDragNow_ = r;
+    showRoomPreview(ok ? r : roomDragNow_);
+    QStringList lens;
+    const int i = roomDragIndex_;
+    for (int k : {(i + n - 1) % n, i, (i + 1) % n})
+        if (roomDragKind_ == 0 ? (k == (i + n - 1) % n || k == i) : true)
+            lens << QString("стена %1: %2").arg(k + 1).arg(QString::number(wallLength(roomDragNow_, k), 'f', 0));
+    lens.removeDuplicates();
+    emit dragInfo((ok ? QString() : "⚠ " + QString::fromStdString(why) + "  ·  ") + lens.join(", ") + " мм" +
+                  (how.isEmpty() ? QString() : "  ·  " + how) +
+                  (roomDragKind_ == 1 ? "  ·  число+Enter — точный сдвиг" : "") + "  ·  Ctrl — сетка, Esc — отмена");
+}
+
+void OcctView::showRoomPreview(const Room& r) {
+    for (auto& o : roomPreview_) ctx_->Remove(o, false);
+    roomPreview_.clear();
+    const int n = int(r.points.size());
+    for (int i = 0; i < n; ++i) {
+        const auto& a = r.points[size_t(i)];
+        const auto& b = r.points[size_t((i + 1) % n)];
+        if (std::hypot(b[0] - a[0], b[1] - a[1]) < 1) continue;
+        Handle(AIS_Shape) s = new AIS_Shape(BRepBuilderAPI_MakeEdge(gp_Pnt(a[0], a[1], 6), gp_Pnt(b[0], b[1], 6)).Edge());
+        s->SetColor(Quantity_Color(0.13, 0.76, 0.90, Quantity_TOC_sRGB));
+        s->SetWidth(3);
+        s->SetZLayer(Graphic3d_ZLayerId_Topmost);
+        ctx_->Display(s, AIS_WireFrame, -1, false);
+        roomPreview_.push_back(s);
+        Handle(AIS_TextLabel) lbl = new AIS_TextLabel();
+        lbl->SetText(TCollection_ExtendedString(QString::number(std::hypot(b[0] - a[0], b[1] - a[1]), 'f', 0).toUtf8().constData(), Standard_True));
+        lbl->SetPosition(gp_Pnt((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, 8));
+        lbl->SetColor(Quantity_Color(1.0, 0.85, 0.3, Quantity_TOC_sRGB));
+        lbl->SetHeight(15);
+        lbl->SetZLayer(Graphic3d_ZLayerId_Topmost);
+        ctx_->Display(lbl, 0, -1, false);
+        roomPreview_.push_back(lbl);
+    }
+    view_->Invalidate();
+    update();
+}
+
 void OcctView::OnSelectionChanged(const Handle(AIS_InteractiveContext)& ctx, const Handle(V3d_View)&) {
     ctx->InitSelected();
     if (!ctx->MoreSelected()) {
+        clearRoomHandles();
         if (!enteredAsm_.isEmpty()) { setEnteredAssembly(QString()); emit dragInfo(QString()); }
         emit objectSelected(QString());
         return;

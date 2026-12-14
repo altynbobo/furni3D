@@ -1,5 +1,6 @@
 // Помещение (этап 2, часть 3): стены, углы, проверки шкафов относительно комнаты
 #include <QTemporaryDir>
+#include <cmath>
 
 #include "TestUtil.h"
 #include "furniture/CabinetGenerator.h"
@@ -155,6 +156,44 @@ int main() {
         CHECK(back.rooms[0].openings.size() == 1 && back.rooms[0].openings[0].kind == OpeningKind::Door &&
               back.rooms[0].openings[0].width == 900);
         CHECK(back.rooms[0].columns.size() == 1 && back.rooms[0].columns[0].name == "Стояк");
+    }
+    // правка контура
+    {
+        Room r = makeRectRoom(4000, 3000, 2700, 120);
+        CHECK_NEAR(wallLength(r, 0), 4000, 1e-9);
+        for (int i = 0; i < 4; ++i) CHECK_NEAR(cornerAngle(r, i), 90, 1e-9);
+        // длина передней стены 4500: правый передний угол уходит вправо, правая стена наклоняется
+        CHECK(setWallLength(r, 0, 4500));
+        CHECK_NEAR(r.points[1][0], 4500, 1e-9);
+        CHECK(!isRectRoom(r));
+        CHECK(contourValid(r));
+        // угол 90° в точке 1 возвращает прямоугольную стену 1 (длина сохраняется)
+        const double L1 = wallLength(r, 1);
+        CHECK(setCornerAngle(r, 1, 90));
+        CHECK_NEAR(r.points[2][0], 4500, 1e-6);
+        CHECK_NEAR(wallLength(r, 1), L1, 1e-6);
+        // сдвиг стены наружу на 200 — комната больше
+        Room q = makeRectRoom(4000, 3000, 2700, 120);
+        moveWall(q, 1, 200);  // правая стена
+        double w = 0, l = 0;
+        CHECK(isRectRoom(q, &w, &l) && std::fabs(w - 4200) < 1e-9 && std::fabs(l - 3000) < 1e-9);
+        // угол посередине задней стены, затем вдавить его — получится «ниша»
+        RoomOpening win;
+        win.id = newId(); win.wall = 2; win.offset = 3000; win.width = 600;  // ближе к концу задней стены
+        q.openings.push_back(win);
+        CHECK(insertCorner(q, 2, 0.5));
+        CHECK(q.points.size() == 5);
+        CHECK(q.openings[0].wall == 3 && std::fabs(q.openings[0].offset - 900) < 1e-6);  // 3000 − 2100
+        CHECK(removeCorner(q, 3));
+        CHECK(q.points.size() == 4);
+        CHECK(q.openings[0].wall == 2 && std::fabs(q.openings[0].offset - 3000) < 1e-6);
+        // самопересечение отклоняется
+        Room bad = makeRectRoom(4000, 3000);
+        moveCorner(bad, 2, 2000, -1000);  // задний правый угол — за переднюю стену: стены пересекаются
+        std::string why;
+        CHECK(!contourValid(bad, &why));
+        CHECK(!why.empty());
+        CHECK(!setWallLength(bad, 0, 5));  // слишком короткая
     }
     return testResult("test_room");
 }

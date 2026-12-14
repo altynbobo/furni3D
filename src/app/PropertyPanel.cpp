@@ -148,6 +148,76 @@ void PropertyPanel::showObject(const QString& id) {
                 for (auto* s : {sw, sl, sh, st}) if (s) connect(s, &QDoubleSpinBox::valueChanged, this, apply);
                 lay_->addWidget(sec);
 
+                // Контур: длины стен и углы — числами
+                {
+                    auto* csec = new Section(QString("Контур: стены и углы (%1)").arg(r.points.size()), !rect);
+                    auto* cl = new QVBoxLayout(csec->body());
+                    cl->setContentsMargins(4, 0, 4, 0);
+                    const int n = int(r.points.size());
+                    auto* t = new QTableWidget(n, 3);
+                    t->setHorizontalHeaderLabels({"Стена", "Длина, мм", "Угол в начале, °"});
+                    t->verticalHeader()->hide();
+                    t->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+                    for (int i = 0; i < n; ++i) {
+                        auto* k = new QTableWidgetItem(QString::number(i + 1));
+                        k->setFlags(k->flags() & ~Qt::ItemIsEditable);
+                        t->setItem(i, 0, k);
+                        auto* L = new QTableWidgetItem;
+                        L->setData(Qt::EditRole, std::round(wallLength(r, i) * 10) / 10);
+                        t->setItem(i, 1, L);
+                        auto* A = new QTableWidgetItem;
+                        A->setData(Qt::EditRole, std::round(cornerAngle(r, i) * 10) / 10);
+                        t->setItem(i, 2, A);
+                    }
+                    t->setMinimumHeight(std::min(260, 30 + 26 * n));
+                    cl->addWidget(t);
+                    auto* err = new QLabel;
+                    err->setWordWrap(true);
+                    err->setStyleSheet("color: #e06060");
+                    err->hide();
+                    auto commitRoom = [this, err](Room n2, const std::string& label) {
+                        std::string why;
+                        if (!contourValid(n2, &why)) {
+                            err->setText("Нельзя: " + Q(why));
+                            err->show();
+                            return;
+                        }
+                        QTimer::singleShot(0, this, [this, n2, label] { ctl_->setRoom(n2, label); });
+                    };
+                    connect(t, &QTableWidget::cellChanged, this, [this, t, r, commitRoom](int row, int col) {
+                        Room n2 = r;
+                        const double v = t->item(row, col)->data(Qt::EditRole).toDouble();
+                        bool ok = col == 1 ? setWallLength(n2, row, v) : col == 2 ? setCornerAngle(n2, row, v) : false;
+                        if (!ok) return;
+                        commitRoom(n2, "Помещение «" + r.name + "»: " + (col == 1 ? "длина стены " : "угол ") + std::to_string(row + 1));
+                    });
+                    auto* btns = new QHBoxLayout;
+                    auto* addC = new QPushButton("+ Угол на стене");
+                    addC->setToolTip("Разделить выбранную в таблице стену пополам — получится новый угол, его можно сдвинуть");
+                    auto* delC = new QPushButton("− Убрать угол");
+                    delC->setToolTip("Убрать угол в начале выбранной стены (две стены сольются)");
+                    btns->addWidget(addC);
+                    btns->addWidget(delC);
+                    cl->addLayout(btns);
+                    connect(addC, &QPushButton::clicked, this, [t, r, commitRoom] {
+                        Room n2 = r;
+                        if (insertCorner(n2, std::max(0, t->currentRow()), 0.5))
+                            commitRoom(n2, "Помещение «" + r.name + "»: добавлен угол");
+                    });
+                    connect(delC, &QPushButton::clicked, this, [t, r, commitRoom] {
+                        Room n2 = r;
+                        if (removeCorner(n2, std::max(0, t->currentRow())))
+                            commitRoom(n2, "Помещение «" + r.name + "»: убран угол");
+                    });
+                    cl->addWidget(err);
+                    auto* hint = new QLabel("Длина — конец стены сдвигается вдоль неё. Угол — стена поворачивается вокруг своего начала. "
+                                            "На плане (вид сверху) у выбранного помещения можно тянуть углы ■ и середины стен ● мышью.");
+                    hint->setWordWrap(true);
+                    hint->setStyleSheet("color: gray");
+                    cl->addWidget(hint);
+                    lay_->addWidget(csec);
+                }
+
                 // Проёмы и колонны
                 auto* osec = new Section(QString("Окна, двери, колонны (%1)").arg(r.openings.size() + r.columns.size()), true);
                 auto* ol = new QVBoxLayout(osec->body());

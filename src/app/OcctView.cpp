@@ -218,6 +218,8 @@ void OcctView::clearScene() {
     if (ctx_.IsNull()) return;
     ctx_->RemoveAll(false);
     enteredFrame_.Nullify();
+    grabMarker_.Nullify();
+    targetMarker_.Nullify();
     roomHandles_.clear();
     roomPreview_.clear();
     handlesRoom_.clear();
@@ -1287,6 +1289,14 @@ void OcctView::mousePressEvent(QMouseEvent* e) {
                         partCand_ = true;
                         partDrag_ = false;
                         dragPart_ = ownerId;
+                        // курсор «берёт» ближайшую характерную точку детали: угол, середину ребра, центр грани или центр
+                        double bestD = 1e18;
+                        for (const auto& c : charPoints(worldBox(ownerId), ownerId)) {
+                            Standard_Integer px, py;
+                            view_->Convert(c.p.X(), c.p.Y(), c.p.Z(), px, py);
+                            const double dd = std::hypot(px - pos.x(), py - pos.y()) + (c.kind == 3 ? 6 : 0);  // центр — чуть реже
+                            if (dd < bestD) { bestD = dd; grabPt_ = c.p; grabKind_ = c.kind; }
+                        }
                         return;
                     }
                 }
@@ -1538,6 +1548,14 @@ void OcctView::mouseMoveEvent(QMouseEvent* e) {
             partDrag_ = true;
             typed_.clear();
             collectPartBoxes(dragPart_);
+            // точки-цели: все видимые детали (и других изделий), стены, импортированные объекты
+            snapTargets_.clear();
+            for (auto it = shapes_.cbegin(); it != shapes_.cend(); ++it)
+                if (it.key() != dragPart_ && !floorKeys_.contains(it.key()) && it.value() != ground_ && ctx_->IsDisplayed(it.value())) {
+                    const auto pts = charPoints(worldBox(it.key()), it.key());
+                    snapTargets_.insert(snapTargets_.end(), pts.begin(), pts.end());
+                }
+            showMarker(grabMarker_, grabPt_, Quantity_Color(1.0, 0.55, 0.1, Quantity_TOC_sRGB), Aspect_TOM_O_PLUS, 3.5);
         }
         updatePartDrag(pos, e->modifiers());
         return;
@@ -1783,6 +1801,35 @@ bool OcctView::stepBackSelection() {
 
 // ================= деталь внутри изделия: перетаскивание и расстояния =================
 
+std::vector<OcctView::CharPt> OcctView::charPoints(const Box3& b, const QString& owner) {
+    std::vector<CharPt> out;
+    if (b.hi[0] < b.lo[0]) return out;
+    for (int ix = 0; ix < 3; ++ix)
+        for (int iy = 0; iy < 3; ++iy)
+            for (int iz = 0; iz < 3; ++iz) {
+                const int mids = (ix == 1) + (iy == 1) + (iz == 1);
+                out.push_back({gp_Pnt(b.lo[0] + (b.hi[0] - b.lo[0]) * ix / 2.0, b.lo[1] + (b.hi[1] - b.lo[1]) * iy / 2.0,
+                                      b.lo[2] + (b.hi[2] - b.lo[2]) * iz / 2.0),
+                               mids, owner});
+            }
+    return out;
+}
+
+void OcctView::showMarker(Handle(AIS_InteractiveObject)& m, const gp_Pnt& p, const Quantity_Color& c, Aspect_TypeOfMarker t, double scale) {
+    if (!m.IsNull()) ctx_->Remove(m, false);
+    Handle(AIS_Shape) s = new AIS_Shape(BRepBuilderAPI_MakeVertex(p).Vertex());
+    s->Attributes()->SetPointAspect(new Prs3d_PointAspect(t, c, scale));
+    s->SetZLayer(Graphic3d_ZLayerId_Topmost);
+    ctx_->Display(s, 0, -1, false);
+    m = s;
+}
+
+void OcctView::clearDragMarkers() {
+    if (!grabMarker_.IsNull()) { ctx_->Remove(grabMarker_, false); grabMarker_.Nullify(); }
+    if (!targetMarker_.IsNull()) { ctx_->Remove(targetMarker_, false); targetMarker_.Nullify(); }
+    snapTargets_.clear();
+}
+
 Box3 OcctView::worldBox(const QString& key) const {
     Box3 b;
     auto it = shapes_.find(key);
@@ -1826,7 +1873,37 @@ void OcctView::updatePartDrag(const Graphic3d_Vec2i& pos, Qt::KeyboardModifiers 
     QStringList how;
     static const char* an[] = {"X", "Y", "Z"};
     const double tol = std::max(4.0, view_->Convert(12));
+    // 1) магнит точка к точке: захваченная точка детали — к углу/середине/центру другой детали
+    bool pointSnapped = false;
+    if (snapOpt_.objects && !(mods & (Qt::AltModifier | Qt::ControlModifier))) {
+        const gp_Pnt P(grabPt_.X() + d[0], grabPt_.Y() + d[1], grabPt_.Z() + d[2]);
+        Standard_Integer ppx, ppy;
+        view_->Convert(P.X(), P.Y(), P.Z(), ppx, ppy);
+        double best = 14 * devicePixelRatioF();
+        const CharPt* hit = nullptr;
+        for (const auto& c : snapTargets_) {
+            Standard_Integer px, py;
+            view_->Convert(c.p.X(), c.p.Y(), c.p.Z(), px, py);
+            const double dd = std::hypot(px - ppx, py - ppy) + (c.kind == 3 ? 4 : 0);
+            if (dd < best) { best = dd; hit = &c; }
+        }
+        if (hit) {
+            d[0] = hit->p.X() - grabPt_.X();
+            d[1] = hit->p.Y() - grabPt_.Y();
+            d[2] = hit->p.Z() - grabPt_.Z();
+            static const char* kinds[] = {"угол", "середина ребра", "центр грани", "центр"};
+            static const char* mine[] = {"углом", "серединой ребра", "центром грани", "центром"};
+            const QString nm = partNames_.value(hit->owner, names_.value(hit->owner, "объекта"));
+            how << QString("%1 → %2 «%3»").arg(mine[grabKind_], kinds[hit->kind], nm);
+            showMarker(targetMarker_, hit->p, Quantity_Color(0.3, 0.9, 0.4, Quantity_TOC_sRGB), Aspect_TOM_RING1, 4.5);
+            pointSnapped = true;
+        } else if (!targetMarker_.IsNull()) {
+            ctx_->Remove(targetMarker_, false);
+            targetMarker_.Nullify();
+        }
+    }
     for (int k : {a1, a2}) {
+        if (pointSnapped) break;  // 2) иначе — грани: вплотную / заподлицо
         if (d[k] == 0 && (mods & Qt::ShiftModifier)) continue;
         if (std::fabs(d[k]) < tol * 0.6) { d[k] = 0; continue; }  // по этой оси не двигали — не притягивать
         if ((mods & Qt::ControlModifier) && !(mods & Qt::AltModifier)) {
@@ -1857,6 +1934,7 @@ void OcctView::updatePartDrag(const Graphic3d_Vec2i& pos, Qt::KeyboardModifiers 
         }
     }
     partDelta_ = gp_Vec(d[0], d[1], d[2]);
+    showMarker(grabMarker_, grabPt_.Translated(partDelta_), Quantity_Color(1.0, 0.55, 0.1, Quantity_TOC_sRGB), Aspect_TOM_O_PLUS, 3.5);
     if (auto it = shapes_.find(dragPart_); it != shapes_.end()) {
         gp_Trsf tr;
         tr.SetTranslation(partDelta_);
@@ -1874,6 +1952,7 @@ void OcctView::updatePartDrag(const Graphic3d_Vec2i& pos, Qt::KeyboardModifiers 
 
 void OcctView::finishPartDrag(const gp_Vec& w) {
     partDrag_ = partCand_ = false;
+    clearDragMarkers();
     typed_.clear();
     emit dragInfo(QString());
     const QString part = dragPart_;
@@ -1885,6 +1964,7 @@ void OcctView::finishPartDrag(const gp_Vec& w) {
 
 void OcctView::cancelPartDrag() {
     partDrag_ = partCand_ = false;
+    clearDragMarkers();
     typed_.clear();
     if (auto it = shapes_.find(dragPart_); it != shapes_.end()) ctx_->SetLocation(it.value(), TopLoc_Location());
     showPartDistances(dragPart_, gp_Vec());

@@ -197,6 +197,15 @@ private:
     Box3 worldBox(const QString& key) const;
     void collectPartBoxes(const QString& partId);
     void updatePartDrag(const Graphic3d_Vec2i& pos, Qt::KeyboardModifiers mods);
+    // захват за характерную точку и магнит к точкам других деталей
+    struct CharPt { gp_Pnt p; int kind; QString owner; };  // kind: 0 угол, 1 середина ребра, 2 центр грани, 3 центр
+    static std::vector<CharPt> charPoints(const Box3& b, const QString& owner);
+    gp_Pnt grabPt_;
+    int grabKind_ = 3;
+    std::vector<CharPt> snapTargets_;
+    Handle(AIS_InteractiveObject) grabMarker_, targetMarker_;
+    void showMarker(Handle(AIS_InteractiveObject)& m, const gp_Pnt& p, const Quantity_Color& c, Aspect_TypeOfMarker t, double scale);
+    void clearDragMarkers();
     void finishPartDrag(const gp_Vec& worldDelta);
     void cancelPartDrag();
     void showPartDistances(const QString& partId, const gp_Vec& offset);

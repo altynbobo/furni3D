@@ -731,6 +731,39 @@ void MainWindow::buildActions() {
     for (QAction* a : {aNew, aOpen, aSave}) tbFile->addAction(a);
     tbFile->addSeparator();
     for (QAction* a : {actUndo_, actRedo_, aDel}) tbFile->addAction(a);
+    // Режим выбора: изделие целиком или деталь первым щелчком (F4 — переключить)
+    QToolBar* tbSel = bar("Выбор", "tbSelect");
+    {
+        auto* grp = new QActionGroup(this);
+        grp->setExclusive(true);
+        QAction* selAsm = new QAction(icon("assembly"), "Изделие", grp);
+        QAction* selPart = new QAction(icon("part"), "Деталь", grp);
+        selAsm->setCheckable(true);
+        selPart->setCheckable(true);
+        selAsm->setToolTip("Выбор изделия: щелчок выбирает шкаф целиком (двойной щелчок — деталь). F4 — переключить");
+        selPart->setToolTip("Выбор детали: щелчок сразу выбирает деталь (её свойства, присадка, перетаскивание). F4 — переключить");
+        const bool part = QSettings().value("ui/selectParts", false).toBool();
+        (part ? selPart : selAsm)->setChecked(true);
+        view_->setPartSelectMode(part);
+        auto apply = [this, selPart] {
+            const bool on = selPart->isChecked();
+            view_->setPartSelectMode(on);
+            QSettings().setValue("ui/selectParts", on);
+            statusBar()->showMessage(on ? "Выбор: деталь — щелчок сразу выбирает деталь" : "Выбор: изделие — щелчок выбирает изделие целиком", 4000);
+        };
+        connect(selAsm, &QAction::toggled, this, apply);
+        connect(selPart, &QAction::toggled, this, apply);
+        auto* toggle = new QAction("Переключить выбор: изделие / деталь", this);
+        toggle->setShortcut(QKeySequence("F4"));
+        connect(toggle, &QAction::triggered, this, [selAsm, selPart] { (selPart->isChecked() ? selAsm : selPart)->setChecked(true); });
+        addAction(toggle);
+        edit->addSeparator();
+        edit->addAction(selAsm);
+        edit->addAction(selPart);
+        edit->addAction(toggle);
+        tbSel->addAction(selAsm);
+        tbSel->addAction(selPart);
+    }
     QToolBar* tbEdit = bar("Изделие", "tbEdit");
     for (QAction* a : {aRot, aMirror, aDup}) tbEdit->addAction(a);
     QToolBar* tbBuild = bar("Построение", "tbBuild");

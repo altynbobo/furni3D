@@ -68,6 +68,9 @@ public:
     void selectObject(const Id& id);    // выделить из дерева/журнала
     // Линейка: два щелчка с привязкой к углам, серединам рёбер и центрам граней деталей
     void setRulerMode(bool on);
+    // Режим выбора: изделие целиком (по умолчанию) или сразу деталь первым щелчком
+    void setPartSelectMode(bool on) { partMode_ = on; }
+    bool partSelectMode() const { return partMode_; }
     bool rulerMode() const { return ruler_; }
     // Закреплённые размеры модели (точки уже в мировых координатах)
     void setModelDims(const std::vector<DimView>& dims);
@@ -227,6 +230,7 @@ private:
     std::vector<DimView> modelDimData_;
     // Уровни выбора: щелчок — изделие целиком; двойной щелчок — «вход» в изделие и выбор детали
     QString enteredAsm_;                 // изделие, внутри которого выбираем детали (пусто — уровень изделий)
+    bool partMode_ = false;              // режим «Деталь»: щелчок сразу выбирает деталь
     Handle(AIS_Shape) enteredFrame_;     // рамка вокруг изделия, в которое вошли
     QString detectedOwner(const Graphic3d_Vec2i& pos);
     void clickSelect(const QString& ownerId, bool additive);

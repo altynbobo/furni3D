@@ -1273,6 +1273,8 @@ void OcctView::mousePressEvent(QMouseEvent* e) {
                 dragPressPx_ = pos;
                 // внутри «вошедшего» изделия тянем деталь, а не изделие
                 const QString ownerId = QString::fromUtf8(owner->ToCString());
+                if (partMode_ && partAssembly_.contains(ownerId) && partAssembly_.value(ownerId) != enteredAsm_)
+                    setEnteredAssembly(partAssembly_.value(ownerId));  // режим «Деталь»: тянем деталь сразу
                 if (!enteredAsm_.isEmpty() && partAssembly_.value(ownerId) == enteredAsm_ && !lockedIds_.contains(enteredAsm_)) {
                     gp_Pnt picked(0, 0, 0);
                     if (ctx_->MainSelector()->NbPicked() > 0) picked = ctx_->MainSelector()->PickedPoint(1);
@@ -1704,6 +1706,8 @@ void OcctView::setEnteredAssembly(const QString& asmId) {
 void OcctView::clickSelect(const QString& owner, bool additive) {
     if (owner.isEmpty()) return;
     const QString top = topOf(owner);
+    // режим «Деталь»: щелчок по детали сразу «входит» в её изделие
+    if (partMode_ && partAssembly_.contains(owner) && top != enteredAsm_) setEnteredAssembly(top);
     const bool partLevel = !enteredAsm_.isEmpty() && top == enteredAsm_ && partAssembly_.contains(owner);
     if (partLevel) {
         if (!additive) ctx_->ClearSelected(false);
@@ -1751,6 +1755,15 @@ void OcctView::mouseDoubleClickEvent(QMouseEvent* e) {
 bool OcctView::stepBackSelection() {
     if (ctx_.IsNull()) return false;
     const QStringList sel = selectedOwners();
+    if (!enteredAsm_.isEmpty() && partMode_) {  // режим «Деталь»: Esc просто снимает выбор
+        setEnteredAssembly(QString());
+        ctx_->ClearSelected(false);
+        ctx_->UpdateCurrentViewer();
+        update();
+        emit dragInfo(QString());
+        emit objectSelected(QString());
+        return true;
+    }
     if (!enteredAsm_.isEmpty()) {  // из детали — обратно к изделию
         const QString a = enteredAsm_;
         setEnteredAssembly(QString());

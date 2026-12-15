@@ -211,6 +211,10 @@ private:
     Handle(AIS_InteractiveObject) grabMarker_, targetMarker_;
     void showMarker(Handle(AIS_InteractiveObject)& m, const gp_Pnt& p, const Quantity_Color& c, Aspect_TypeOfMarker t, double scale);
     void clearDragMarkers();
+    // характерные точки всех видимых деталей и объектов (для магнита вспомогательных линий)
+    std::vector<CharPt> allCharPoints() const;
+    bool nearestCharPoint(const Graphic3d_Vec2i& pos, CharPt& out) const;
+    std::vector<CharPt> guidePts_;     // кэш на время перетаскивания линии
     void finishPartDrag(const gp_Vec& worldDelta);
     void cancelPartDrag();
     void showPartDistances(const QString& partId, const gp_Vec& offset);

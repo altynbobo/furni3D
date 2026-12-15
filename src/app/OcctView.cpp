@@ -694,6 +694,7 @@ void OcctView::setGuidesVisible(bool on) {
 }
 
 void OcctView::setGuideTool(GuideTool t) {
+    if (!targetMarker_.IsNull()) { ctx_->Remove(targetMarker_, false); targetMarker_.Nullify(); }
     guideTool_ = t;
     typed_.clear();
     setCursor(t == GuideTool::None ? Qt::ArrowCursor : Qt::CrossCursor);
@@ -1119,6 +1120,35 @@ void OcctView::updateGuideDrag(const Graphic3d_Vec2i& pos, Qt::KeyboardModifiers
         const double g = gridForCtrl();
         c = std::round(c / g) * g;
         how = QString("по сетке %1").arg(g, 0, 'f', 0);
+    } else if (!(mods & Qt::AltModifier) && snapOpt_.objects && !guidePts_.empty()) {
+        // магнит к краям и центрам деталей: линия проходит через угол, середину ребра или центр грани
+        const double tol = std::max(3.0, view_->Convert(10));
+        double best = tol;
+        const double c0 = c;
+        const CharPt* hit = nullptr;
+        for (const auto& q : guidePts_) {
+            const double v = gp_Vec(gp_Pnt(0, 0, 0), q.p).Dot(guidePerp_);
+            // при равенстве — край предпочтительнее центра
+            const double dd = std::fabs(v - c0) + (q.kind >= 2 ? 0.01 : 0);
+            if (dd < best) { best = dd; c = v; hit = &q; }
+        }
+        if (hit) {
+            static const char* kinds[] = {"край", "середина", "центр", "центр"};
+            const QString nm = partNames_.value(hit->owner, names_.value(hit->owner, "объекта"));
+            // для координатной линии точнее: край/центр по оси
+            QString k = kinds[hit->kind];
+            if (axis >= 0) {
+                Box3 b = worldBox(hit->owner);
+                const double lo = b.lo[axis], hi = b.hi[axis];
+                k = std::fabs(c - (lo + hi) / 2) < 0.05 && hi - lo > 0.1 ? "центр" : "край";
+            }
+            how = k + " «" + nm + "»";
+            showMarker(targetMarker_, hit->p, Quantity_Color(0.3, 0.9, 0.4, Quantity_TOC_sRGB), Aspect_TOM_RING1, 4.5);
+        } else if (!targetMarker_.IsNull()) {
+            ctx_->Remove(targetMarker_, false);
+            targetMarker_.Nullify();
+        }
+        if (!hit && std::fabs(c) < tol) { c = 0; how = "к началу координат"; }
     } else if (!(mods & Qt::AltModifier) && axis >= 0) {
         // к краям изделий и стен
         const double tol = std::max(5.0, view_->Convert(12));
@@ -1149,6 +1179,8 @@ void OcctView::updateGuideDrag(const Graphic3d_Vec2i& pos, Qt::KeyboardModifiers
 
 void OcctView::finishGuideDrag(double shift) {
     guideDrag_ = false;
+    clearDragMarkers();
+    guidePts_.clear();
     typed_.clear();
     emit dragInfo(QString());
     if (Handle(AIS_Shape) s = guideShapes_.value(dragTop_); !s.IsNull()) ctx_->SetLocation(s, TopLoc_Location());
@@ -1168,6 +1200,13 @@ void OcctView::mousePressEvent(QMouseEvent* e) {
         const gp_Dir n = gp_Dir(gp_Vec(h).Crossed(gp_Vec(v)));
         gp_Pnt pt;
         if (planePoint(pos, gp_Pnt(0, 0, 0), n, pt)) {
+            // магнит к краям и центрам деталей (F3, без Alt): точка — проекция характерной точки на плоскость вида
+            CharPt cp;
+            if (snapOpt_.objects && !(e->modifiers() & Qt::AltModifier) && nearestCharPoint(pos, cp)) {
+                const gp_Vec nv(n);
+                const double t = gp_Vec(gp_Pnt(0, 0, 0), cp.p).Dot(nv);
+                pt = cp.p.Translated(-nv * t);
+            }
             ctx_->MoveTo(pos.x(), pos.y(), view_, false);
             QString picked;
             if (ctx_->HasDetected() && ctx_->DetectedInteractive() != ground_)
@@ -1593,6 +1632,22 @@ void OcctView::mouseMoveEvent(QMouseEvent* e) {
         return;
     }
     if (ruler_ && !(e->buttons() & (Qt::LeftButton | Qt::MiddleButton | Qt::RightButton))) updateRuler(pos);
+    // построение линии: маркер точки, к которой притянет щелчок
+    if (guideTool_ != GuideTool::None && !(e->buttons() & (Qt::LeftButton | Qt::MiddleButton | Qt::RightButton))) {
+        CharPt cp;
+        if (snapOpt_.objects && !(e->modifiers() & Qt::AltModifier) && nearestCharPoint(pos, cp)) {
+            showMarker(targetMarker_, cp.p, Quantity_Color(0.3, 0.9, 0.4, Quantity_TOC_sRGB), Aspect_TOM_RING1, 4.5);
+            static const char* kinds[] = {"угол", "середина ребра", "центр грани", "центр"};
+            emit dragInfo(QString("Линия пройдёт через: %1 «%2» · Alt — без привязки")
+                              .arg(kinds[cp.kind], partNames_.value(cp.owner, names_.value(cp.owner, "объекта"))));
+        } else if (!targetMarker_.IsNull()) {
+            ctx_->Remove(targetMarker_, false);
+            targetMarker_.Nullify();
+            emit dragInfo(QString());
+        }
+        view_->Invalidate();
+        update();
+    }
     if (dragCandidate_ && (e->buttons() & Qt::LeftButton) && guideShapes_.contains(dragTop_)) {
         if (!guideDrag_) {
             const Graphic3d_Vec2i d = pos - dragPressPx_;
@@ -1601,6 +1656,7 @@ void OcctView::mouseMoveEvent(QMouseEvent* e) {
             typed_.clear();
             dragIds_.clear();
             collectDragBoxes();  // все изделия — кандидаты привязки
+            guidePts_ = allCharPoints();
         }
         updateGuideDrag(pos, e->modifiers());
         return;
@@ -1854,6 +1910,28 @@ void OcctView::showMarker(Handle(AIS_InteractiveObject)& m, const gp_Pnt& p, con
     s->SetZLayer(Graphic3d_ZLayerId_Topmost);
     ctx_->Display(s, 0, -1, false);
     m = s;
+}
+
+std::vector<OcctView::CharPt> OcctView::allCharPoints() const {
+    std::vector<CharPt> out;
+    for (auto it = shapes_.cbegin(); it != shapes_.cend(); ++it)
+        if (!floorKeys_.contains(it.key()) && it.value() != ground_ && ctx_->IsDisplayed(it.value())) {
+            const auto pts = charPoints(worldBox(it.key()), it.key());
+            out.insert(out.end(), pts.begin(), pts.end());
+        }
+    return out;
+}
+
+bool OcctView::nearestCharPoint(const Graphic3d_Vec2i& pos, CharPt& out) const {
+    double best = 14 * devicePixelRatioF();
+    bool found = false;
+    for (const auto& c : allCharPoints()) {
+        Standard_Integer px, py;
+        view_->Convert(c.p.X(), c.p.Y(), c.p.Z(), px, py);
+        const double d = std::hypot(px - pos.x(), py - pos.y()) + (c.kind == 3 ? 4 : 0);
+        if (d < best) { best = d; out = c; found = true; }
+    }
+    return found;
 }
 
 void OcctView::clearDragMarkers() {

@@ -1,5 +1,8 @@
 #include "OcctView.h"
 
+#include <QEasingCurve>
+#include <QVariantAnimation>
+
 #include <AIS_InteractiveObject.hxx>
 #include <AIS_TextLabel.hxx>
 #include <gp_Pln.hxx>
@@ -1932,6 +1935,48 @@ bool OcctView::nearestCharPoint(const Graphic3d_Vec2i& pos, CharPt& out) const {
         if (d < best) { best = d; out = c; found = true; }
     }
     return found;
+}
+
+// ================= анимация фасадов =================
+
+void OcctView::setFrontAnims(const std::vector<FrontAnim>& a) {
+    // старые положения сбросить (детали могли исчезнуть или перестроиться)
+    for (const auto& f : fronts_)
+        if (auto it = shapes_.find(f.partId); it != shapes_.end()) ctx_->SetLocation(it.value(), TopLoc_Location());
+    fronts_ = a;
+    applyFronts(frontsT_);
+}
+
+void OcctView::setFrontsOpen(bool open, bool animate) {
+    frontsOpen_ = open;
+    if (!frontsAnim_) {
+        frontsAnim_ = new QVariantAnimation(this);
+        frontsAnim_->setEasingCurve(QEasingCurve::InOutCubic);
+        connect(frontsAnim_, &QVariantAnimation::valueChanged, this, [this](const QVariant& v) { applyFronts(v.toDouble()); });
+    }
+    frontsAnim_->stop();
+    const double target = open ? 1.0 : 0.0;
+    if (!animate) { applyFronts(target); return; }
+    frontsAnim_->setStartValue(frontsT_);
+    frontsAnim_->setEndValue(target);
+    frontsAnim_->setDuration(int(900 * std::fabs(target - frontsT_)) + 1);
+    frontsAnim_->start();
+}
+
+void OcctView::applyFronts(double t) {
+    frontsT_ = t;
+    for (const auto& f : fronts_) {
+        auto it = shapes_.find(f.partId);
+        if (it == shapes_.end()) continue;
+        gp_Trsf tr;
+        if (f.rotate) tr.SetRotation(gp_Ax1(f.axisPt, gp_Dir(0, 0, 1)), f.angleDeg * t * M_PI / 180.0);
+        else tr.SetTranslation(f.slide * t);
+        ctx_->SetLocation(it.value(), t == 0 ? TopLoc_Location() : TopLoc_Location(tr));
+    }
+    ctx_->ClearDetected(false);   // подсветка под курсором осталась бы на старом месте
+    if (ctx_->NbSelected() > 0) ctx_->HilightSelected(false);
+    view_->Invalidate();
+    update();
 }
 
 void OcctView::clearDragMarkers() {

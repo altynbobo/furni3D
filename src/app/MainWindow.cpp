@@ -4,6 +4,8 @@
 #include "app/DrawingDialog.h"
 #include "app/DrawingEditor.h"
 #include "app/HardwareCatalog.h"
+#include <cstring>
+#include <map>
 #include <set>
 #include <QListWidget>
 #include <QPushButton>
@@ -911,6 +913,19 @@ void MainWindow::buildActions() {
     connect(view_, &OcctView::rulerEnded, this, [aRuler] { QSignalBlocker b(aRuler); aRuler->setChecked(false); });
     connect(view_, &OcctView::mateEnded, this, [aMate] { QSignalBlocker b(aMate); aMate->setChecked(false); });
     connect(view_, &OcctView::matePicked, this, [this](const DimPick& a, const DimPick& b) { mateDialog(a, b); });
+
+    // Анимация фасадов: двери открываются на петлях, ящики выдвигаются
+    QAction* aFronts = act(vw, "Открыть фасады (анимация)", QKeySequence("O"), [] {});
+    aFronts->setIcon(icon("cabinet"));
+    aFronts->setCheckable(true);
+    aFronts->setToolTip("Открыть/закрыть фасады (O): двери поворачиваются на петлях, ящики выдвигаются");
+    tbStyle->addAction(aFronts);
+    connect(aFronts, &QAction::toggled, this, [this](bool on) {
+        updateFrontAnims();
+        view_->setFrontsOpen(on);
+        statusBar()->showMessage(on ? "Фасады открыты (O — закрыть)" : "Фасады закрыты", 2500);
+    });
+    connect(ctl_, &SceneController::shapesReady, this, [this] { updateFrontAnims(); });
     connect(view_, &OcctView::dimPicked, this, [this](const DimPick& a, const DimPick& b, int axis) {
         auto anc = [](const DimPick& p) {
             DimAnchor x;
@@ -2109,6 +2124,54 @@ void MainWindow::mateDialog(const DimPick& a, const DimPick& b) {
     const QString pid = a.partId;
     if (!ctl_->addMate(pa->id, {a.x, a.y, a.z}, pb->id, {b.x, b.y, b.z}, {sp[0]->value(), sp[1]->value(), sp[2]->value()}).empty())
         view_->selectObject(pid.toStdString());
+}
+
+// Анимация фасадов: для каждой двери — ось петель (сторона — по чашкам петель), для ящика — выдвижение всех его деталей
+void MainWindow::updateFrontAnims() {
+    std::vector<FrontAnim> out;
+    const Project& prj = ctl_->project();
+    for (const auto& g : ctl_->generated()) {
+        const Assembly* a = prj.assembly(g.assemblyId);
+        if (!a) continue;
+        const Placement& pl = a->placement;
+        const double ang = pl.rotZ * M_PI / 180.0, c = std::cos(ang), s = std::sin(ang);
+        auto toWorld = [&](double x, double y, double z) { return gp_Pnt(pl.x + c * x - s * y, pl.y + s * x + c * y, pl.z + z); };
+        // ящики: ключ ящика → длина направляющей
+        std::map<std::string, double> runner;
+        for (const auto& p : g.parts)
+            if (p.roleKey.rfind("dside.L.", 0) == 0) runner[p.roleKey.substr(8)] = p.length;
+        for (const auto& p : g.parts) {
+            const auto e = p.extent();
+            if (p.role == PartRole::Door) {
+                // петли — где чашки; без чашек — по названию («правая» — справа)
+                int left = 0, right = 0;
+                for (const auto& o : p.ops)
+                    if (o.purpose == "чашка петли") (o.p1 < p.length / 2 ? left : right)++;
+                bool hingeLeft = left || right ? left >= right : p.roleKey.size() < 2 || p.roleKey.substr(p.roleKey.size() - 2) != ".R";
+                FrontAnim f;
+                f.partId = QString::fromStdString(p.id);
+                f.rotate = true;
+                f.axisPt = toWorld(hingeLeft ? p.x0 : p.x0 + e[0], p.y0, p.z0);
+                f.angleDeg = hingeLeft ? -100 : 100;
+                out.push_back(f);
+                continue;
+            }
+            if (p.role != PartRole::DrawerFront && p.role != PartRole::DrawerSide && p.role != PartRole::DrawerBack &&
+                p.role != PartRole::DrawerBottom)
+                continue;
+            std::string dk;
+            for (const char* pre : {"dfront.", "dside.L.", "dside.R.", "dfrontin.", "dback.", "dbottom."})
+                if (p.roleKey.rfind(pre, 0) == 0) { dk = p.roleKey.substr(std::strlen(pre)); break; }
+            if (dk.empty()) continue;
+            const double len = runner.count(dk) ? runner[dk] : 400;
+            FrontAnim f;
+            f.partId = QString::fromStdString(p.id);
+            f.rotate = false;
+            f.slide = gp_Vec(s * len * 0.75, -c * len * 0.75, 0);   // (0, −выдвижение, 0) в осях изделия
+            out.push_back(f);
+        }
+    }
+    view_->setFrontAnims(out);
 }
 
 }  // namespace f3d

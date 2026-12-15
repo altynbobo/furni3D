@@ -37,6 +37,7 @@ protected:
 
 private:
     void mateDialog(const DimPick& a, const DimPick& b);   // смещение для связи «точка к точке»
+    void updateFrontAnims();                                // оси петель и выдвижение ящиков — по текущей модели
     void buildActions();
     void buildDocks();
     void buildStatusBar();

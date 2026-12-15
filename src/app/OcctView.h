@@ -11,6 +11,7 @@
 #include <QHash>
 #include <QSet>
 #include <QStringList>
+class QVariantAnimation;
 #include <QImage>
 #include <QTimer>
 #include <QWidget>
@@ -34,6 +35,14 @@ struct DimPick {
     double x = 0, y = 0, z = 0;
 };
 struct DimView { QString id; gp_Pnt a, b; };
+// Анимация фасадов: дверь поворачивается вокруг оси петель, ящик выдвигается
+struct FrontAnim {
+    QString partId;
+    bool rotate = true;
+    gp_Pnt axisPt;           // для двери: точка оси петель (ось — вертикаль)
+    double angleDeg = 0;     // для двери: угол открывания со знаком
+    gp_Vec slide;            // для ящика: вектор выдвижения
+};
 
 class OcctView : public QWidget, public AIS_ViewController {
     Q_OBJECT
@@ -75,6 +84,10 @@ public:
     // Позиционирование «точка к точке»: точка детали → точка другой детали того же изделия
     void setMateMode(bool on);
     bool mateMode() const { return mate_; }
+    // Фасады: задать список и открыть/закрыть с анимацией (animate=false — сразу)
+    void setFrontAnims(const std::vector<FrontAnim>& a);
+    void setFrontsOpen(bool open, bool animate = true);
+    bool frontsOpen() const { return frontsOpen_; }
     // Закреплённые размеры модели (точки уже в мировых координатах)
     void setModelDims(const std::vector<DimView>& dims);
     // Выбранные изделия и импортированные объекты (верхний уровень, без повторов)
@@ -224,6 +237,11 @@ private:
     // линейка
     bool ruler_ = false;
     bool mate_ = false;
+    std::vector<FrontAnim> fronts_;
+    bool frontsOpen_ = false;
+    double frontsT_ = 0;
+    ::QVariantAnimation* frontsAnim_ = nullptr;
+    void applyFronts(double t);
     int rulerStage_ = 0, rulerAxis_ = -1;
     DimPick rulerA_, rulerB_;
     Handle(AIS_InteractiveObject) rulerDim_, rulerMarker_;

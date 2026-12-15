@@ -5,6 +5,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QSaveFile>
+#include <algorithm>
 #include <set>
 
 namespace f3d {
@@ -226,6 +227,14 @@ QJsonObject assemblyToJson(const Assembly& a) {
                                   {"material", qs(c.materialId)}, {"edges", edgesJson(c.edges)}});
         ao["customParts"] = cp;
     }
+    if (!a.mates.empty()) {
+        QJsonArray ms;
+        auto arr = [](const std::array<double, 3>& v) { return QJsonArray{v[0], v[1], v[2]}; };
+        for (const auto& m : a.mates)
+            ms.append(QJsonObject{{"id", qs(m.id)}, {"part", qs(m.part)}, {"target", qs(m.target)},
+                                  {"partPoint", arr(m.pf)}, {"targetPoint", arr(m.tf)}, {"offset", arr(m.off)}});
+        ao["mates"] = ms;
+    }
     return ao;
 }
 
@@ -283,6 +292,26 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
         c.materialId = ss(x["material"]);
         c.edges = edgesFrom(x["edges"].toArray());
         a.customParts.push_back(c);
+    }
+    for (const auto& mv : o["mates"].toArray()) {
+        const QJsonObject x = mv.toObject();
+        PartMate m;
+        m.id = ss(x["id"]); m.part = ss(x["part"]); m.target = ss(x["target"]);
+        auto rd = [&](const char* k, std::array<double, 3>& v, bool frac) {
+            const QJsonArray q = x[k].toArray();
+            if (q.size() != 3) return false;
+            for (int i = 0; i < 3; ++i) {
+                v[i] = q[i].toDouble();
+                if (frac) v[i] = std::clamp(v[i], 0.0, 1.0);
+            }
+            return true;
+        };
+        if (m.id.empty() || m.part.empty() || m.target.empty() || !rd("partPoint", m.pf, true) || !rd("targetPoint", m.tf, true)) {
+            diag.add(Severity::Warning, "file.mate", "Повреждённая связь «точка к точке» в изделии «" + a.name + "» пропущена", a.id);
+            continue;
+        }
+        rd("offset", m.off, false);
+        a.mates.push_back(m);
     }
     return a;
 }

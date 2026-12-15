@@ -109,6 +109,12 @@ const char* hardwareName(HardwareKind k) {
     return "";
 }
 
+std::string matePointName(const std::array<double, 3>& f) {
+    int mids = 0;
+    for (double v : f) if (v > 0.01 && v < 0.99) ++mids;
+    return mids == 0 ? "угол" : mids == 1 ? "середина ребра" : mids == 2 ? "центр грани" : "центр";
+}
+
 std::array<double, 3> Part::extent() const {
     switch (orient) {
         case PanelOrient::Horizontal: return {length, width, thickness};

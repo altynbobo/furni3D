@@ -445,6 +445,7 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
         g.notes.push_back("Зеркальное исполнение: секции, петли и ящики отражены по ширине");
     }
     applyManualEdits(prj, a, g);   // размеры, положение, удаление, свои детали
+    applyMates(a, g);              // связи «точка к точке»
     applyJoints(prj, a, g);        // крепёж на стыках и полкодержатели — по фактической геометрии
     applyManualOps(a, g);          // отверстия, добавленные/убранные вручную
     return g;
@@ -548,6 +549,40 @@ void applyManualEdits(const Project& prj, const Assembly& a, GeneratedAssembly& 
     if (edited || removed || !a.customParts.empty())
         g.notes.push_back("Ручные правки: изменено " + std::to_string(edited) + ", удалено " + std::to_string(removed) +
                           ", своих деталей " + std::to_string(a.customParts.size()));
+}
+
+void applyMates(const Assembly& a, GeneratedAssembly& g) {
+    if (a.mates.empty()) return;
+    auto find = [&](const std::string& key) -> Part* {
+        for (auto& p : g.parts) if (p.roleKey == key) return &p;
+        return nullptr;
+    };
+    auto point = [](const Part& p, const std::array<double, 3>& f) {
+        const auto e = p.extent();
+        return std::array<double, 3>{p.x0 + f[0] * e[0], p.y0 + f[1] * e[1], p.z0 + f[2] * e[2]};
+    };
+    // цепочки (A к B, B к C) — повторяем, пока положения не установятся; кольцо связей — ошибка
+    std::set<std::string> bad;
+    bool settled = false;
+    for (int pass = 0; pass < int(a.mates.size()) + 2 && !settled; ++pass) {
+        settled = true;
+        for (const auto& m : a.mates) {
+            Part* p = find(m.part);
+            Part* t = find(m.target);
+            if (!p || !t || p == t) { bad.insert(m.id); continue; }
+            const auto pp = point(*p, m.pf), tp = point(*t, m.tf);
+            const double dx = tp[0] + m.off[0] - pp[0], dy = tp[1] + m.off[1] - pp[1], dz = tp[2] + m.off[2] - pp[2];
+            if (std::fabs(dx) + std::fabs(dy) + std::fabs(dz) < 1e-6) continue;
+            p->x0 += dx; p->y0 += dy; p->z0 += dz;
+            p->edited = true;
+            settled = false;
+        }
+    }
+    if (!settled)
+        g.diag.add(Severity::Warning, "mate.loop", "Связи «точка к точке» замкнуты в кольцо — положение деталей не определено; удалите одну из связей", a.id);
+    for (const auto& m : a.mates)
+        if (bad.count(m.id))
+            g.diag.add(Severity::Info, "mate.orphan", "Связь детали «" + m.part + "» с «" + m.target + "» не применена: одной из деталей нет в изделии", a.id);
 }
 
 static void swapLeftRight(std::string& s) {

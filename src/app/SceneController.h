@@ -73,6 +73,13 @@ public:
     bool removePart(const Id& partId);
     bool restorePart(const Id& asmId, const std::string& roleKey);
     Id addCustomPart(const Id& asmId, const CustomPart& c);
+    // Связь «точка к точке»: точки — мировые координаты (из привязки), смещение — мм в осях изделия
+    bool partPointFractions(const Id& partId, const std::array<double, 3>& world, std::array<double, 3>& frac) const;
+    std::array<double, 3> worldToAssembly(const Id& asmId, const std::array<double, 3>& world, bool vector = false) const;
+    Id addMate(const Id& partId, const std::array<double, 3>& worldA, const Id& targetId, const std::array<double, 3>& worldB,
+               const std::array<double, 3>& off);
+    bool setMateOffset(const Id& asmId, const Id& mateId, const std::array<double, 3>& off);
+    bool removeMate(const Id& asmId, const Id& mateId);
     // Ручная правка присадки детали: добавить, изменить (автоматическое отверстие заменяется ручным), удалить, вернуть
     Id addPartOp(const Id& partId, const Operation& op);
     bool setPartOp(const Id& partId, const Operation& op);

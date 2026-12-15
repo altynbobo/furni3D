@@ -944,6 +944,54 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
     if (locked) f->addRow(new QLabel("Изделие заблокировано — правка недоступна"));
     lay_->addWidget(box);
 
+    // ---- связь «точка к точке» ----
+    if (a) {
+        auto nameOf = [&](const std::string& key) {
+            for (const auto& q : g.parts) if (q.roleKey == key) return Q(q.name);
+            return Q(key) + " (нет в изделии)";
+        };
+        const PartMate* m = a->mateOf(p.roleKey);
+        QStringList deps;
+        for (const auto& x : a->mates) if (x.target == p.roleKey) deps << "«" + nameOf(x.part) + "»";
+        if (m || !deps.isEmpty()) {
+            auto* mb = new Section("Связь", true);
+            auto* mf = new QFormLayout(mb->body());
+            if (m) {
+                auto* l = new QLabel(QString("%1 → %2 «%3»").arg(Q(matePointName(m->pf)), Q(matePointName(m->tf)), nameOf(m->target)));
+                l->setWordWrap(true);
+                mf->addRow(l);
+                const Id asmId = a->id, mid = m->id;
+                const std::array<double, 3> off = m->off;
+                static const char* ax[] = {"Смещение X:", "Смещение Y:", "Смещение Z:"};
+                for (int i = 0; i < 3; ++i) {
+                    auto* sb = new QDoubleSpinBox;
+                    sb->setRange(-10000, 10000); sb->setDecimals(1); sb->setSuffix(" мм");
+                    sb->setValue(off[i]);
+                    sb->setEnabled(!locked);
+                    sb->setKeyboardTracking(false);
+                    connect(sb, &QDoubleSpinBox::valueChanged, this, [=](double v) {
+                        auto o = off;
+                        o[i] = v;
+                        QTimer::singleShot(0, this, [=] { ctl_->setMateOffset(asmId, mid, o); });
+                    });
+                    mf->addRow(ax[i], sb);
+                }
+                auto* del = new QPushButton("✕ Удалить связь");
+                del->setToolTip("Деталь останется на месте, но перестанет следовать за целью");
+                del->setEnabled(!locked);
+                connect(del, &QPushButton::clicked, this, [=] { QTimer::singleShot(0, this, [=] { ctl_->removeMate(asmId, mid); }); });
+                mf->addRow(del);
+            }
+            if (!deps.isEmpty()) {
+                auto* l = new QLabel("К этой детали привязаны: " + deps.join(", "));
+                l->setWordWrap(true);
+                l->setStyleSheet("color: gray");
+                mf->addRow(l);
+            }
+            lay_->addWidget(mb);
+        }
+    }
+
     // фурнитура детали
     QStringList hw;
     for (const auto& h : g.hardware)

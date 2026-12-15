@@ -36,6 +36,7 @@ protected:
     void closeEvent(QCloseEvent* e) override;
 
 private:
+    void mateDialog(const DimPick& a, const DimPick& b);   // смещение для связи «точка к точке»
     void buildActions();
     void buildDocks();
     void buildStatusBar();

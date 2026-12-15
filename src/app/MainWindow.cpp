@@ -887,13 +887,30 @@ void MainWindow::buildActions() {
     aRuler->setToolTip("Линейка (L): два щелчка — расстояние; притягивается к углам, серединам рёбер и центрам граней деталей. "
                        "X/Y/Z — только по оси, Enter — закрепить размер в модели, Esc — выход");
     tbStyle->addAction(aRuler);
-    connect(aRuler, &QAction::toggled, this, [this](bool on) {
+    // Позиционирование «точка к точке» (как сопряжение в Fusion 360 / Inventor)
+    QAction* aMate = act(edit, "Позиционировать деталь (точка к точке)", QKeySequence("J"), [] {});
+    aMate->setIcon(icon("move"));
+    aMate->setCheckable(true);
+    aMate->setToolTip("Позиционировать (J): щелчок — точка детали, которую ставим; щелчок — точка другой детали того же изделия; "
+                      "затем смещение в мм. Связь сохраняется: цель сдвинулась — деталь едет следом");
+    tbStyle->addAction(aMate);
+    connect(aRuler, &QAction::toggled, this, [this, aMate](bool on) {
         if (on && view_->guideTool() != GuideTool::None)
             if (QAction* c = guideGroup_->checkedAction()) c->setChecked(false);
-        view_->setRulerMode(on);
+        if (on && aMate->isChecked()) { QSignalBlocker b(aMate); aMate->setChecked(false); }
+        if (on || (view_->rulerMode() && !view_->mateMode())) view_->setRulerMode(on);
         if (on) view_->setFocus();
     });
-    connect(view_, &OcctView::rulerEnded, this, [aRuler] { aRuler->setChecked(false); });
+    connect(aMate, &QAction::toggled, this, [this, aRuler](bool on) {
+        if (on && view_->guideTool() != GuideTool::None)
+            if (QAction* c = guideGroup_->checkedAction()) c->setChecked(false);
+        if (on && aRuler->isChecked()) { QSignalBlocker b(aRuler); aRuler->setChecked(false); }
+        if (on || view_->mateMode()) view_->setMateMode(on);
+        if (on) view_->setFocus();
+    });
+    connect(view_, &OcctView::rulerEnded, this, [aRuler] { QSignalBlocker b(aRuler); aRuler->setChecked(false); });
+    connect(view_, &OcctView::mateEnded, this, [aMate] { QSignalBlocker b(aMate); aMate->setChecked(false); });
+    connect(view_, &OcctView::matePicked, this, [this](const DimPick& a, const DimPick& b) { mateDialog(a, b); });
     connect(view_, &OcctView::dimPicked, this, [this](const DimPick& a, const DimPick& b, int axis) {
         auto anc = [](const DimPick& p) {
             DimAnchor x;
@@ -2041,6 +2058,57 @@ void MainWindow::showAbout() {
                                "Геометрическое ядро: Open CASCADE Technology %1<br>Интерфейс: Qt %2<br><br>"
                                "Одна модель → пересчёт по правилам → проверки → тела OCCT → 3D, рендер, спецификация, экспорт.")
                            .arg(OCC_VERSION_COMPLETE, qVersion()));
+}
+
+
+// Связь «точка к точке»: точка A детали встаёт в точку B другой детали со смещением (мм, оси изделия)
+void MainWindow::mateDialog(const DimPick& a, const DimPick& b) {
+    const Part* pa = ctl_->findPart(a.partId.toStdString());
+    const Part* pb = ctl_->findPart(b.partId.toStdString());
+    if (!pa || !pb) return;
+    const std::string asmId = pa->assemblyId;
+    const auto d = ctl_->worldToAssembly(asmId, {a.x - b.x, a.y - b.y, a.z - b.z}, true);   // где точка A сейчас относительно B
+    std::array<double, 3> fa{}, fb{};
+    ctl_->partPointFractions(pa->id, {a.x, a.y, a.z}, fa);
+    ctl_->partPointFractions(pb->id, {b.x, b.y, b.z}, fb);
+    QDialog dlg(this);
+    dlg.setWindowTitle("Позиционировать деталь");
+    auto* f = new QFormLayout(&dlg);
+    auto* head = new QLabel(QString("<b>%1</b> «%2»<br>→ %3 «%4»")
+                                .arg(QString::fromStdString(matePointName(fa)), QString::fromStdString(pa->name),
+                                     QString::fromStdString(matePointName(fb)), QString::fromStdString(pb->name)));
+    f->addRow(head);
+    std::array<QDoubleSpinBox*, 3> sp{};
+    static const char* names[] = {"Смещение X:", "Смещение Y:", "Смещение Z:"};
+    for (int i = 0; i < 3; ++i) {
+        sp[i] = new QDoubleSpinBox;
+        sp[i]->setRange(-10000, 10000);
+        sp[i]->setDecimals(1);
+        sp[i]->setSuffix(" мм");
+        sp[i]->setValue(0);
+        f->addRow(names[i], sp[i]);
+    }
+    auto* cur = new QPushButton(QString("Как сейчас (%1; %2; %3)")
+                                    .arg(QString::number(d[0], 'f', 0), QString::number(d[1], 'f', 0), QString::number(d[2], 'f', 0)));
+    cur->setToolTip("Оставить деталь где она есть — только запомнить связь");
+    connect(cur, &QPushButton::clicked, &dlg, [sp, d] { for (int i = 0; i < 3; ++i) sp[i]->setValue(d[i]); });
+    f->addRow(cur);
+    auto* hint = new QLabel("0 — точки совпадают. Оси — изделия (у неповёрнутого — как у мира). "
+                            "Связь сохраняется: «" + QString::fromStdString(pb->name) + "» сдвинется — деталь поедет следом. "
+                            "Изменить или удалить — в свойствах детали, раздел «Связь».");
+    hint->setWordWrap(true);
+    hint->setStyleSheet("color: gray");
+    f->addRow(hint);
+    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    f->addRow(bb);
+    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    sp[0]->setFocus();
+    sp[0]->selectAll();
+    if (dlg.exec() != QDialog::Accepted) return;
+    const QString pid = a.partId;
+    if (!ctl_->addMate(pa->id, {a.x, a.y, a.z}, pb->id, {b.x, b.y, b.z}, {sp[0]->value(), sp[1]->value(), sp[2]->value()}).empty())
+        view_->selectObject(pid.toStdString());
 }
 
 }  // namespace f3d

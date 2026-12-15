@@ -72,6 +72,9 @@ public:
     void setPartSelectMode(bool on) { partMode_ = on; }
     bool partSelectMode() const { return partMode_; }
     bool rulerMode() const { return ruler_; }
+    // Позиционирование «точка к точке»: точка детали → точка другой детали того же изделия
+    void setMateMode(bool on);
+    bool mateMode() const { return mate_; }
     // Закреплённые размеры модели (точки уже в мировых координатах)
     void setModelDims(const std::vector<DimView>& dims);
     // Выбранные изделия и импортированные объекты (верхний уровень, без повторов)
@@ -128,6 +131,8 @@ signals:
     void partMoveFinished(const QString& partId, double dx, double dy, double dz);
     void dimPicked(const f3d::DimPick& a, const f3d::DimPick& b, int axis);  // линейка → закрепить размер
     void rulerEnded();
+    void matePicked(const f3d::DimPick& a, const f3d::DimPick& b);
+    void mateEnded();
     // Контур помещения изменён мышью (углы/стены на плане)
     void roomContourEdited(const QString& roomId, const std::vector<std::array<double, 2>>& points, const QString& what);
 
@@ -214,6 +219,7 @@ private:
     Handle(AIS_InteractiveObject) makeDim(const gp_Pnt& a, const gp_Pnt& b, const Quantity_Color& col, const QString& owner);
     // линейка
     bool ruler_ = false;
+    bool mate_ = false;
     int rulerStage_ = 0, rulerAxis_ = -1;
     DimPick rulerA_, rulerB_;
     Handle(AIS_InteractiveObject) rulerDim_, rulerMarker_;

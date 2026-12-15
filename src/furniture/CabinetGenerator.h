@@ -36,5 +36,7 @@ CutSize cutSize(const Project& prj, const Part& p);
 
 // Применить ручные правки и свои детали изделия к результату правил (вызывается генератором)
 void applyManualEdits(const Project& prj, const Assembly& a, GeneratedAssembly& g);
+// Связи «точка к точке»: деталь ставится к цели со смещением (после ручных правок, до крепежа)
+void applyMates(const Assembly& a, GeneratedAssembly& g);
 
 }  // namespace f3d

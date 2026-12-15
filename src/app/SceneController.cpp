@@ -559,9 +559,113 @@ bool SceneController::movePart(const Id& partId, double dx, double dy, double dz
     const Part* p = findPart(partId);
     if (!p) return false;
     const std::string name = p->name;
+    // деталь со связью: сдвиг меняет смещение связи — связь остаётся
+    if (Assembly* a = prj_.assembly(p->assemblyId); a && a->mateOf(p->roleKey)) {
+        if (lockedMsg(this, a->locked, a->name)) return false;
+        for (auto& m : a->mates)
+            if (m.part == p->roleKey) { m.off[0] += dx; m.off[1] += dy; m.off[2] += dz; break; }
+        char b2[128];
+        std::snprintf(b2, sizeof b2, ": смещение связи изменено на %.0f; %.0f; %.0f мм", dx, dy, dz);
+        commit("«" + name + "»" + b2, true);
+        return true;
+    }
     char buf[96];
     std::snprintf(buf, sizeof buf, " сдвинута на %.0f; %.0f; %.0f мм", dx, dy, dz);
     return editPart(partId, [&](PartEdit& e) { e.dx += dx; e.dy += dy; e.dz += dz; }, "«" + name + "»" + buf);
+}
+
+std::array<double, 3> SceneController::worldToAssembly(const Id& asmId, const std::array<double, 3>& w, bool vector) const {
+    const Assembly* a = prj_.assembly(asmId);
+    if (!a) return w;
+    const Placement& pl = a->placement;
+    const double ang = pl.rotZ * M_PI / 180.0, c = std::cos(ang), s = std::sin(ang);
+    const double X = w[0] - (vector ? 0 : pl.x), Y = w[1] - (vector ? 0 : pl.y);
+    return {c * X + s * Y, -s * X + c * Y, w[2] - (vector ? 0 : pl.z)};
+}
+
+bool SceneController::partPointFractions(const Id& partId, const std::array<double, 3>& world, std::array<double, 3>& f) const {
+    const Part* p = findPart(partId);
+    if (!p) return false;
+    const auto l = worldToAssembly(p->assemblyId, world);
+    const auto e = p->extent();
+    const double o[3] = {p->x0, p->y0, p->z0};
+    for (int i = 0; i < 3; ++i) {
+        double v = e[i] > 1e-9 ? (l[i] - o[i]) / e[i] : 0.5;
+        v = std::clamp(v, 0.0, 1.0);
+        const double r = std::round(v * 2) / 2;   // привязка даёт ровно 0 / ½ / 1 — убираем шум
+        if (std::fabs(v - r) < 0.01) v = r;
+        f[i] = v;
+    }
+    return true;
+}
+
+Id SceneController::addMate(const Id& partId, const std::array<double, 3>& wa, const Id& targetId, const std::array<double, 3>& wb,
+                            const std::array<double, 3>& off) {
+    const Part* p = findPart(partId);
+    const Part* t = findPart(targetId);
+    if (!p || !t || p == t) return {};
+    if (p->assemblyId != t->assemblyId) {
+        emit modelChanged("Связь «точка к точке» — только между деталями одного изделия");
+        return {};
+    }
+    Assembly* a = prj_.assembly(p->assemblyId);
+    if (!a || lockedMsg(this, a->locked, a->name)) return {};
+    // не замыкать кольцо: цель не должна (через цепочку) зависеть от этой детали
+    for (std::string k = t->roleKey; const PartMate* m = a->mateOf(k); k = m->target)
+        if (m->target == p->roleKey) {
+            emit modelChanged("Нельзя: «" + QString::fromStdString(t->name) + "» уже привязана к этой детали — получилось бы кольцо связей");
+            return {};
+        }
+    PartMate m;
+    m.id = newId();
+    m.part = p->roleKey;
+    m.target = t->roleKey;
+    partPointFractions(partId, wa, m.pf);
+    partPointFractions(targetId, wb, m.tf);
+    m.off = off;
+    const std::string pn = p->name, tn = t->name;
+    // у детали одна связь: новая заменяет старую
+    a->mates.erase(std::remove_if(a->mates.begin(), a->mates.end(), [&](const PartMate& x) { return x.part == m.part; }), a->mates.end());
+    a->mates.push_back(m);
+    commit("«" + pn + "» привязана к «" + tn + "»", true);
+    return m.id;
+}
+
+bool SceneController::setMateOffset(const Id& asmId, const Id& mateId, const std::array<double, 3>& off) {
+    Assembly* a = prj_.assembly(asmId);
+    if (!a || lockedMsg(this, a->locked, a->name)) return false;
+    for (auto& m : a->mates)
+        if (m.id == mateId) {
+            m.off = off;
+            commit("Смещение связи изменено", true);
+            return true;
+        }
+    return false;
+}
+
+bool SceneController::removeMate(const Id& asmId, const Id& mateId) {
+    Assembly* a = prj_.assembly(asmId);
+    if (!a || lockedMsg(this, a->locked, a->name)) return false;
+    auto it = std::find_if(a->mates.begin(), a->mates.end(), [&](const PartMate& m) { return m.id == mateId; });
+    if (it == a->mates.end()) return false;
+    // деталь остаётся там, где её держала связь: положение переносится в ручную правку
+    const std::string key = it->part;
+    a->mates.erase(it);
+    const Part* p = nullptr;
+    if (const GeneratedAssembly* g = generatedFor(asmId))
+        for (const auto& q : g->parts) if (q.roleKey == key) p = &q;
+    if (p) {
+        if (p->custom) {
+            for (auto& c : a->customParts)
+                if (c.id == p->id) { c.x0 = p->x0; c.y0 = p->y0; c.z0 = p->z0; }
+        } else {
+            PartEdit& e = a->partEdits[key];
+            if (e.empty()) { e.baseLength = p->ruleLength; e.baseWidth = p->ruleWidth; e.baseX = p->ruleX; e.baseY = p->ruleY; e.baseZ = p->ruleZ; }
+            e.dx = p->x0 - p->ruleX; e.dy = p->y0 - p->ruleY; e.dz = p->z0 - p->ruleZ;
+        }
+    }
+    commit("Связь удалена — деталь оставлена на месте", true);
+    return true;
 }
 
 bool SceneController::setPartGeometry(const Id& partId, double length, double width, double x0, double y0, double z0) {

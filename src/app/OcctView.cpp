@@ -1177,6 +1177,32 @@ void OcctView::mousePressEvent(QMouseEvent* e) {
         }
         return;
     }
+    // Позиционирование: 1-й щелчок — точка детали, которую ставим; 2-й — точка другой детали
+    if (ruler_ && mate_ && e->button() == Qt::LeftButton) {
+        QString how;
+        const DimPick p = snapPoint(pos, &how);
+        if (p.partId.isEmpty()) {
+            emit dragInfo("Позиционирование: укажите угол, середину ребра или центр грани ДЕТАЛИ · Esc — выход");
+            return;
+        }
+        if (rulerStage_ != 1) {
+            rulerA_ = p;
+            rulerStage_ = 1;
+            emit dragInfo(QString("Позиционирование: %1 «%2» → укажите точку другой детали того же изделия · Esc — выход")
+                              .arg(how, partNames_.value(p.partId, p.partId)));
+            return;
+        }
+        if (p.partId == rulerA_.partId) { emit dragInfo("Позиционирование: вторая точка — на ДРУГОЙ детали"); return; }
+        if (partAssembly_.value(p.partId) != partAssembly_.value(rulerA_.partId)) {
+            emit dragInfo("Позиционирование: связь — только между деталями одного изделия; укажите деталь этого же изделия");
+            return;
+        }
+        const DimPick a = rulerA_;
+        setMateMode(false);
+        emit mateEnded();
+        emit matePicked(a, p);
+        return;
+    }
     // Линейка: щелчок — точка измерения
     if (ruler_ && e->button() == Qt::LeftButton) {
         QString how;
@@ -1398,7 +1424,13 @@ void OcctView::keyPressEvent(QKeyEvent* e) {
         return;
     }
     if (ruler_) {
-        if (e->key() == Qt::Key_Escape) { setRulerMode(false); emit rulerEnded(); return; }
+        if (e->key() == Qt::Key_Escape) {
+            const bool wasMate = mate_;
+            setRulerMode(false);
+            if (wasMate) emit mateEnded(); else emit rulerEnded();
+            return;
+        }
+        if (mate_) return;
         if ((e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) && rulerStage_ == 2) {
             emit dimPicked(rulerA_, rulerB_, rulerAxis_);
             emit dragInfo("Размер закреплён в модели (выберите его и Delete — удалить). Щелчок — новое измерение");
@@ -2050,8 +2082,15 @@ void OcctView::showPartDistances(const QString& partId, const gp_Vec& off) {
 
 // ================= линейка =================
 
+void OcctView::setMateMode(bool on) {
+    setRulerMode(on);
+    mate_ = on;
+    if (on) emit dragInfo("Позиционирование: укажите точку детали, которую ставим (угол, середина ребра, центр грани) · Esc — выход");
+}
+
 void OcctView::setRulerMode(bool on) {
     ruler_ = on;
+    mate_ = false;
     rulerStage_ = 0;
     rulerAxis_ = -1;
     if (!rulerDim_.IsNull()) { ctx_->Remove(rulerDim_, false); rulerDim_.Nullify(); }

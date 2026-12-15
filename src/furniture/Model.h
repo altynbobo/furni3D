@@ -122,6 +122,17 @@ struct CustomPart {
     std::array<Id, 4> edges;
 };
 
+// Связь «точка к точке» (как сопряжение в Fusion 360 / Inventor): точка детали part ставится в точку детали target
+// со смещением off (мм, в осях изделия). Точки — доли габарита деталей (0…1). Связь держится при пересчёте:
+// сдвинулась цель — деталь едет следом.
+struct PartMate {
+    Id id;
+    std::string part, target;                  // roleKey деталей этого изделия
+    std::array<double, 3> pf{0, 0, 0}, tf{0, 0, 0};
+    std::array<double, 3> off{0, 0, 0};
+};
+std::string matePointName(const std::array<double, 3>& f);   // «угол», «середина ребра», «центр грани», «центр»
+
 struct Assembly {
     Id id;
     std::string name;
@@ -136,6 +147,11 @@ struct Assembly {
     std::map<std::string, PartEdit> partEdits;  // ручные правки деталей (по roleKey)
     std::vector<CustomPart> customParts;        // свои детали
     std::map<std::string, Id> hardwareSlots;    // фурнитура по назначению: hinge, runner, handle, confirmat, shelfPin
+    std::vector<PartMate> mates;                // связи «точка к точке»
+    const PartMate* mateOf(const std::string& roleKey) const {
+        for (const auto& m : mates) if (m.part == roleKey) return &m;
+        return nullptr;
+    }
 };
 
 struct ImportedObject {     // справочная геометрия: техника, мойка, интерьер

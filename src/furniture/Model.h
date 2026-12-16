@@ -39,11 +39,18 @@ struct Material {
     double sheetWidth = 2070;
 };
 
+enum class EdgeKind { PVC, ABS, Melamine, Veneer, Aluminium };
+const char* edgeKindName(EdgeKind k);
+
 struct EdgeBand {
     Id id;
     std::string name;          // «ПВХ 2 мм белая»
-    double thickness = 2;      // мм — влияет на размер заготовки
-    double width = 22;
+    EdgeKind kind = EdgeKind::PVC;
+    std::string color = "#f2f2f0";   // декор (в 3D)
+    double thickness = 2;      // мм — уменьшает заготовку
+    double width = 22;         // должна быть больше толщины детали
+    double premill = 0;        // предфрезеровка торца перед кромлением, мм на сторону — увеличивает заготовку
+    double lengthAllowance = 30;     // припуск длины кромки на торец (свесы, торцовка), мм — в расход
     double pricePerM = 0;
 };
 
@@ -205,7 +212,13 @@ struct ConstructionMethod {
     double drawerGrooveOffset = 10, drawerGrooveWidth = 4, drawerGrooveDepth = 6;
     double minZone = 100;          // минимальный размер ниши в свету
     std::map<std::string, Id> hardware;   // фурнитура по умолчанию: hinge, runner, handle, confirmat, dowel, shelfPin
+    // Правила кромления по видимости торца: front — лицевые (смотрят вперёд), visible — видимые,
+    // hidden — скрытые (прижаты к другой детали, к полу, к задней стенке), facade — фасады. Пусто — не кромить.
+    std::map<std::string, Id> edges;
 };
+// классы торцов для правил кромления
+inline const char* const kEdgeClasses[] = {"front", "visible", "hidden", "facade"};
+const char* edgeClassName(const std::string& cls);
 ConstructionMethod defaultMethod();
 
 // ===================== Кухня =====================
@@ -287,7 +300,7 @@ struct Assembly {
     Placement placement;
     ParameterSet params;                       // W, H, D, sections ...
     std::map<std::string, Id> materialSlots;   // body, back, facade, drawerBox, drawerBottom
-    std::map<std::string, Id> edgeSlots;       // bodyFront, bodyHidden, facade
+    std::map<std::string, Id> edgeSlots;       // замена правил кромления метода: front, visible, hidden, facade (пусто — не кромить)
     bool visible = true;
     bool locked = false;
     bool mirrored = false;  // зеркальное исполнение (отражение по ширине): петли, ящики, присадка — с другой стороны
@@ -431,6 +444,7 @@ struct Project {
     const ConstructionMethod* method(const Id& id) const;   // пусто/нет — первый метод; методов нет — nullptr
     const ConstructionMethod& methodOf(const Assembly& a) const;
     Id hardwareSlot(const Assembly& a, const std::string& slot) const;  // изделие → метод
+    Id edgeFor(const Assembly& a, const std::string& cls) const;        // правило кромления: изделие → метод
     Assembly* assembly(const Id& id);
     const Assembly* assembly(const Id& id) const;
 };

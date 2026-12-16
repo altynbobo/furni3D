@@ -755,15 +755,18 @@ void PropertyPanel::buildAssembly(const Assembly& a) {
         });
         mf->addRow(QString(label) + ":", cb);
     }
-    static const std::pair<const char*, const char*> eslots[] = {
-        {"bodyFront", "Кромка лицевая"}, {"bodyHidden", "Кромка скрытая"}, {"facade", "Кромка фасадов"}};
-    for (const auto& [slot, label] : eslots) {
+    // кромка: правила метода по видимости торцов; в изделии — только замена
+    for (const char* cls : kEdgeClasses) {
+        const std::string slot = cls;
+        const QString label = QString("Кромка: ") + edgeClassName(slot);
         auto* cb = new QComboBox;
         cb->setEnabled(!a.locked);
+        const EdgeBand* me = prj.edge(prj.methodOf(a).edges.count(slot) ? prj.methodOf(a).edges.at(slot) : Id{});
+        cb->addItem(QString("Как в методе (%1)").arg(me ? Q(me->name) : "без кромки"), QString("method"));
         cb->addItem("— без кромки —", QString());
         for (const auto& e : prj.edges) cb->addItem(Q(e.name), Q(e.id));
         auto it = a.edgeSlots.find(slot);
-        cb->setCurrentIndex(std::max(0, cb->findData(it == a.edgeSlots.end() ? QString() : Q(it->second))));
+        cb->setCurrentIndex(it == a.edgeSlots.end() ? 0 : std::max(1, cb->findData(Q(it->second))));
         const std::string s = slot;
         connect(cb, &QComboBox::activated, this, [this, cb, id, s](int) {
             const Id eid = cb->currentData().toString().toStdString();
@@ -1418,11 +1421,25 @@ bool editMethodDialog(QWidget* parent, ConstructionMethod& m, const Project& prj
     num("Зазор под направляющую:", m.runnerGap, 0, 30);
     num("Короб ниже фасада на:", m.drawerBoxReduce, 0, 200);
     num("Мин. ниша в свету:", m.minZone, 30, 500);
+    // правила кромления: кромка по видимости торца
+    std::vector<std::pair<std::string, QComboBox*>> edgeBoxes;
+    auto* eh = new QLabel("<b>Правила кромления</b> — класс торца определяется по готовому изделию: смотрит вперёд — лицевой; "
+                          "прижат к детали, полу или задней стенке — скрытый; иначе — видимый");
+    eh->setWordWrap(true);
+    f->addRow(eh);
+    for (const char* cls : kEdgeClasses) {
+        auto* cb = new QComboBox;
+        cb->addItem("— не кромить —", QString());
+        for (const auto& e : prj.edges) cb->addItem(Q(e.name), Q(e.id));
+        auto it = m.edges.find(cls);
+        cb->setCurrentIndex(std::max(0, cb->findData(it == m.edges.end() ? QString() : Q(it->second))));
+        f->addRow(QString(edgeClassName(cls)) + ":", cb);
+        edgeBoxes.push_back({cls, cb});
+    }
     auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     f->addRow(bb);
     QObject::connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
     QObject::connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
-    (void)prj;
     if (dlg.exec() != QDialog::Accepted) return false;
     m.name = name->text().trimmed().isEmpty() ? m.name : name->text().trimmed().toStdString();
     m.top = ConstructionMethod::Mount(top->currentIndex());
@@ -1432,6 +1449,7 @@ bool editMethodDialog(QWidget* parent, ConstructionMethod& m, const Project& prj
     m.fronts = ConstructionMethod::Fronts(fronts->currentIndex());
     m.backSplit = split->isChecked();
     for (auto& [sb, v] : nums) *v = sb->value();
+    for (auto& [cls, cb] : edgeBoxes) m.edges[cls] = cb->currentData().toString().toStdString();
     return true;
 }
 

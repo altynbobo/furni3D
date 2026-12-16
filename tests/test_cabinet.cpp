@@ -175,7 +175,8 @@ int main() {
     CHECK(tot.parts == int(rows.size()));
     CHECK(tot.area > 5);
     for (const auto& r : rows)
-        if (r.name == "Бок левый") CHECK_NEAR(r.cutLength, r.length - 2.0, 1e-9);  // кромка 2 мм по переднему торцу
+        // лицевой торец — ПВХ 2 (предфрезеровка 0,5), задний скрытый — ПВХ 0,4: 597 − 1,5 − 0,4
+        if (r.name == "Бок левый") CHECK_NEAR(r.cutLength, r.length - 1.5 - 0.4, 1e-9);
     std::printf("  деталей %d, площадь %.2f м², масса %.1f кг, кромка %.1f м, отверстий %d\n", tot.parts, tot.area, tot.mass,
                 tot.edgeLength, tot.holes);
 

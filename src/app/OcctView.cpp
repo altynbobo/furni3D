@@ -226,6 +226,7 @@ void OcctView::clearScene() {
     targetMarker_.Nullify();
     zoneHover_.Nullify();
     zoneSel_.Nullify();
+    edgeStrips_.clear();
     roomHandles_.clear();
     roomPreview_.clear();
     handlesRoom_.clear();
@@ -1978,6 +1979,22 @@ bool OcctView::nearestCharPoint(const Graphic3d_Vec2i& pos, CharPt& out) const {
         if (d < best) { best = d; out = c; found = true; }
     }
     return found;
+}
+
+// ================= кромка в 3D =================
+void OcctView::setEdgeStrips(const std::vector<std::pair<TopoDS_Shape, Quantity_Color>>& strips) {
+    for (auto& h : edgeStrips_) ctx_->Remove(h, false);
+    edgeStrips_.clear();
+    for (const auto& [shape, color] : strips) {
+        Handle(AIS_Shape) s = new AIS_Shape(shape);
+        s->SetColor(color);
+        s->SetDisplayMode(AIS_Shaded);
+        ctx_->Display(s, AIS_Shaded, -1, false);
+        ctx_->Deactivate(s);
+        edgeStrips_.push_back(s);
+    }
+    view_->Invalidate();
+    update();
 }
 
 // ================= режим «Ниши» =================

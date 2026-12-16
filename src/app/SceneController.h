@@ -38,6 +38,7 @@ public:
     // ---- файлы ----
     void newProject(bool withSample = true);
     bool open(const QString& path, Diagnostics& diag, QString* error);
+    void openProject(Project p);   // готовый проект без файла (примеры приёмки)
     bool save(const QString& path, QString* error);
     bool writeAutosave(const QString& path);
 

@@ -37,6 +37,9 @@ CutSize cutSize(const Project& prj, const Part& p);
 // Свойства деталей (материал, кромка) и свободные детали — поверх метода (вызывается генератором)
 // Ряд кухни: столешница с вырезами, общий цоколь, стеновая панель, проверки ряда
 void generateKitchenRow(const Project& prj, Assembly& a, GeneratedAssembly& g);
+// Кромка по правилам метода: класс торца (лицевой / видимый / скрытый / фасад) по геометрии изделия
+void applyEdgeRules(const Project& prj, const Assembly& a, GeneratedAssembly& g);
+std::string edgeClassOf(const GeneratedAssembly& g, const Part& p, int side, double depth);
 void applyOverrides(const Project& prj, const Assembly& a, GeneratedAssembly& g);
 // Связи «точка к точке»: деталь ставится к цели со смещением (после ручных правок, до крепежа)
 void applyMates(const Assembly& a, GeneratedAssembly& g);

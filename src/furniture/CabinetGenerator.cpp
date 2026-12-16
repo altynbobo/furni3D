@@ -2,6 +2,7 @@
 #include "furniture/Joints.h"
 #include "furniture/Layout.h"
 #include "furniture/Kitchen.h"
+#include "furniture/Checks.h"
 
 #include <map>
 
@@ -53,8 +54,8 @@ struct Ctx {
         return g.parts.back();
     }
     Id edge(const char* slot) const {
-        auto it = a.edgeSlots.find(slot);
-        return it == a.edgeSlots.end() ? Id{} : it->second;
+        const std::string cls = slot == "bodyFront" ? "front" : slot == "bodyHidden" ? "hidden" : slot;
+        return prj.edgeFor(a, cls);
     }
     void hole(Part& p, const std::string& key, PartFace f, double p1, double p2, double d, double depth, bool through,
               const char* purpose) {
@@ -126,7 +127,8 @@ struct Ctx {
         h.id = derivedId(a.id, "hw." + key);
         h.kind = k; h.name = name; h.article = art; h.hostPartId = host; h.quantity = qty; h.length = len;
         if (d) {
-            h.defId = d->id; h.price = d->price; h.article = d->article;
+            h.defId = d->id; h.price = d->price;
+            if (!d->article.empty()) h.article = d->article;   // в каталоге без артикула — артикул генератора
             h.name = d->name + (len > 0 ? " " + std::to_string(int(std::lround(len))) + " мм" : "");
         }
         g.hardware.push_back(h);
@@ -915,6 +917,8 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
     Ctx c{prj, a, g};
     if (a.type == AssemblyType::KitchenRow) {   // ряд кухни: столешница, цоколь, стеновая панель
         if (evaluateAssembly(prj, a, g.diag)) generateKitchenRow(prj, a, g);
+        applyEdgeRules(prj, a, g);
+        applyOverrides(prj, a, g);
         return g;
     }
     // кухонный модуль: размеры (цоколь, крыша) — от стандарта и линии поверх метода; стыки — от метода
@@ -970,6 +974,8 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
         } else if (W < 10) {
             g.diag.add(Severity::Warning, "kitchen.filler", "«" + a.name + "»: доборная панель уже 10 мм — уберите её или подвиньте модули", a.id);
         }
+        applyEdgeRules(prj, a, g);
+        applyOverrides(prj, a, g);
         return g;
     }
 
@@ -1094,11 +1100,74 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
         mirrorGenerated(g, W);
         g.notes.push_back("Зеркальное исполнение: ниши, петли и ящики отражены по ширине");
     }
+    applyEdgeRules(prj, a, g);   // кромка по видимости торцов — правила метода
     applyOverrides(prj, a, g);   // материал, кромка; свободные детали
     applyMates(a, g);            // связи свободных деталей
     applyJoints(prj, a, g);      // крепёж на стыках и полкодержатели — по фактической геометрии
     applyManualOps(a, g);        // отверстия, добавленные/убранные вручную
     return g;
+}
+
+// ===================== Правила кромления =====================
+// Класс торца — по геометрии готового изделия: смотрит вперёд — лицевой; прижат к другой детали
+// (не фасаду), к полу или к задней стенке — скрытый; иначе — видимый. У фасадов — свой класс.
+// Не кромятся: задняя стенка, дно ящика, стекло, техника, столешница, стеновая панель, тонкие (< 8 мм) и стеклянные.
+std::string edgeClassOf(const GeneratedAssembly& g, const Part& p, int side, double depth) {
+    const Box3 b = partBox(p);
+    const int ua = p.orient == PanelOrient::Vertical ? 1 : 0;
+    const int va = p.orient == PanelOrient::Horizontal ? 1 : 2;
+    const int ax = side < 2 ? ua : va;
+    const bool lo = side % 2 == 0;
+    // слой 2 мм за торцом, чуть уже торца (касание по ребру не считается)
+    Box3 f = b;
+    for (int k = 0; k < 3; ++k) if (k != ax) { f.lo[k] += 1; f.hi[k] -= 1; }
+    if (lo) { f.hi[ax] = b.lo[ax]; f.lo[ax] = b.lo[ax] - 2; }
+    else { f.lo[ax] = b.hi[ax]; f.hi[ax] = b.hi[ax] + 2; }
+    // короб ящика стоит за фасадом: его передние торцы видны только при выдвижении
+    const bool box = p.role == PartRole::DrawerSide || p.role == PartRole::DrawerBack;
+    if (ax == 1 && lo) return box ? "visible" : "front";
+    if (ax == 2 && lo && b.lo[2] <= 0.5) return "hidden";        // на полу
+    if (ax == 1 && !lo && b.hi[1] >= depth - 1) return "hidden"; // у задней стенки / стены
+    double faceArea = 1;
+    for (int k = 0; k < 3; ++k) if (k != ax) faceArea *= std::max(0.0, f.hi[k] - f.lo[k]);
+    double covered = 0;
+    for (const auto& q : g.parts) {
+        if (&q == &p || q.role == PartRole::Door || q.role == PartRole::DrawerFront || q.role == PartRole::Filler ||
+            q.role == PartRole::Glass || q.role == PartRole::Appliance)
+            continue;
+        const Box3 qb = partBox(q);
+        double a = 1;
+        for (int k = 0; k < 3; ++k) {
+            const double o = std::min(f.hi[k], qb.hi[k]) - std::max(f.lo[k], qb.lo[k]);
+            if (o <= 0) { a = 0; break; }
+            if (k != ax) a *= o;
+        }
+        covered += a;
+    }
+    return covered >= 0.3 * faceArea ? "hidden" : "visible";
+}
+
+void applyEdgeRules(const Project& prj, const Assembly& a, GeneratedAssembly& g) {
+    double depth = 0;
+    for (const auto& p : g.parts) if (p.role != PartRole::Appliance) depth = std::max(depth, partBox(p).hi[1]);
+    for (auto& p : g.parts) {
+        if (p.custom) continue;
+        switch (p.role) {
+            case PartRole::Back: case PartRole::DrawerBottom: case PartRole::Glass: case PartRole::Appliance:
+            case PartRole::Countertop: case PartRole::WallPanel:
+                p.edges = {};
+                continue;
+            default: break;
+        }
+        const Material* m = prj.material(p.materialId);
+        if (p.thickness < 8 || (m && m->kind == MaterialKind::Glass)) { p.edges = {}; continue; }
+        const bool facade = p.role == PartRole::Door || p.role == PartRole::DrawerFront || p.role == PartRole::Filler;
+        for (int i = 0; i < 4; ++i) {
+            const std::string cls = facade ? "facade" : edgeClassOf(g, p, i, depth);
+            const Id e = prj.edgeFor(a, cls);
+            p.edges[size_t(i)] = prj.edge(e) ? e : Id{};
+        }
+    }
 }
 
 // Свойства деталей поверх метода (материал, кромка) и свободные детали
@@ -1263,7 +1332,8 @@ CutSize cutSize(const Project& prj, const Part& p) {
     CutSize c{p.length, p.width};
     auto it = prj.rules.find("edge.subtractFromCut");
     if (it == prj.rules.end() || it->second.value == 0) return c;
-    auto th = [&](const Id& id) { const EdgeBand* e = prj.edge(id); return e ? e->thickness : 0.0; };
+    // заготовка = чистовой размер − толщина кромки + предфрезеровка (срезается перед кромлением)
+    auto th = [&](const Id& id) { const EdgeBand* e = prj.edge(id); return e ? e->thickness - e->premill : 0.0; };
     c.length -= th(p.edges[0]) + th(p.edges[1]);
     c.width -= th(p.edges[2]) + th(p.edges[3]);
     return c;

@@ -39,6 +39,8 @@ private:
     void mateDialog(const DimPick& a, const DimPick& b);   // смещение для связи «точка к точке»
     void updateFrontAnims();
     void updateZoneViews();
+    void updateEdgeStrips();                                // кромка в 3D (если включена)
+    bool showEdges_ = false;
     void kitchenRowDialog();                                // ряд кухни у стены помещения
     void kitchenStandardsDialog();                          // стандарты кухни (свои размеры)
     void addKitchenModuleUI(KitchenModule kind);            // модуль в выбранный ряд (после выбранного модуля)                                 // ниши всех изделий для режима «Ниши»

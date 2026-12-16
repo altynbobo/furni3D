@@ -245,7 +245,7 @@ QJsonObject methodToJson(const ConstructionMethod& m) {
                        {"shelfPitch", m.shelfPitch}, {"drawerHeight", m.drawerHeight}, {"runnerGap", m.runnerGap},
                        {"drawerBoxReduce", m.drawerBoxReduce}, {"drawerGrooveOffset", m.drawerGrooveOffset},
                        {"drawerGrooveWidth", m.drawerGrooveWidth}, {"drawerGrooveDepth", m.drawerGrooveDepth}, {"minZone", m.minZone},
-                       {"hardware", mapToJson(m.hardware)}};
+                       {"hardware", mapToJson(m.hardware)}, {"edges", mapToJson(m.edges)}};
 }
 
 ConstructionMethod methodFromJson(const QJsonObject& o) {
@@ -268,6 +268,7 @@ ConstructionMethod methodFromJson(const QJsonObject& o) {
     num("drawerBoxReduce", m.drawerBoxReduce); num("drawerGrooveOffset", m.drawerGrooveOffset);
     num("drawerGrooveWidth", m.drawerGrooveWidth); num("drawerGrooveDepth", m.drawerGrooveDepth); num("minZone", m.minZone);
     m.hardware = mapFromJson(o["hardware"].toObject());
+    m.edges = mapFromJson(o["edges"].toObject());
     for (const auto& [slot, id] : defaultHardwareSlots())
         if (!m.hardware.count(slot)) m.hardware[slot] = id;
     return m;
@@ -518,9 +519,11 @@ QJsonObject projectToJson(const Project& p) {
     root["materials"] = mats;
 
     QJsonArray edges;
+    static const char* edgeKinds[] = {"pvc", "abs", "melamine", "veneer", "aluminium"};
     for (const auto& e : p.edges)
         edges.append(QJsonObject{{"id", qs(e.id)}, {"name", qs(e.name)}, {"thickness", e.thickness}, {"width", e.width},
-                                 {"pricePerM", e.pricePerM}});
+                                 {"pricePerM", e.pricePerM}, {"kind", edgeKinds[int(e.kind)]}, {"color", qs(e.color)},
+                                 {"premill", e.premill}, {"lengthAllowance", e.lengthAllowance}});
     root["edges"] = edges;
 
     QJsonArray hw;
@@ -693,6 +696,12 @@ bool projectFromJson(QJsonObject root, Project& out, Diagnostics& diag) {
         EdgeBand e;
         e.id = ss(o["id"]); e.name = ss(o["name"]); e.thickness = o["thickness"].toDouble(); e.width = o["width"].toDouble(22);
         e.pricePerM = o["pricePerM"].toDouble();
+        const QString k = o["kind"].toString();
+        e.kind = k == "abs" ? EdgeKind::ABS : k == "melamine" ? EdgeKind::Melamine : k == "veneer" ? EdgeKind::Veneer
+               : k == "aluminium" ? EdgeKind::Aluminium : EdgeKind::PVC;
+        if (o.contains("color")) e.color = ss(o["color"]);
+        e.premill = o["premill"].toDouble(0);
+        e.lengthAllowance = o["lengthAllowance"].toDouble(30);
         p.edges.push_back(e);
     }
     if (root.contains("hardware")) {

@@ -106,6 +106,48 @@ Box3 operationBox(const Part& p, const Operation& op) {
     return {};
 }
 
+// Проверки кромки: ширина ленты, тонкие и стеклянные детали, размер для станка, паз на кромлёный торец
+static void checkEdges(const Project& prj, const Part& p, Diagnostics& d) {
+    static const char* sideName[4] = {"Ш1", "Ш2", "Д1", "Д2"};
+    bool any = false;
+    const Material* m = prj.material(p.materialId);
+    const double margin = rule(prj, "edge.widthMargin", 2);
+    for (int i = 0; i < 4; ++i) {
+        const EdgeBand* e = prj.edge(p.edges[size_t(i)]);
+        if (!e) continue;
+        any = true;
+        if (e->width < p.thickness + margin - 1e-6)
+            d.add(Severity::Error, "edge.width",
+                  p.name + " (" + sideName[i] + "): ширина кромки «" + e->name + "» " + mm(e->width) + " мм меньше толщины детали " +
+                      mm(p.thickness) + " + " + mm(margin) + " мм",
+                  p.id);
+    }
+    if (!any) return;
+    if (p.thickness < 8 || (m && m->kind == MaterialKind::Glass) || p.role == PartRole::Glass)
+        d.add(Severity::Warning, "edge.thin", p.name + ": кромка на детали толщиной " + mm(p.thickness) + " мм или на стекле — не кромится", p.id);
+    const double minL = rule(prj, "edge.minLength", 150), minW = rule(prj, "edge.minWidth", 60);
+    if (p.length < minL || p.width < minW)
+        d.add(Severity::Warning, "edge.size",
+              p.name + ": деталь " + mm(p.length) + "×" + mm(p.width) + " мм мала для кромкооблицовочного станка (мин. " + mm(minL) + "×" +
+                  mm(minW) + ") — кромить вручную",
+              p.id);
+    // паз на пласти, выходящий на торец с кромкой ≥ 1 мм: кромка ляжет на паз
+    for (const auto& op : p.ops) {
+        if (op.type != OpType::Groove || (op.face != PartFace::A && op.face != PartFace::B)) continue;
+        const double L = op.alongU ? p.length : p.width;
+        const int lo = op.alongU ? 0 : 2, hi = op.alongU ? 1 : 3;
+        for (int i : {lo, hi}) {
+            const bool reaches = i == lo ? op.start <= 0.5 : op.end >= L - 0.5;
+            const EdgeBand* e = prj.edge(p.edges[size_t(i)]);
+            if (reaches && e && e->thickness >= 1 - 1e-6)
+                d.add(Severity::Warning, "edge.groove",
+                      p.name + ": " + (op.purpose.empty() ? std::string("паз") : op.purpose) + " выходит на торец " + sideName[i] +
+                          " с кромкой «" + e->name + "» — сделайте паз глухим или кромку тоньше",
+                      p.id);
+        }
+    }
+}
+
 static void checkOperations(const Project& prj, const Part& p, Diagnostics& d) {
     const double minEdge = rule(prj, "hole.minEdgeDistance", 3), minRem = rule(prj, "hole.minRemaining", 3),
                  minSp = rule(prj, "hole.minSpacing", 2);
@@ -263,6 +305,7 @@ Diagnostics runChecks(const Project& prj, const std::vector<GeneratedAssembly>& 
                           p.id);
                 }
             }
+            if (opt.machine) checkEdges(prj, p, d);
             if (opt.completeness) {
                 const Material* m = prj.material(p.materialId);
                 if (!m) d.add(Severity::Error, "data.partMaterial", p.name + ": нет материала", p.id);

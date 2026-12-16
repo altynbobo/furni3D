@@ -97,6 +97,8 @@ public:
     bool zoneMode() const { return zoneMode_; }
     void setZones(const std::vector<ZoneView>& z, const QSet<QString>& ghostIds);
     void setSelectedZone(const QString& asmId, const QString& zoneId);
+    // Кромка в 3D: цветные полоски на кромлёных торцах (не выбираются)
+    void setEdgeStrips(const std::vector<std::pair<TopoDS_Shape, Quantity_Color>>& strips);
     // Фасады: задать список и открыть/закрыть с анимацией (animate=false — сразу)
     void setFrontAnims(const std::vector<FrontAnim>& a);
     void setFrontsOpen(bool open, bool animate = true);
@@ -254,6 +256,7 @@ private:
     // линейка
     bool ruler_ = false;
     bool mate_ = false;
+    std::vector<Handle(AIS_InteractiveObject)> edgeStrips_;
     bool zoneMode_ = false;
     std::vector<ZoneView> zones_;
     QSet<QString> ghost_;

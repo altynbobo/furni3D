@@ -1,4 +1,6 @@
 #include "MainWindow.h"
+#include "geom/ShapeBuilder.h"
+#include <BRepPrimAPI_MakeBox.hxx>
 #include "furniture/Layout.h"
 #include "furniture/Kitchen.h"
 #include "furniture/Room.h"
@@ -72,11 +74,14 @@
 #include "furniture/Room.h"
 #include "geom/Exchange.h"
 #include "io/Specification.h"
+#include "io/Examples.h"
 
 namespace f3d {
 
 static QString Q(const std::string& s) { return QString::fromStdString(s); }
 static QString num(double v) { return QString::number(v, 'f', 1).replace('.', ','); }
+
+static bool writeText(QWidget* parent, const QString& path, const QString& text);
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     setObjectName("MainWindow");
@@ -362,6 +367,14 @@ void MainWindow::buildDocks() {
             case 1: e.thickness = v; break;
             case 2: e.width = v; break;
             case 3: e.pricePerM = v; break;
+            case 4: {   // тип по названию
+                const QString k = edgeTable_->item(r, c)->text().trimmed().toLower();
+                for (int i = 0; i < 5; ++i) if (k == QString(edgeKindName(EdgeKind(i))).toLower()) e.kind = EdgeKind(i);
+                break;
+            }
+            case 5: if (QColor(edgeTable_->item(r, c)->text()).isValid()) e.color = QColor(edgeTable_->item(r, c)->text()).name().toStdString(); break;
+            case 6: e.premill = v; break;
+            case 7: e.lengthAllowance = v; break;
             default: return;
         }
         QTimer::singleShot(0, this, [this, e] { ctl_->setEdge(e); });
@@ -417,6 +430,22 @@ void MainWindow::buildActions() {
     QAction* aOpen = act(file, "Открыть…", QKeySequence::Open, [this] { openDialog(); });
     aOpen->setIcon(icon("open"));
     recentMenu_ = file->addMenu("Последние проекты");
+    {
+        // контрольные проекты приёмки (ТЗ, разд. 16): открываются как новый несохранённый проект
+        QMenu* ex = file->addMenu("Примеры");
+        auto openExample = [this](Project p) {
+            if (!maybeSave()) return;
+            selected_.clear();
+            changes_->clear();
+            firstShapes_ = true;
+            ctl_->openProject(std::move(p));
+            updateTitle();
+        };
+        act(ex, "Контрольный проект A — шкаф", QKeySequence(), [openExample] { openExample(controlProjectA()); },
+            "Шкаф 1800×2400×600 в спальне: полки, двери, ящики, фурнитура");
+        act(ex, "Контрольный проект B — кухня", QKeySequence(), [openExample] { openExample(controlProjectB()); },
+            "Г-образная кухня: угловые модули, пенал, мойка, ПММ, духовка, вытяжка, столешница");
+    }
     QAction* aSave = act(file, "Сохранить", QKeySequence::Save, [this] { saveProjectFile(); });
     aSave->setIcon(icon("save"));
     act(file, "Сохранить как…", QKeySequence::SaveAs, [this] { saveProjectAs(); });
@@ -636,6 +665,15 @@ void MainWindow::buildActions() {
     exp->addSeparator();
     act(exp, "Спецификация деталей (CSV)…", QKeySequence(), [this] { exportSpecification(); });
     act(exp, "Ведомость фурнитуры (CSV)…", QKeySequence(), [this] { exportHardware(); });
+    act(exp, "Расход кромки (CSV)…", QKeySequence(), [this] {
+        const QString p = QFileDialog::getSaveFileName(this, "Расход кромки", QSettings().value("lastDir").toString() + "/Расход кромки.csv",
+                                                       "CSV (*.csv)");
+        if (p.isEmpty()) return;
+        if (writeText(this, p, edgeConsumptionCsv(ctl_->project(), ctl_->generated()))) {
+            ctl_->markDocumentIssued("Расход кромки");
+            statusBar()->showMessage("Расход кромки сохранён: " + p, 5000);
+        }
+    });
     act(exp, "Изображение (PNG, JPG, TIFF)…", QKeySequence(), [this] { exportImage(); });
 
     // Вид
@@ -950,6 +988,17 @@ void MainWindow::buildActions() {
         statusBar()->showMessage(on ? "Фасады открыты (O — закрыть)" : "Фасады закрыты", 2500);
     });
     connect(ctl_, &SceneController::shapesReady, this, [this] { updateFrontAnims(); });
+
+    // Кромка в 3D: цветные полоски на кромлёных торцах (цвет — декор кромки)
+    QAction* aEdges = act(vw, "Кромка в 3D", QKeySequence("Shift+E"), [] {});
+    aEdges->setCheckable(true);
+    aEdges->setToolTip("Показывать кромку на торцах деталей цветом её декора (Shift+E)");
+    connect(aEdges, &QAction::toggled, this, [this](bool on) {
+        showEdges_ = on;
+        updateEdgeStrips();
+        statusBar()->showMessage(on ? "Кромка показана на торцах деталей" : "Кромка скрыта", 2500);
+    });
+    connect(ctl_, &SceneController::shapesReady, this, [this] { updateEdgeStrips(); });
 
     // Режим «Ниши»: работа с нишами прямо в 3D — те же команды, что в панели свойств
     QAction* aZones = act(vw, "Ниши (работа с нишами в 3D)", QKeySequence("N"), [] {});
@@ -1457,8 +1506,8 @@ void MainWindow::rebuildLibrary() {
     matTable_->resizeColumnsToContents();
 
     edgeTable_->clear();
-    edgeTable_->setColumnCount(4);
-    edgeTable_->setHorizontalHeaderLabels({"Название", "Толщина", "Ширина", "Цена/м"});
+    edgeTable_->setColumnCount(8);
+    edgeTable_->setHorizontalHeaderLabels({"Название", "Толщина", "Ширина", "Цена/м", "Тип", "Декор", "Предфрез./стор.", "Припуск длины/торец"});
     edgeTable_->setRowCount(int(prj.edges.size()));
     for (int r = 0; r < int(prj.edges.size()); ++r) {
         const EdgeBand& e = prj.edges[r];
@@ -1466,6 +1515,12 @@ void MainWindow::rebuildLibrary() {
         edgeTable_->setItem(r, 1, new QTableWidgetItem(num(e.thickness)));
         edgeTable_->setItem(r, 2, new QTableWidgetItem(num(e.width)));
         edgeTable_->setItem(r, 3, new QTableWidgetItem(num(e.pricePerM)));
+        edgeTable_->setItem(r, 4, new QTableWidgetItem(edgeKindName(e.kind)));
+        auto* col = new QTableWidgetItem(Q(e.color));
+        col->setBackground(QColor(Q(e.color)));
+        edgeTable_->setItem(r, 5, col);
+        edgeTable_->setItem(r, 6, new QTableWidgetItem(num(e.premill)));
+        edgeTable_->setItem(r, 7, new QTableWidgetItem(num(e.lengthAllowance)));
     }
     edgeTable_->resizeColumnsToContents();
 
@@ -1645,9 +1700,10 @@ void MainWindow::exportArchive() {
     z.add(base + ".furni3d", serializeProject(prj), false);  // без сжатия — Furni3D откроет прямо из архива
     contents << base + ".furni3d — проект (открывается в Furni3D: «Файл → Открыть архив проекта»)";
     const QByteArray bom("\xEF\xBB\xBF");  // UTF-8 с BOM — Excel откроет кириллицу правильно
-    z.add("Спецификация деталей.csv", bom + specificationCsv(prj, ctl_->generated()).toUtf8());
-    z.add("Фурнитура.csv", bom + hardwareCsv(prj, ctl_->generated()).toUtf8());
-    contents << "Спецификация деталей.csv, Фурнитура.csv — таблицы для Excel";
+    z.add("Спецификация деталей.csv", specificationCsv(prj, ctl_->generated()).toUtf8());
+    z.add("Фурнитура.csv", hardwareCsv(prj, ctl_->generated()).toUtf8());
+    z.add("Расход кромки.csv", edgeConsumptionCsv(prj, ctl_->generated()).toUtf8());
+    contents << "Спецификация деталей.csv, Фурнитура.csv, Расход кромки.csv — таблицы для Excel";
     // чертежи: листы проекта, а если их нет — сборочный чертёж каждого изделия
     std::vector<DrawingSheetDef> defs = prj.drawings;
     if (defs.empty())
@@ -2507,6 +2563,38 @@ void MainWindow::kitchenStandardsDialog() {
     if (dlg.exec() != QDialog::Accepted) return;
     store();
     ctl_->setKitchenStandards(lib);
+}
+
+// Кромка в 3D: полоска толщиной кромки (не меньше 0,6 мм) вдоль кромлёного торца, чуть наружу — поверх тела детали
+void MainWindow::updateEdgeStrips() {
+    std::vector<std::pair<TopoDS_Shape, Quantity_Color>> out;
+    if (showEdges_) {
+        const Project& prj = ctl_->project();
+        for (const auto& g : ctl_->generated()) {
+            const Assembly* a = prj.assembly(g.assemblyId);
+            if (!a || !a->visible) continue;
+            const gp_Trsf at = assemblyTrsf(a->placement);
+            for (const auto& p : g.parts) {
+                for (int i = 0; i < 4; ++i) {
+                    const EdgeBand* e = prj.edge(p.edges[size_t(i)]);
+                    if (!e) continue;
+                    const double th = std::max(0.6, e->thickness), o = 0.3, T = p.thickness;
+                    gp_Pnt lo, hi;
+                    if (i == 0) { lo = gp_Pnt(-o, 0, -o); hi = gp_Pnt(th, p.width, T + o); }
+                    else if (i == 1) { lo = gp_Pnt(p.length - th, 0, -o); hi = gp_Pnt(p.length + o, p.width, T + o); }
+                    else if (i == 2) { lo = gp_Pnt(0, -o, -o); hi = gp_Pnt(p.length, th, T + o); }
+                    else { lo = gp_Pnt(0, p.width - th, -o); hi = gp_Pnt(p.length, p.width + o, T + o); }
+                    TopoDS_Shape box = BRepPrimAPI_MakeBox(lo, hi).Shape();
+                    box = box.Moved(TopLoc_Location(at.Multiplied(partLocalTrsf(p))));
+                    const QColor c(QString::fromStdString(e->color));
+                    // светлый декор — чуть темнее, чтобы полоска была видна на белой детали
+                    const QColor shown = c.lightness() > 200 ? c.darker(125) : c;
+                    out.push_back({box, Quantity_Color(shown.redF(), shown.greenF(), shown.blueF(), Quantity_TOC_sRGB)});
+                }
+            }
+        }
+    }
+    view_->setEdgeStrips(out);
 }
 
 }  // namespace f3d

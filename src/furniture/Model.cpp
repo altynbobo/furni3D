@@ -195,6 +195,9 @@ RuleSet defaultRules() {
     add("hole.minRemaining", 3, "мм", "Проверки", "Мин. остаток материала под глухим отверстием");
     add("hole.minSpacing", 2, "мм", "Проверки", "Мин. перемычка между отверстиями на одной грани");
     add("part.minSize", 40, "мм", "Проверки", "Минимальный размер детали для станка");
+    add("edge.minLength", 150, "мм", "Кромка", "Мин. длина детали для кромкооблицовочного станка");
+    add("edge.minWidth", 60, "мм", "Кромка", "Мин. ширина детали для кромкооблицовочного станка");
+    add("edge.widthMargin", 2, "мм", "Кромка", "Ширина ленты должна превышать толщину детали не меньше чем на");
     add("cut.trim", 10, "мм", "Раскрой", "Технологическое поле листа с каждой стороны");
     add("cut.kerf", 4.4, "мм", "Раскрой", "Толщина пропила");
     add("edge.subtractFromCut", 1, "", "Кромка", "1 — вычитать толщину кромки из размера заготовки");
@@ -247,13 +250,20 @@ Project makeDefaultProject() {
     steel.color = "#a7abb0"; steel.roughness = 0.25; steel.metallic = 0.9; steel.density = 0; steel.pricePerM2 = 0;
     p.materials.push_back(steel);
 
-    auto edge = [&](const char* name, double t, double w, double price) {
+    auto edge = [&](const char* name, double t, double w, double price, EdgeKind k, double premill, const char* color) {
         EdgeBand e; e.id = newId(); e.name = name; e.thickness = t; e.width = w; e.pricePerM = price;
+        e.kind = k; e.premill = premill; e.color = color;
         p.edges.push_back(e);
+        return e.id;
     };
-    edge("ПВХ 0,4 мм Белая", 0.4, 19, 9);
-    edge("ПВХ 2 мм Белая", 2.0, 19, 24);
-    edge("ПВХ 1 мм Белая", 1.0, 22, 16);
+    const Id e04 = edge("ПВХ 0,4 мм Белая", 0.4, 19, 9, EdgeKind::PVC, 0, "#f4f4f1");
+    const Id e2 = edge("ПВХ 2 мм Белая", 2.0, 19, 24, EdgeKind::PVC, 0.5, "#f7f7f4");
+    edge("ПВХ 1 мм Белая", 1.0, 22, 16, EdgeKind::PVC, 0.5, "#f5f5f2");
+    edge("АБС 2 мм Белая", 2.0, 22, 32, EdgeKind::ABS, 0.5, "#f8f8f6");
+    edge("Меламин 0,4 мм Белый", 0.4, 21, 5, EdgeKind::Melamine, 0, "#efefea");
+    edge("ПВХ 2 мм Дуб", 2.0, 22, 28, EdgeKind::PVC, 0.5, "#b89a74");
+    // правила кромления методов: лицевые — 2 мм, видимые и скрытые — 0,4 мм, фасады (эмаль) — без кромки
+    for (auto& m : p.methods) m.edges = {{"front", e2}, {"visible", e04}, {"hidden", e04}, {"facade", Id{}}};
     return p;
 }
 
@@ -320,6 +330,32 @@ const char* drawerBoxName(int t) {
     }
 }
 
+const char* edgeKindName(EdgeKind k) {
+    switch (k) {
+        case EdgeKind::PVC: return "ПВХ";
+        case EdgeKind::ABS: return "АБС";
+        case EdgeKind::Melamine: return "Меламин";
+        case EdgeKind::Veneer: return "Шпон";
+        case EdgeKind::Aluminium: return "Алюминий";
+    }
+    return "";
+}
+
+const char* edgeClassName(const std::string& c) {
+    if (c == "front") return "Лицевые торцы";
+    if (c == "visible") return "Видимые торцы";
+    if (c == "hidden") return "Скрытые торцы";
+    if (c == "facade") return "Фасады";
+    return "";
+}
+
+Id Project::edgeFor(const Assembly& a, const std::string& cls) const {
+    if (auto it = a.edgeSlots.find(cls); it != a.edgeSlots.end()) return it->second;   // в изделии задано (пусто — не кромить)
+    const auto& m = methodOf(a);
+    if (auto it = m.edges.find(cls); it != m.edges.end()) return it->second;
+    return {};
+}
+
 const char* frontStyleName(FrontLook::Style s) {
     switch (s) {
         case FrontLook::Style::Flat: return "гладкий";
@@ -383,9 +419,7 @@ Assembly makeDefaultCabinet(const Project& prj, const std::string& name) {
         for (const auto& e : prj.edges) if (e.name == n) return e.id;
         return Id{};
     };
-    a.edgeSlots["bodyFront"] = edgeByName("ПВХ 2 мм Белая");
-    a.edgeSlots["bodyHidden"] = edgeByName("ПВХ 0,4 мм Белая");
-    a.edgeSlots["facade"] = Id{};  // эмалированный МДФ без кромки
+    (void)edgeByName;   // кромка — по правилам кромления метода; в изделии только замены
     a.methodId = prj.methods.empty() ? Id{} : prj.methods.front().id;
 
     // Контрольное изделие: 3 секции; в первой снизу 2 ящика, над ними полки; во 2-й и 3-й — полки; дверь на каждую секцию

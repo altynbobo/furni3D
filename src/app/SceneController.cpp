@@ -96,6 +96,21 @@ bool SceneController::open(const QString& path, Diagnostics& diag, QString* erro
     return true;
 }
 
+void SceneController::openProject(Project p) {
+    prj_ = std::move(p);
+    path_.clear();
+    cache_.clear();
+    issued_.clear();
+    history_.reset(prj_);
+    regenerate(true);
+    emit structureChanged();
+    emit importedChanged();
+    emit guidesChanged();
+    emit roomsChanged();
+    emit drawingsChanged();
+    emit dimsChanged();
+}
+
 bool SceneController::save(const QString& path, QString* error) {
     if (!saveProject(prj_, path, error)) return false;
     path_ = path;
@@ -180,7 +195,8 @@ void SceneController::setHardwareCatalog(const std::vector<HardwareDef>& lib, co
 void SceneController::setEdgeSlot(const Id& asmId, const std::string& slot, const Id& edgeId) {
     Assembly* a = prj_.assembly(asmId);
     if (!a || lockedMsg(this, a->locked, a->name)) return;
-    a->edgeSlots[slot] = edgeId;
+    if (edgeId == "method") a->edgeSlots.erase(slot);   // как в методе
+    else a->edgeSlots[slot] = edgeId;
     commit("«" + a->name + "»: кромка " + slot, true);
 }
 

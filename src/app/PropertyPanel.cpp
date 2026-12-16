@@ -1,6 +1,7 @@
 #include "PropertyPanel.h"
 
 #include <QDialog>
+#include <QMenu>
 #include <map>
 #include <QInputDialog>
 #include <QTreeWidget>
@@ -549,8 +550,15 @@ void PropertyPanel::buildAssembly(const Assembly& a) {
         qf->addRow(QString(label) + ":", cb);
     }
     lay_->addWidget(quick);
-    buildZones(a);
-    buildMethod(a);
+    if (a.type == AssemblyType::KitchenRow) {
+        buildKitchenRow(a);
+    } else {
+        if (a.module != KitchenModule::None) buildKitchenModule(a);
+        if (a.module != KitchenModule::Dishwasher && a.module != KitchenModule::Filler) {
+            buildZones(a);
+            buildMethod(a);
+        }
+    }
 
     // Действия (как «Features → Modify» в макете)
     auto* actSec = new Section("Действия", true);
@@ -1130,6 +1138,170 @@ void PropertyPanel::buildFrontEditor(const Assembly& a, const Front& f, QFormLay
         });
         ff->addRow("Подъёмник:", lc);
     }
+}
+
+// ===================== Кухня: ряд и модуль =====================
+void PropertyPanel::buildKitchenRow(const Assembly& a) {
+    const Project& prj = ctl_->project();
+    const Id aid = a.id;
+    const bool locked = a.locked;
+    const KitchenRowData d0 = a.row;
+    auto* sec = new Section("Ряд кухни", true);
+    auto* f = new QFormLayout(sec->body());
+    f->setContentsMargins(4, 0, 4, 0);
+    auto apply = [this, aid, d0](std::function<void(KitchenRowData&)> fn, const std::string& label) {
+        KitchenRowData d = d0;
+        fn(d);
+        QTimer::singleShot(0, this, [this, aid, d, label] { ctl_->setKitchenRow(aid, d, label); });
+    };
+    auto* st = new QComboBox;
+    for (const auto& s : prj.kitchenStandards) st->addItem(Q(s.name), Q(s.id));
+    st->setCurrentIndex(std::max(0, st->findData(Q(prj.kitchenStandard(a.row.standardId).id))));
+    st->setEnabled(!locked);
+    connect(st, &QComboBox::activated, this, [apply, st](int) {
+        const Id id = st->currentData().toString().toStdString();
+        apply([&](KitchenRowData& d) { d.standardId = id; }, "стандарт кухни");
+    });
+    f->addRow("Стандарт:", st);
+    auto num = [&](const QString& label, double v, const QString& special, std::function<void(KitchenRowData&, double)> fn, const char* what) {
+        auto* sb = new QDoubleSpinBox;
+        sb->setRange(0, 20000);
+        sb->setDecimals(0);
+        sb->setSuffix(" мм");
+        if (!special.isEmpty()) sb->setSpecialValueText(special);
+        sb->setValue(v);
+        sb->setKeyboardTracking(false);
+        sb->setEnabled(!locked);
+        connect(sb, &QDoubleSpinBox::valueChanged, this, [apply, fn, what](double x) { apply([&](KitchenRowData& d) { fn(d, x); }, what); });
+        f->addRow(label, sb);
+    };
+    num("Длина места у стены:", a.row.length, "по модулям", [](KitchenRowData& d, double x) { d.length = x; }, "длина места");
+    num("Нижние от начала ряда:", a.row.baseStart, {}, [](KitchenRowData& d, double x) { d.baseStart = x; }, "отступ нижних");
+    num("Навесные от начала ряда:", a.row.wallStart, {}, [](KitchenRowData& d, double x) { d.wallStart = x; }, "отступ навесных");
+    auto check = [&](const QString& text, bool v, std::function<void(KitchenRowData&, bool)> fn) {
+        auto* cb = new QCheckBox(text);
+        cb->setChecked(v);
+        cb->setEnabled(!locked);
+        connect(cb, &QCheckBox::toggled, this, [apply, fn, text](bool on) { apply([&](KitchenRowData& d) { fn(d, on); }, text.toStdString()); });
+        f->addRow(cb);
+    };
+    check("Столешница", a.row.countertop, [](KitchenRowData& d, bool on) { d.countertop = on; });
+    check("Общий цоколь", a.row.plinth, [](KitchenRowData& d, bool on) { d.plinth = on; });
+    check("Стеновая панель", a.row.wallPanel, [](KitchenRowData& d, bool on) { d.wallPanel = on; });
+    auto* cm = new QComboBox;
+    cm->addItem("Столешница из библиотеки", QString());
+    for (const auto& m : prj.materials) cm->addItem(Q(m.name), Q(m.id));
+    cm->setCurrentIndex(std::max(0, cm->findData(Q(a.row.counterMaterial))));
+    cm->setEnabled(!locked);
+    connect(cm, &QComboBox::activated, this, [apply, cm](int) {
+        const Id id = cm->currentData().toString().toStdString();
+        apply([&](KitchenRowData& d) { d.counterMaterial = id; }, "материал столешницы");
+    });
+    f->addRow("Материал столешницы:", cm);
+    // состав ряда: по порядку слева направо
+    auto line = [&](const QString& title, const std::vector<Id>& ids) {
+        auto* t = new QLabel("<b>" + title + "</b>");
+        f->addRow(t);
+        int i = 0;
+        for (const auto& id : ids) {
+            const Assembly* m = prj.assembly(id);
+            if (!m) continue;
+            auto* row = new QHBoxLayout;
+            auto* name = new QLabel(QString("<a href='#'>%1. %2 · %3</a>").arg(++i).arg(Q(m->name).toHtmlEscaped()).arg(m->params.get("W"), 0, 'f', 0));
+            const QString mid = Q(id);
+            connect(name, &QLabel::linkActivated, this, [this, mid] { emit selectRequested(mid); });
+            row->addWidget(name, 1);
+            for (auto [txt, dl] : {std::pair<const char*, int>{"◀", -1}, {"▶", 1}}) {
+                auto* b = new QToolButton;
+                b->setText(txt);
+                b->setToolTip(dl < 0 ? "Левее" : "Правее");
+                b->setEnabled(!locked);
+                const int dd = dl;
+                connect(b, &QToolButton::clicked, this, [this, id, dd] { QTimer::singleShot(0, this, [=] { ctl_->moveKitchenModule(id, dd); }); });
+                row->addWidget(b);
+            }
+            auto* rm = new QToolButton;
+            rm->setText("✕");
+            rm->setToolTip("Удалить модуль");
+            rm->setEnabled(!locked);
+            connect(rm, &QToolButton::clicked, this, [this, id] { QTimer::singleShot(0, this, [=] { ctl_->removeObject(id); }); });
+            row->addWidget(rm);
+            f->addRow(row);
+        }
+        if (ids.empty()) f->addRow(new QLabel("— пусто —"));
+    };
+    line("Нижние и пеналы (слева направо)", a.row.base);
+    line("Навесные (слева направо)", a.row.wall);
+    auto* add = new QPushButton("+ Модуль…");
+    add->setEnabled(!locked);
+    connect(add, &QPushButton::clicked, this, [this, aid, add] {
+        QMenu m;
+        for (KitchenModule k : {KitchenModule::Base, KitchenModule::BaseDrawers, KitchenModule::Sink, KitchenModule::Oven, KitchenModule::Dishwasher,
+                                KitchenModule::Corner, KitchenModule::Filler, KitchenModule::Wall, KitchenModule::WallDryer, KitchenModule::WallHood,
+                                KitchenModule::WallCorner, KitchenModule::Tall, KitchenModule::Fridge}) {
+            if (k == KitchenModule::Wall || k == KitchenModule::Tall) m.addSeparator();
+            m.addAction(kitchenModuleName(k), [this, aid, k] {
+                double w = k == KitchenModule::Corner ? 1000 : k == KitchenModule::Filler ? 0 : 600;
+                if (k != KitchenModule::Filler) {
+                    bool ok = false;
+                    w = QInputDialog::getDouble(this, kitchenModuleName(k), "Ширина модуля, мм:", w, 150, 2400, 0, &ok);
+                    if (!ok) return;
+                }
+                QTimer::singleShot(0, this, [=] { ctl_->addKitchenModule(aid, k, w); });
+            });
+        }
+        m.exec(add->mapToGlobal(QPoint(0, add->height())));
+    });
+    f->addRow(add);
+    auto* hint = new QLabel("Модули встают по порядку от начала ряда; высоты и глубины — по стандарту. "
+                            "Изделие ряда строит общую столешницу с вырезами под мойку и варочную, цоколь и стеновую панель.");
+    hint->setWordWrap(true);
+    hint->setStyleSheet("color: gray");
+    f->addRow(hint);
+    lay_->addWidget(sec);
+}
+
+void PropertyPanel::buildKitchenModule(const Assembly& a) {
+    const Project& prj = ctl_->project();
+    auto* sec = new Section("Кухонный модуль", true);
+    auto* f = new QFormLayout(sec->body());
+    f->setContentsMargins(4, 0, 4, 0);
+    f->addRow("Тип:", new QLabel(kitchenModuleName(a.module)));
+    const Assembly* row = prj.assembly(a.kitchenRow);
+    if (row) {
+        auto* go = new QLabel(QString("<a href='#'>%1</a>").arg(Q(row->name).toHtmlEscaped()));
+        const QString rid = Q(row->id);
+        connect(go, &QLabel::linkActivated, this, [this, rid] { emit selectRequested(rid); });
+        f->addRow("Ряд:", go);
+        auto* r = new QHBoxLayout;
+        const Id id = a.id;
+        for (auto [txt, dl] : {std::pair<const char*, int>{"◀ Левее", -1}, {"Правее ▶", 1}}) {
+            auto* b = new QPushButton(txt);
+            b->setEnabled(!a.locked && !row->locked);
+            const int dd = dl;
+            connect(b, &QPushButton::clicked, this, [this, id, dd] { QTimer::singleShot(0, this, [=] { ctl_->moveKitchenModule(id, dd); }); });
+            r->addWidget(b);
+        }
+        f->addRow(r);
+        auto* note = new QLabel("Положение, высота и глубина — от ряда и стандарта; ширина — параметр W модуля.");
+        note->setWordWrap(true);
+        note->setStyleSheet("color: gray");
+        f->addRow(note);
+    } else {
+        f->addRow(new QLabel("Не в ряду — стоит как обычное изделие"));
+    }
+    if (a.module == KitchenModule::Corner || a.module == KitchenModule::WallCorner) {
+        auto* side = new QComboBox;
+        side->addItems({"Глухая часть справа", "Глухая часть слева"});
+        side->setCurrentIndex(a.mirrored ? 0 : 1);
+        side->setEnabled(!a.locked);
+        const Id id = a.id;
+        connect(side, &QComboBox::activated, this, [this, id](int i) {
+            QTimer::singleShot(0, this, [=] { ctl_->editAssembly(id, [i](Assembly& x) { x.mirrored = i == 0; return true; }, "сторона глухой части"); });
+        });
+        f->addRow("Угол:", side);
+    }
+    lay_->addWidget(sec);
 }
 
 // ===================== Метод конструирования =====================

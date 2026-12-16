@@ -40,6 +40,8 @@ private:
     void buildImported(const ImportedObject& o);
     void buildZones(const Assembly& a);
     void buildMethod(const Assembly& a);
+    void buildKitchenRow(const Assembly& a);
+    void buildKitchenModule(const Assembly& a);
     void buildFrontEditor(const Assembly& a, const Front& f, ::QFormLayout* ff);
     QWidget* placementEditor(const Id& id, const Placement& pl, bool locked);
 

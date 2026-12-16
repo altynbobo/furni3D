@@ -71,7 +71,7 @@ Assembly makeKitchenModule(const Project& prj, KitchenModule kind, double width)
             break;
         case KitchenModule::Fridge: {
             splitZone(a.root, a.root.id, SplitAxis::Z, 2);
-            a.root.sizes[1] = {ZoneSize::Kind::Mm, 300};   // антресоль над холодильником
+            a.root.sizes[0] = {ZoneSize::Kind::Mm, 1780};  // ниша холодильника; антресоль — остаток
             door(a.root.kids[0].id);
             door(a.root.kids[1].id);
             break;

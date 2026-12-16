@@ -354,6 +354,19 @@ Diagnostics runChecks(const Project& prj, const std::vector<GeneratedAssembly>& 
     }
 
     // ---- открывание дверей и ящиков (консервативный габарит траектории) ----
+    // изделия одной кухни (ряд со столешницей и цоколем, соседние модули) сравниваем по деталям, а не по габариту
+    std::map<Id, const GeneratedAssembly*> genById;
+    for (const auto& g : gen) genById[g.assemblyId] = &g;
+    auto hitsParts = [&](const Assembly* self, const Assembly* other, const Box3& w) {
+        const bool fam = (other->type == AssemblyType::KitchenRow && self->kitchenRow == other->id) ||
+                         (!self->kitchenRow.empty() && self->kitchenRow == other->kitchenRow);
+        if (!fam) return true;
+        auto it = genById.find(other->id);
+        if (it == genById.end()) return true;
+        for (const auto& q : it->second->parts)
+            if (w.intersects(toWorld(other->placement, partBox(q)), 0.5)) return true;
+        return false;
+    };
     if (opt.opening) {
         for (const auto& g : gen) {
             const Assembly* a = prj.assembly(g.assemblyId);
@@ -374,7 +387,7 @@ Diagnostics runChecks(const Project& prj, const std::vector<GeneratedAssembly>& 
                 } else continue;
                 const Box3 w = toWorld(a->placement, sweep);
                 for (const auto& [other, ob] : asmBoxes)
-                    if (other->id != a->id && w.intersects(ob, 0.5))
+                    if (other->id != a->id && w.intersects(ob, 0.5) && hitsParts(a, other, w))
                         d.add(Severity::Warning, "open.collision",
                               "«" + p.name + "» («" + a->name + "») при открывании задевает изделие «" + other->name + "»", p.id, other->id);
                 for (const auto& e : external)
@@ -401,7 +414,7 @@ Diagnostics runChecks(const Project& prj, const std::vector<GeneratedAssembly>& 
                 zone.hi = {left ? b.lo[0] : b.hi[0] + reach, b.lo[1], b.hi[2]};
                 const Box3 w = toWorld(a->placement, zone);
                 for (const auto& [other, ob] : asmBoxes)
-                    if (other->id != a->id && w.intersects(ob, 0.5))
+                    if (other->id != a->id && w.intersects(ob, 0.5) && hitsParts(a, other, w))
                         d.add(Severity::Warning, "open.hinge",
                               "«" + p.name + "» («" + a->name + "») откроется меньше чем на 90°: со стороны петель мешает «" + other->name + "»",
                               p.id, other->id);

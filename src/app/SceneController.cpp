@@ -1,5 +1,6 @@
 #include "SceneController.h"
 #include "furniture/Layout.h"
+#include "furniture/Kitchen.h"
 
 #include "furniture/Room.h"
 
@@ -277,6 +278,71 @@ Id SceneController::addCabinet() {
     prj_.assemblies.push_back(std::move(a));
     commit("Добавлен шкаф", true);
     return id;
+}
+
+Id SceneController::addKitchenRow(int roomIndex, int wall, const Id& standardId) {
+    int n = 1;
+    for (const auto& a : prj_.assemblies) n += a.type == AssemblyType::KitchenRow;
+    Assembly r = makeKitchenRow(prj_, "Кухня " + std::to_string(n));
+    if (!standardId.empty()) r.row.standardId = standardId;
+    if (roomIndex >= 0 && roomIndex < int(prj_.rooms.size())) {
+        double len = 0;
+        if (!kitchenRowAtWall(prj_.rooms[size_t(roomIndex)], wall, prj_.kitchenStandard(r.row.standardId), r.placement, len)) return {};
+        r.row.length = len;
+        r.name += " (стена " + std::to_string(wall + 1) + ")";
+    } else {
+        double maxX = 0;
+        for (const auto& g : gen_)
+            if (const Assembly* o = prj_.assembly(g.assemblyId))
+                for (const auto& p : g.parts) maxX = std::max(maxX, toWorld(o->placement, partBox(p)).hi[0]);
+        r.placement.x = gen_.empty() ? 0 : maxX + 300;
+    }
+    const Id id = r.id;
+    prj_.assemblies.push_back(std::move(r));
+    commit("Добавлен ряд кухни", true);
+    return id;
+}
+
+Id SceneController::addKitchenModule(const Id& rowId, KitchenModule kind, double width, const Id& after) {
+    Assembly* row = prj_.assembly(rowId);
+    if (!row || row->type != AssemblyType::KitchenRow || lockedMsg(this, row->locked, row->name)) return {};
+    Assembly m = makeKitchenModule(prj_, kind, width);
+    auto& line = kitchenLine(kind) == KitchenLine::Wall ? row->row.wall : row->row.base;
+    int at = -1;
+    if (!after.empty()) {
+        auto it = std::find(line.begin(), line.end(), after);
+        if (it != line.end()) at = int(it - line.begin()) + 1;
+    }
+    addToRow(*row, m, at);
+    const Id id = m.id;
+    const std::string nm = m.name;
+    prj_.assemblies.push_back(std::move(m));
+    commit("Добавлен модуль «" + nm + "»", true);
+    return id;
+}
+
+bool SceneController::moveKitchenModule(const Id& moduleId, int delta) {
+    Assembly* m = prj_.assembly(moduleId);
+    if (!m) return false;
+    Assembly* row = rowOf(prj_, *m);
+    if (!row || lockedMsg(this, row->locked, row->name)) return false;
+    if (!moveInRow(*row, moduleId, delta)) return false;
+    commit("«" + m->name + "» переставлен в ряду", true);
+    return true;
+}
+
+bool SceneController::setKitchenRow(const Id& rowId, const KitchenRowData& d, const std::string& label) {
+    Assembly* row = prj_.assembly(rowId);
+    if (!row || row->type != AssemblyType::KitchenRow || lockedMsg(this, row->locked, row->name)) return false;
+    row->row = d;
+    commit("«" + row->name + "»: " + label, true);
+    return true;
+}
+
+void SceneController::setKitchenStandards(const std::vector<KitchenStandard>& lib) {
+    if (lib.empty()) return;
+    prj_.kitchenStandards = lib;
+    commit("Стандарты кухни изменены", true);
 }
 
 void SceneController::addImported(const ImportedObject& o) {

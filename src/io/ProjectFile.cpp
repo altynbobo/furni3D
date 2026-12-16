@@ -286,7 +286,7 @@ QJsonObject assemblyToJson(const Assembly& a) {
     ao["root"] = zoneToJson(a.root);
     {
         QJsonArray fr;
-        static const char* kinds[] = {"door", "doorPair", "flap", "drawer"};
+        static const char* kinds[] = {"door", "doorPair", "flap", "drawer", "fixed"};
         static const char* hinges[] = {"auto", "left", "right", "top"};
         for (const auto& f : a.fronts) {
             QJsonArray zs;
@@ -402,7 +402,7 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
         Front f;
         f.id = ss(x["id"]);
         const QString k = x["kind"].toString(), h = x["hinge"].toString();
-        f.kind = k == "doorPair" ? FrontKind::DoorPair : k == "flap" ? FrontKind::Flap : k == "drawer" ? FrontKind::Drawer : FrontKind::Door;
+        f.kind = k == "doorPair" ? FrontKind::DoorPair : k == "flap" ? FrontKind::Flap : k == "drawer" ? FrontKind::Drawer : k == "fixed" ? FrontKind::Fixed : FrontKind::Door;
         f.hinge = h == "left" ? HingeSide::Left : h == "right" ? HingeSide::Right : h == "top" ? HingeSide::Top : HingeSide::Auto;
         for (const auto& z : x["zones"].toArray()) f.zones.push_back(ss(z));
         if (x.contains("drawer")) {

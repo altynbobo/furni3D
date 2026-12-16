@@ -56,6 +56,12 @@ public:
     void setLocked(const Id& id, bool locked);
     int showAllHidden();  // показать все скрытые изделия и объекты одним шагом истории; возвращает их число
     Id addCabinet();
+    // ---- кухня ----
+    Id addKitchenRow(int roomIndex, int wall, const Id& standardId);   // roomIndex < 0 — ряд без помещения
+    Id addKitchenModule(const Id& rowId, KitchenModule kind, double width, const Id& after = {});
+    bool moveKitchenModule(const Id& moduleId, int delta);
+    bool setKitchenRow(const Id& rowId, const KitchenRowData& d, const std::string& label);
+    void setKitchenStandards(const std::vector<KitchenStandard>& lib);
     void addImported(const ImportedObject& o);
     void removeObject(const Id& id);
     void addCamera(const CameraView& c);

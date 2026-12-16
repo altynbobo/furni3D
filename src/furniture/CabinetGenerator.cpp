@@ -715,7 +715,8 @@ struct Builder {
             const FrontLook::Overlay ov = overlayAt(wb, L);
             const int code = ov == FrontLook::Overlay::Inset ? 2 : ov == FrontLook::Overlay::Half ? 1 : 0;
             const HardwareDef* hdef = hingeFor(code);
-            const double eo = c.rule("hinge.edgeOffset");
+            // низкая дверь (антресоль): петли не сходятся — отступ не больше четверти высоты
+            const double eo = std::min(c.rule("hinge.edgeOffset"), dh / 4);
             const double cupOff = hdef ? hdef->p("cupOffset") : c.rule("hinge.cupOffset");
             const double cu = hingeLeft ? cupOff : dw - cupOff;
             const bool wall = wb.kind != Bound::Virtual && has(wb.key);

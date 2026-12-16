@@ -1,5 +1,7 @@
 #include "MainWindow.h"
 #include "furniture/Layout.h"
+#include "furniture/Kitchen.h"
+#include "furniture/Room.h"
 
 #include <Bnd_Box.hxx>
 #include "app/DrawingDialog.h"
@@ -505,6 +507,26 @@ void MainWindow::buildActions() {
         if (!ids.empty()) { selectId(Q(ids.front()), true); view_->selectObject(ids.front()); }
     });
     aDel->setIcon(icon("delete"));
+
+    // Кухня: ряды у стен, модули, стандарты — на общей модели изделий
+    QMenu* kit = menuBar()->addMenu("&Кухня");
+    act(kit, "Ряд кухни у стены…", QKeySequence(), [this] { kitchenRowDialog(); },
+        "Ряд вдоль стены помещения: модули спиной к стене, общая столешница, цоколь и стеновая панель");
+    act(kit, "Ряд кухни без помещения", QKeySequence(), [this] {
+        const Id id = ctl_->addKitchenRow(-1, 0, {});
+        selectId(Q(id), false);
+        view_->selectObject(id);
+    });
+    QMenu* km = kit->addMenu("Добавить модуль");
+    for (KitchenModule k : {KitchenModule::Base, KitchenModule::BaseDrawers, KitchenModule::Sink, KitchenModule::Oven, KitchenModule::Dishwasher,
+                            KitchenModule::Corner, KitchenModule::Filler, KitchenModule::Wall, KitchenModule::WallDryer, KitchenModule::WallHood,
+                            KitchenModule::WallCorner, KitchenModule::Tall, KitchenModule::Fridge}) {
+        if (k == KitchenModule::Wall || k == KitchenModule::Tall) km->addSeparator();
+        act(km, kitchenModuleName(k), QKeySequence(), [this, k] { addKitchenModuleUI(k); });
+    }
+    kit->addSeparator();
+    act(kit, "Стандарты кухни…", QKeySequence(), [this] { kitchenStandardsDialog(); },
+        "Свои размеры кухни: высота столешницы, глубины, подвес навесных, цоколь — все модули ряда пересчитываются");
 
     // Инструменты
     QMenu* tools = menuBar()->addMenu("&Инструменты");
@@ -2316,6 +2338,175 @@ void MainWindow::insertPanelAt(const QString& asmIdQ, const QString& zoneIdQ, bo
     }
     if (!ctl_->splitZoneCmd(aid, zid, vertical ? SplitAxis::X : SplitAxis::Z, 2, std::round(at)))
         statusBar()->showMessage("Панель ставится в пустую нишу (без деления)", 4000);
+}
+
+// Ряд кухни у стены: помещение, стена (с длиной), стандарт
+void MainWindow::kitchenRowDialog() {
+    const Project& prj = ctl_->project();
+    if (prj.rooms.empty()) {
+        statusBar()->showMessage("Сначала постройте помещение (Инструменты → Помещение) или выберите «Ряд кухни без помещения»", 6000);
+        return;
+    }
+    QDialog dlg(this);
+    dlg.setWindowTitle("Ряд кухни у стены");
+    auto* f = new QFormLayout(&dlg);
+    auto* room = new QComboBox;
+    for (const auto& r : prj.rooms) room->addItem(QString::fromStdString(r.name));
+    auto* wall = new QComboBox;
+    auto fillWalls = [&prj, room, wall] {
+        wall->clear();
+        const Room& r = prj.rooms[size_t(std::max(0, room->currentIndex()))];
+        for (int i = 0; i < int(r.points.size()); ++i)
+            wall->addItem(QString("Стена %1 — %2 мм").arg(i + 1).arg(wallLength(r, i), 0, 'f', 0));
+    };
+    fillWalls();
+    connect(room, &QComboBox::currentIndexChanged, &dlg, fillWalls);
+    auto* st = new QComboBox;
+    for (const auto& s : prj.kitchenStandards) st->addItem(QString::fromStdString(s.name), QString::fromStdString(s.id));
+    f->addRow("Помещение:", room);
+    f->addRow("Стена:", wall);
+    f->addRow("Стандарт кухни:", st);
+    auto* hint = new QLabel("Модули встанут спиной к стене, фасадами в комнату. Длина ряда = длина стены; "
+                            "доборная панель возьмёт остаток. Модули — меню «Кухня → Добавить модуль».");
+    hint->setWordWrap(true);
+    hint->setStyleSheet("color: gray");
+    f->addRow(hint);
+    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    f->addRow(bb);
+    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted) return;
+    const Id id = ctl_->addKitchenRow(room->currentIndex(), wall->currentIndex(), st->currentData().toString().toStdString());
+    if (id.empty()) return;
+    selectId(Q(id), false);
+    view_->selectObject(id);
+}
+
+// Модуль в ряд: выбранный ряд или ряд выбранного модуля (вставка после выбранного модуля)
+void MainWindow::addKitchenModuleUI(KitchenModule kind) {
+    const Project& prj = ctl_->project();
+    const Assembly* sel = prj.assembly(selected_.toStdString());
+    if (!sel)
+        if (const Part* p = ctl_->findPart(selected_.toStdString())) sel = prj.assembly(p->assemblyId);
+    Id rowId, after;
+    if (sel && sel->type == AssemblyType::KitchenRow) rowId = sel->id;
+    else if (sel && !sel->kitchenRow.empty()) { rowId = sel->kitchenRow; after = sel->id; }
+    if (rowId.empty()) {
+        for (const auto& a : prj.assemblies) if (a.type == AssemblyType::KitchenRow) rowId = a.id;   // единственный/последний ряд
+        if (rowId.empty()) {
+            statusBar()->showMessage("Сначала создайте ряд кухни (Кухня → Ряд кухни у стены)", 5000);
+            return;
+        }
+    }
+    double w = kind == KitchenModule::Corner ? 1000 : kind == KitchenModule::WallCorner ? 600 : kind == KitchenModule::Filler ? 0 : 600;
+    if (kind != KitchenModule::Filler) {
+        bool ok = false;
+        w = QInputDialog::getDouble(this, kitchenModuleName(kind), "Ширина модуля, мм:", w, 150, 2400, 0, &ok);
+        if (!ok) return;
+    }
+    const Id id = ctl_->addKitchenModule(rowId, kind, w, after);
+    if (id.empty()) return;
+    selectId(Q(id), false);
+    view_->selectObject(id);
+    if (kind == KitchenModule::Filler)
+        statusBar()->showMessage("Доборная панель берёт остаток длины ряда (задайте длину места у стены в свойствах ряда)", 6000);
+}
+
+// Стандарты кухни: свои наборы размеров
+void MainWindow::kitchenStandardsDialog() {
+    std::vector<KitchenStandard> lib = ctl_->project().kitchenStandards;
+    QDialog dlg(this);
+    dlg.setWindowTitle("Стандарты кухни");
+    auto* lay = new QHBoxLayout(&dlg);
+    auto* list = new QListWidget;
+    list->setMinimumWidth(200);
+    auto* right = new QVBoxLayout;
+    auto* form = new QFormLayout;
+    auto* name = new QLineEdit;
+    form->addRow("Название:", name);
+    struct Field { const char* label; double KitchenStandard::*m; double lo, hi; };
+    const Field fields[] = {
+        {"Верх столешницы от пола:", &KitchenStandard::counterTop, 600, 1100},
+        {"Толщина столешницы:", &KitchenStandard::counterThickness, 10, 80},
+        {"Свес столешницы спереди:", &KitchenStandard::counterOverhang, 0, 100},
+        {"Глубина нижних:", &KitchenStandard::baseDepth, 250, 800},
+        {"Опоры / цоколь:", &KitchenStandard::plinth, 0, 250},
+        {"Цоколь от края корпуса:", &KitchenStandard::plinthInset, 0, 150},
+        {"Низ навесных от пола:", &KitchenStandard::wallBottom, 1000, 2000},
+        {"Высота навесных:", &KitchenStandard::wallHeight, 200, 1200},
+        {"Глубина навесных:", &KitchenStandard::wallDepth, 150, 600},
+        {"Высота пеналов:", &KitchenStandard::tallHeight, 1200, 2800},
+        {"Стеновая панель (0 — нет):", &KitchenStandard::wallPanel, 0, 20},
+        {"От варочной до вытяжки, не меньше:", &KitchenStandard::hoodClearance, 400, 900},
+    };
+    std::vector<QDoubleSpinBox*> spins;
+    for (const auto& fd : fields) {
+        auto* sb = new QDoubleSpinBox;
+        sb->setRange(fd.lo, fd.hi);
+        sb->setDecimals(0);
+        sb->setSuffix(" мм");
+        form->addRow(fd.label, sb);
+        spins.push_back(sb);
+    }
+    right->addLayout(form);
+    auto* row = new QHBoxLayout;
+    auto* copy = new QPushButton("⧉ Копия");
+    auto* del = new QPushButton("✕ Удалить");
+    row->addWidget(copy);
+    row->addWidget(del);
+    right->addLayout(row);
+    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    right->addWidget(bb);
+    lay->addWidget(list);
+    lay->addLayout(right, 1);
+    int cur = -1;
+    auto load = [&](int i) {
+        cur = i;
+        if (i < 0 || i >= int(lib.size())) return;
+        const QSignalBlocker b0(name);
+        name->setText(QString::fromStdString(lib[size_t(i)].name));
+        for (size_t k = 0; k < spins.size(); ++k) {
+            const QSignalBlocker b(spins[k]);
+            spins[k]->setValue(lib[size_t(i)].*(fields[k].m));
+        }
+    };
+    auto store = [&] {
+        if (cur < 0 || cur >= int(lib.size())) return;
+        lib[size_t(cur)].name = name->text().trimmed().isEmpty() ? lib[size_t(cur)].name : name->text().trimmed().toStdString();
+        for (size_t k = 0; k < spins.size(); ++k) lib[size_t(cur)].*(fields[k].m) = spins[k]->value();
+        if (QListWidgetItem* it = list->item(cur)) it->setText(QString::fromStdString(lib[size_t(cur)].name));
+    };
+    for (const auto& s : lib) list->addItem(QString::fromStdString(s.name));
+    connect(list, &QListWidget::currentRowChanged, &dlg, [&](int i) { store(); load(i); });
+    connect(name, &QLineEdit::editingFinished, &dlg, [&] { store(); });
+    for (auto* sb : spins) connect(sb, &QDoubleSpinBox::valueChanged, &dlg, [&](double) { store(); });
+    connect(copy, &QPushButton::clicked, &dlg, [&] {
+        store();
+        KitchenStandard s = lib[size_t(std::max(0, cur))];
+        s.id = newId();
+        s.name += " (копия)";
+        lib.push_back(s);
+        list->addItem(QString::fromStdString(s.name));
+        list->setCurrentRow(int(lib.size()) - 1);
+    });
+    connect(del, &QPushButton::clicked, &dlg, [&] {
+        if (lib.size() <= 1 || cur < 0) return;
+        for (const auto& a : ctl_->project().assemblies)
+            if (a.type == AssemblyType::KitchenRow && a.row.standardId == lib[size_t(cur)].id) {
+                QMessageBox::information(&dlg, "Стандарты кухни", "Стандарт используется рядом «" + QString::fromStdString(a.name) + "»");
+                return;
+            }
+        lib.erase(lib.begin() + cur);
+        delete list->takeItem(cur);
+        cur = -1;
+        list->setCurrentRow(0);
+    });
+    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    list->setCurrentRow(0);
+    if (dlg.exec() != QDialog::Accepted) return;
+    store();
+    ctl_->setKitchenStandards(lib);
 }
 
 }  // namespace f3d

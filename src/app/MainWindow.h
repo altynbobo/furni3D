@@ -38,7 +38,10 @@ protected:
 private:
     void mateDialog(const DimPick& a, const DimPick& b);   // смещение для связи «точка к точке»
     void updateFrontAnims();
-    void updateZoneViews();                                 // ниши всех изделий для режима «Ниши»
+    void updateZoneViews();
+    void kitchenRowDialog();                                // ряд кухни у стены помещения
+    void kitchenStandardsDialog();                          // стандарты кухни (свои размеры)
+    void addKitchenModuleUI(KitchenModule kind);            // модуль в выбранный ряд (после выбранного модуля)                                 // ниши всех изделий для режима «Ниши»
     void zoneMenu(const QString& asmId, const QString& zoneId, const QPoint& at, double ax, double az);
     void insertPanelAt(const QString& asmId, const QString& zoneId, bool vertical, double ax, double az);                                // оси петель и выдвижение ящиков — по текущей модели
     void buildActions();

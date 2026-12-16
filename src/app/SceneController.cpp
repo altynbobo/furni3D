@@ -1,4 +1,5 @@
 #include "SceneController.h"
+#include "furniture/Layout.h"
 
 #include "furniture/Room.h"
 
@@ -165,7 +166,7 @@ void SceneController::setMaterialSlot(const Id& asmId, const std::string& slot, 
 void SceneController::setHardwareSlot(const Id& asmId, const std::string& slot, const Id& defId) {
     Assembly* a = prj_.assembly(asmId);
     if (!a || lockedMsg(this, a->locked, a->name)) return;
-    a->hardwareSlots[slot] = defId;
+    a->hardwareSlots[slot] = defId;   // замена фурнитуры метода для этого изделия
     const HardwareDef* d = prj_.hardwareDef(defId);
     commit("«" + a->name + "»: " + hwSlotName(slot) + " → " + (d ? d->name : "по правилам"), true);
 }
@@ -521,57 +522,202 @@ Id SceneController::addGuide(const GuideLine& g0, const std::string& label) {
     return g.id;
 }
 
-// ---------- ручные правки деталей ----------
+// ---------- единая модель: ниши, фасады, свойства деталей ----------
 
-bool SceneController::editPart(const Id& partId, const std::function<void(PartEdit&)>& fn, const std::string& label) {
+bool SceneController::editAssembly(const Id& asmId, const std::function<bool(Assembly&)>& fn, const std::string& label) {
+    Assembly* a = prj_.assembly(asmId);
+    if (!a || lockedMsg(this, a->locked, a->name)) return false;
+    Assembly backup = *a;
+    if (!fn(*a)) { *a = backup; return false; }
+    pruneFronts(*a);
+    commit("«" + a->name + "»: " + label, true);
+    return true;
+}
+
+const ZoneBox* SceneController::zoneBox(const Id& asmId, const Id& zid) const {
+    if (const GeneratedAssembly* g = generatedFor(asmId))
+        for (const auto& z : g->zones) if (z.id == zid) return &z;
+    return nullptr;
+}
+
+bool SceneController::splitZoneCmd(const Id& asmId, const Id& zid, SplitAxis axis, int parts, double at) {
+    const char* what = axis == SplitAxis::X ? "стойками" : "полками";
+    return editAssembly(asmId, [&](Assembly& a) { return splitZone(a.root, zid, axis, parts, at); },
+                        "ниша разделена " + std::string(what) + " на " + std::to_string(parts));
+}
+
+bool SceneController::shelvesCmd(const Id& asmId, const Id& zid, int count, bool adjustable) {
+    if (count <= 0) {   // по шагу метода
+        const ZoneBox* z = zoneBox(asmId, zid);
+        const Assembly* a = prj_.assembly(asmId);
+        if (!z || !a) return false;
+        const double pitch = prj_.methodOf(*a).shelfPitch;
+        count = std::max(1, int(std::lround((z->z1 - z->z0) / pitch)) - 1);
+    }
+    return editAssembly(asmId, [&](Assembly& a) { return makeShelves(a.root, zid, count, adjustable); },
+                        "полок в нише: " + std::to_string(count));
+}
+
+bool SceneController::drawersCmd(const Id& asmId, const Id& zid, int count) {
+    if (count <= 0) {
+        const ZoneBox* z = zoneBox(asmId, zid);
+        const Assembly* a = prj_.assembly(asmId);
+        if (!z || !a) return false;
+        count = std::max(1, int(std::floor((z->z1 - z->z0 + 16) / prj_.methodOf(*a).drawerHeight)));
+    }
+    return editAssembly(asmId, [&](Assembly& a) {
+        // ящики в нише под дверью — внутренние; обычно дверь с ниши снимают
+        return makeDrawers(a.root, zid, count);
+    }, "ящиков в нише: " + std::to_string(count));
+}
+
+bool SceneController::fillCmd(const Id& asmId, const Id& zid, ZoneFill fill) {
+    static const char* names[] = {"пусто", "ящик", "штанга"};
+    return editAssembly(asmId, [&](Assembly& a) { return setFill(a.root, zid, fill); }, std::string("наполнение ниши: ") + names[int(fill)]);
+}
+
+bool SceneController::clearZoneCmd(const Id& asmId, const Id& zid) {
+    return editAssembly(asmId, [&](Assembly& a) { return clearZone(a.root, zid); }, "ниша очищена");
+}
+
+bool SceneController::zoneSizeCmd(const Id& asmId, const Id& zid, ZoneSize sz) {
+    return editAssembly(asmId, [&](Assembly& a) { return setZoneSize(a.root, zid, sz); }, "размер ниши изменён");
+}
+
+bool SceneController::dividerCmd(const Id& asmId, const Id& zid, int k, const Divider& d) {
+    return editAssembly(asmId, [&](Assembly& a) { return setDivider(a.root, zid, k, d); }, "разделитель изменён");
+}
+
+bool SceneController::removeDividerCmd(const Id& asmId, const Id& zid, int k) {
+    std::string why;
+    const bool ok = editAssembly(asmId, [&](Assembly& a) { return removeDivider(a.root, zid, k, &why); }, "разделитель убран, ниши слиты");
+    if (!ok && !why.empty()) emit modelChanged(QString::fromStdString(why));
+    return ok;
+}
+
+Id SceneController::addFrontCmd(const Id& asmId, const std::vector<Id>& zones, FrontKind kind, HingeSide hinge) {
+    Front f;
+    f.id = newId();
+    f.kind = kind;
+    f.hinge = hinge;
+    f.zones = zones;
+    const bool ok = editAssembly(asmId, [&](Assembly& a) {
+        // ниша может быть только под одним фасадом
+        for (auto& x : a.fronts)
+            x.zones.erase(std::remove_if(x.zones.begin(), x.zones.end(),
+                                         [&](const Id& z) { return std::find(zones.begin(), zones.end(), z) != zones.end(); }),
+                          x.zones.end());
+        a.fronts.push_back(f);
+        return true;
+    }, kind == FrontKind::Flap ? "откидной фасад" : kind == FrontKind::DoorPair ? "пара дверей" : "дверь");
+    return ok ? f.id : Id{};
+}
+
+bool SceneController::setFrontCmd(const Id& asmId, const Front& f) {
+    return editAssembly(asmId, [&](Assembly& a) {
+        for (auto& x : a.fronts) if (x.id == f.id) { x = f; return true; }
+        return false;
+    }, "фасад изменён");
+}
+
+bool SceneController::removeFrontCmd(const Id& asmId, const Id& frontId) {
+    return editAssembly(asmId, [&](Assembly& a) {
+        const auto n = a.fronts.size();
+        a.fronts.erase(std::remove_if(a.fronts.begin(), a.fronts.end(), [&](const Front& f) { return f.id == frontId; }), a.fronts.end());
+        return n != a.fronts.size();
+    }, "фасад убран");
+}
+
+bool SceneController::setMethodCmd(const Id& asmId, const Id& methodId) {
+    const ConstructionMethod* m = prj_.method(methodId);
+    if (!m) return false;
+    return editAssembly(asmId, [&](Assembly& a) { a.methodId = methodId; return true; }, "метод конструирования «" + m->name + "»");
+}
+
+void SceneController::setMethods(const std::vector<ConstructionMethod>& lib, const std::string& label) {
+    if (lib.empty()) return;
+    prj_.methods = lib;
+    commit(label, true);
+}
+
+bool SceneController::editOverride(const Id& partId, const std::function<void(PartOverride&)>& fn, const std::string& label) {
     const Part* p = findPart(partId);
     if (!p) return false;
     Assembly* a = prj_.assembly(p->assemblyId);
     if (!a || lockedMsg(this, a->locked, a->name)) return false;
-    if (p->custom) {  // своя деталь — правим её напрямую
+    const std::string key = p->roleKey;
+    if (p->custom) {   // свободная деталь: материал и кромка — в ней самой, отверстия — в общем слое
         auto it = std::find_if(a->customParts.begin(), a->customParts.end(), [&](const CustomPart& c) { return c.id == partId; });
         if (it == a->customParts.end()) return false;
-        PartEdit e;
+        PartOverride e = a->overrides[key];
+        e.materialId = it->materialId; e.edgesSet = true; e.edges = it->edges;
         fn(e);
-        if (e.removed) a->customParts.erase(it);
-        else {
-            it->length = std::max(1.0, it->length + e.dLength);
-            it->width = std::max(1.0, it->width + e.dWidth);
-            it->x0 += e.dx; it->y0 += e.dy; it->z0 += e.dz;
-            if (!e.materialId.empty()) it->materialId = e.materialId;
-            if (e.edgesSet) it->edges = e.edges;
-        }
+        it->materialId = e.materialId;
+        if (e.edgesSet) it->edges = e.edges;
+        PartOverride& keep = a->overrides[key];
+        keep.opsAdded = e.opsAdded; keep.opsRemoved = e.opsRemoved;
+        if (keep.empty()) a->overrides.erase(key);
         commit(label, true);
         return true;
     }
-    PartEdit& e = a->partEdits[p->roleKey];
-    if (e.empty()) {  // первая правка — запоминаем значения правила
-        e.baseLength = p->ruleLength; e.baseWidth = p->ruleWidth;
-        e.baseX = p->ruleX; e.baseY = p->ruleY; e.baseZ = p->ruleZ;
-    }
+    PartOverride& e = a->overrides[key];
     fn(e);
-    if (e.empty()) a->partEdits.erase(p->roleKey);
+    if (e.empty()) a->overrides.erase(key);
     commit(label, true);
     return true;
 }
 
+// Сдвиг детали — по её месту в модели: свободная деталь двигается сама (или меняет смещение связи),
+// стойка/полка — меняет размеры соседних ниш, остальные детали задаются нишами и корпусом.
 bool SceneController::movePart(const Id& partId, double dx, double dy, double dz) {
     const Part* p = findPart(partId);
     if (!p) return false;
+    Assembly* a = prj_.assembly(p->assemblyId);
+    if (!a || lockedMsg(this, a->locked, a->name)) return false;
     const std::string name = p->name;
-    // деталь со связью: сдвиг меняет смещение связи — связь остаётся
-    if (Assembly* a = prj_.assembly(p->assemblyId); a && a->mateOf(p->roleKey)) {
-        if (lockedMsg(this, a->locked, a->name)) return false;
-        for (auto& m : a->mates)
-            if (m.part == p->roleKey) { m.off[0] += dx; m.off[1] += dy; m.off[2] += dz; break; }
-        char b2[128];
-        std::snprintf(b2, sizeof b2, ": смещение связи изменено на %.0f; %.0f; %.0f мм", dx, dy, dz);
-        commit("«" + name + "»" + b2, true);
+    char buf[128];
+    std::snprintf(buf, sizeof buf, " сдвинута на %.0f; %.0f; %.0f мм", dx, dy, dz);
+    if (p->custom) {
+        if (a->mateOf(p->roleKey)) {
+            for (auto& m : a->mates)
+                if (m.part == p->roleKey) { m.off[0] += dx; m.off[1] += dy; m.off[2] += dz; break; }
+            commit("«" + name + "»: смещение связи изменено", true);
+            return true;
+        }
+        for (auto& c : a->customParts)
+            if (c.id == partId) { c.x0 += dx; c.y0 += dy; c.z0 += dz; }
+        commit("«" + name + "»" + buf, true);
         return true;
     }
-    char buf[96];
-    std::snprintf(buf, sizeof buf, " сдвинута на %.0f; %.0f; %.0f мм", dx, dy, dz);
-    return editPart(partId, [&](PartEdit& e) { e.dx += dx; e.dy += dy; e.dz += dz; }, "«" + name + "»" + buf);
+    if (p->divider >= 0) {
+        Zone* z = a->root.find(p->zoneId);
+        if (!z || p->divider + 1 >= int(z->kids.size())) return false;
+        const bool X = z->split == SplitAxis::X;
+        double d = X ? dx : dz;
+        if (X && a->mirrored) d = -d;   // в зеркальном изделии ось ниш обратна
+        if (std::fabs(d) < 0.05) {
+            emit modelChanged(QString::fromStdString("«" + name + "» двигается только " + (X ? "по ширине (X)" : "по высоте (Z)")));
+            return false;
+        }
+        const ZoneBox* ka = zoneBox(a->id, z->kids[p->divider].id);
+        const ZoneBox* kb = zoneBox(a->id, z->kids[p->divider + 1].id);
+        if (!ka || !kb) return false;
+        const double la = (X ? ka->x1 - ka->x0 : ka->z1 - ka->z0) + d, lb = (X ? kb->x1 - kb->x0 : kb->z1 - kb->z0) - d;
+        const double minZ = prj_.methodOf(*a).minZone;
+        if (la < minZ || lb < minZ) {
+            emit modelChanged(QString::fromStdString("Нельзя: ниша станет меньше " + std::to_string(int(minZ)) + " мм"));
+            return false;
+        }
+        const Id idA = z->kids[p->divider].id, idB = z->kids[p->divider + 1].id;
+        const bool bRest = z->sizes[p->divider + 1].kind == ZoneSize::Kind::Rest;
+        return editAssembly(a->id, [&](Assembly& asmb) {
+            setZoneSize(asmb.root, idA, {ZoneSize::Kind::Mm, la});
+            if (!bRest) setZoneSize(asmb.root, idB, {ZoneSize::Kind::Mm, lb});
+            return true;
+        }, "«" + name + "»" + buf);
+    }
+    emit modelChanged(QString::fromStdString("Положение «" + name + "» задаётся нишами и методом: двигайте стойки и полки или меняйте размеры ниш"));
+    return false;
 }
 
 std::array<double, 3> SceneController::worldToAssembly(const Id& asmId, const std::array<double, 3>& w, bool vector) const {
@@ -592,13 +738,15 @@ bool SceneController::partPointFractions(const Id& partId, const std::array<doub
     for (int i = 0; i < 3; ++i) {
         double v = e[i] > 1e-9 ? (l[i] - o[i]) / e[i] : 0.5;
         v = std::clamp(v, 0.0, 1.0);
-        const double r = std::round(v * 2) / 2;   // привязка даёт ровно 0 / ½ / 1 — убираем шум
+        const double r = std::round(v * 2) / 2;
         if (std::fabs(v - r) < 0.01) v = r;
         f[i] = v;
     }
     return true;
 }
 
+// Позиционирование «точка к точке». Свободная деталь получает связь (едет за целью).
+// Стойка/полка ставится сдвигом разделителя: в дереве ниш она и так следует за соседями.
 Id SceneController::addMate(const Id& partId, const std::array<double, 3>& wa, const Id& targetId, const std::array<double, 3>& wb,
                             const std::array<double, 3>& off) {
     const Part* p = findPart(partId);
@@ -610,10 +758,18 @@ Id SceneController::addMate(const Id& partId, const std::array<double, 3>& wa, c
     }
     Assembly* a = prj_.assembly(p->assemblyId);
     if (!a || lockedMsg(this, a->locked, a->name)) return {};
-    // не замыкать кольцо: цель не должна (через цепочку) зависеть от этой детали
+    if (!p->custom) {
+        const auto la = worldToAssembly(a->id, wa), lb = worldToAssembly(a->id, wb);
+        const double d[3] = {lb[0] + off[0] - la[0], lb[1] + off[1] - la[1], lb[2] + off[2] - la[2]};
+        if (p->divider < 0) {
+            emit modelChanged(QString::fromStdString("«" + p->name + "» стоит по нишам и методу — позиционировать можно стойки, полки и свободные детали"));
+            return {};
+        }
+        return movePart(partId, d[0], d[1], d[2]) ? Id{"divider"} : Id{};
+    }
     for (std::string k = t->roleKey; const PartMate* m = a->mateOf(k); k = m->target)
         if (m->target == p->roleKey) {
-            emit modelChanged("Нельзя: «" + QString::fromStdString(t->name) + "» уже привязана к этой детали — получилось бы кольцо связей");
+            emit modelChanged(QString::fromStdString("Нельзя: «" + t->name + "» уже привязана к этой детали — получилось бы кольцо связей"));
             return {};
         }
     PartMate m;
@@ -624,7 +780,6 @@ Id SceneController::addMate(const Id& partId, const std::array<double, 3>& wa, c
     partPointFractions(targetId, wb, m.tf);
     m.off = off;
     const std::string pn = p->name, tn = t->name;
-    // у детали одна связь: новая заменяет старую
     a->mates.erase(std::remove_if(a->mates.begin(), a->mates.end(), [&](const PartMate& x) { return x.part == m.part; }), a->mates.end());
     a->mates.push_back(m);
     commit("«" + pn + "» привязана к «" + tn + "»", true);
@@ -648,22 +803,13 @@ bool SceneController::removeMate(const Id& asmId, const Id& mateId) {
     if (!a || lockedMsg(this, a->locked, a->name)) return false;
     auto it = std::find_if(a->mates.begin(), a->mates.end(), [&](const PartMate& m) { return m.id == mateId; });
     if (it == a->mates.end()) return false;
-    // деталь остаётся там, где её держала связь: положение переносится в ручную правку
     const std::string key = it->part;
     a->mates.erase(it);
-    const Part* p = nullptr;
-    if (const GeneratedAssembly* g = generatedFor(asmId))
-        for (const auto& q : g->parts) if (q.roleKey == key) p = &q;
-    if (p) {
-        if (p->custom) {
-            for (auto& c : a->customParts)
-                if (c.id == p->id) { c.x0 = p->x0; c.y0 = p->y0; c.z0 = p->z0; }
-        } else {
-            PartEdit& e = a->partEdits[key];
-            if (e.empty()) { e.baseLength = p->ruleLength; e.baseWidth = p->ruleWidth; e.baseX = p->ruleX; e.baseY = p->ruleY; e.baseZ = p->ruleZ; }
-            e.dx = p->x0 - p->ruleX; e.dy = p->y0 - p->ruleY; e.dz = p->z0 - p->ruleZ;
-        }
-    }
+    if (const GeneratedAssembly* g = generatedFor(asmId))   // деталь остаётся там, где её держала связь
+        for (const auto& q : g->parts)
+            if (q.roleKey == key)
+                for (auto& c : a->customParts)
+                    if (c.id == q.id) { c.x0 = q.x0; c.y0 = q.y0; c.z0 = q.z0; }
     commit("Связь удалена — деталь оставлена на месте", true);
     return true;
 }
@@ -672,16 +818,17 @@ bool SceneController::setPartGeometry(const Id& partId, double length, double wi
     const Part* p = findPart(partId);
     if (!p) return false;
     const Part q = *p;
-    return editPart(partId, [&](PartEdit& e) {
-        if (q.custom) {  // для своей детали — разница с текущими значениями
-            e.dLength = length - q.length; e.dWidth = width - q.width;
-            e.dx = x0 - q.x0; e.dy = y0 - q.y0; e.dz = z0 - q.z0;
-            return;
-        }
-        e.dLength = length - q.ruleLength; e.dWidth = width - q.ruleWidth;
-        e.dx = x0 - q.ruleX; e.dy = y0 - q.ruleY; e.dz = z0 - q.ruleZ;
-        e.baseLength = q.ruleLength; e.baseWidth = q.ruleWidth; e.baseX = q.ruleX; e.baseY = q.ruleY; e.baseZ = q.ruleZ;
-    }, "«" + q.name + "»: размер и положение вручную");
+    if (q.custom) {
+        Assembly* a = prj_.assembly(q.assemblyId);
+        if (!a || lockedMsg(this, a->locked, a->name)) return false;
+        for (auto& c : a->customParts)
+            if (c.id == partId) { c.length = std::max(1.0, length); c.width = std::max(1.0, width); c.x0 = x0; c.y0 = y0; c.z0 = z0; }
+        commit("«" + q.name + "»: размер и положение", true);
+        return true;
+    }
+    if (q.divider >= 0) return movePart(partId, x0 - q.x0, 0, z0 - q.z0);
+    emit modelChanged(QString::fromStdString("Размер «" + q.name + "» задаётся нишами и методом"));
+    return false;
 }
 
 bool SceneController::resetPart(const Id& partId) {
@@ -689,36 +836,33 @@ bool SceneController::resetPart(const Id& partId) {
     if (!p || p->custom) return false;
     Assembly* a = prj_.assembly(p->assemblyId);
     if (!a || lockedMsg(this, a->locked, a->name)) return false;
-    a->partEdits.erase(p->roleKey);
-    commit("«" + p->name + "»: возвращена к правилу", true);
+    if (!a->overrides.erase(p->roleKey)) return false;
+    commit("«" + p->name + "»: свойства — как в методе", true);
     return true;
 }
 
-bool SceneController::acceptRule(const Id& partId) {
-    const Part* p = findPart(partId);
-    if (!p || p->custom) return false;
-    const Part q = *p;
-    return editPart(partId, [&](PartEdit& e) {
-        e.baseLength = q.ruleLength; e.baseWidth = q.ruleWidth; e.baseX = q.ruleX; e.baseY = q.ruleY; e.baseZ = q.ruleZ;
-    }, "«" + q.name + "»: принят пересчёт правила");
-}
-
+// Удаление детали — по её месту в модели
 bool SceneController::removePart(const Id& partId) {
     const Part* p = findPart(partId);
     if (!p) return false;
-    const std::string name = p->name;
-    return editPart(partId, [](PartEdit& e) { e.removed = true; }, "Удалена деталь «" + name + "»");
-}
-
-bool SceneController::restorePart(const Id& asmId, const std::string& roleKey) {
-    Assembly* a = prj_.assembly(asmId);
-    if (!a || lockedMsg(this, a->locked, a->name)) return false;
-    auto it = a->partEdits.find(roleKey);
-    if (it == a->partEdits.end() || !it->second.removed) return false;
-    it->second.removed = false;
-    if (it->second.empty()) a->partEdits.erase(it);
-    commit("«" + a->name + "»: деталь возвращена", true);
-    return true;
+    const Part q = *p;
+    Assembly* a = prj_.assembly(q.assemblyId);
+    if (!a) return false;
+    if (q.custom)
+        return editAssembly(a->id, [&](Assembly& x) {
+            x.customParts.erase(std::remove_if(x.customParts.begin(), x.customParts.end(), [&](const CustomPart& c) { return c.id == partId; }),
+                                x.customParts.end());
+            x.mates.erase(std::remove_if(x.mates.begin(), x.mates.end(), [&](const PartMate& m) { return m.part == q.roleKey || m.target == q.roleKey; }),
+                          x.mates.end());
+            x.overrides.erase(q.roleKey);
+            return true;
+        }, "удалена деталь «" + q.name + "»");
+    if (q.divider >= 0) return removeDividerCmd(a->id, q.zoneId, q.divider);
+    if (!q.frontId.empty()) return removeFrontCmd(a->id, q.frontId);
+    if (q.role == PartRole::DrawerFront || q.role == PartRole::DrawerSide || q.role == PartRole::DrawerBack || q.role == PartRole::DrawerBottom)
+        return fillCmd(a->id, q.zoneId, ZoneFill::Empty);
+    emit modelChanged(QString::fromStdString("«" + q.name + "» — деталь корпуса: она задаётся методом конструирования"));
+    return false;
 }
 
 Id SceneController::insertTemplate(const AssemblyTemplate& t, std::vector<std::string>* notes) {
@@ -733,76 +877,44 @@ Id SceneController::insertTemplate(const AssemblyTemplate& t, std::vector<std::s
     return id;
 }
 
-// ---------- ручная присадка ----------
-static PartEdit* opsEdit(Project& prj, const Part& p, Assembly*& a) {
-    a = prj.assembly(p.assemblyId);
-    if (!a) return nullptr;
-    PartEdit& e = a->partEdits[p.roleKey];
-    if (e.empty() && !p.custom) { e.baseLength = p.ruleLength; e.baseWidth = p.ruleWidth; e.baseX = p.ruleX; e.baseY = p.ruleY; e.baseZ = p.ruleZ; }
-    return &e;
-}
-
+// ---------- ручная присадка (общий слой свойств детали) ----------
 Id SceneController::addPartOp(const Id& partId, const Operation& op0) {
     const Part* p = findPart(partId);
     if (!p) return {};
-    const Part q = *p;
-    Assembly* a = nullptr;
-    PartEdit* e = opsEdit(prj_, q, a);
-    if (!e || lockedMsg(this, a->locked, a->name)) return {};
     Operation op = op0;
     if (op.id.empty()) op.id = newId();
-    e->opsAdded.push_back(op);
-    commit("«" + q.name + "»: добавлено отверстие Ø" + std::to_string(int(std::lround(op.diameter))), true);
-    return op.id;
+    const std::string label = "«" + p->name + "»: добавлено отверстие Ø" + std::to_string(int(std::lround(op.diameter)));
+    return editOverride(partId, [&](PartOverride& e) { e.opsAdded.push_back(op); }, label) ? op.id : Id{};
 }
 
 bool SceneController::setPartOp(const Id& partId, const Operation& op) {
     const Part* p = findPart(partId);
     if (!p) return false;
-    const Part q = *p;
-    Assembly* a = nullptr;
-    PartEdit* e = opsEdit(prj_, q, a);
-    if (!e || lockedMsg(this, a->locked, a->name)) return false;
-    auto it = std::find_if(e->opsAdded.begin(), e->opsAdded.end(), [&](const Operation& o) { return o.id == op.id; });
-    if (it != e->opsAdded.end()) *it = op;
-    else {  // автоматическое отверстие: убрать его и поставить ручное на его место
-        e->opsRemoved.push_back(op.id);
+    return editOverride(partId, [&](PartOverride& e) {
+        auto it = std::find_if(e.opsAdded.begin(), e.opsAdded.end(), [&](const Operation& o) { return o.id == op.id; });
+        if (it != e.opsAdded.end()) { *it = op; return; }
+        e.opsRemoved.push_back(op.id);   // автоматическое — убрать и поставить ручное на его место
         Operation m = op;
         m.id = derivedId(op.id, "manual");
-        e->opsAdded.push_back(m);
-    }
-    commit("«" + q.name + "»: отверстие изменено вручную", true);
-    return true;
+        e.opsAdded.push_back(m);
+    }, "«" + p->name + "»: отверстие изменено вручную");
 }
 
 bool SceneController::removePartOp(const Id& partId, const Id& opId) {
     const Part* p = findPart(partId);
     if (!p) return false;
-    const Part q = *p;
-    Assembly* a = nullptr;
-    PartEdit* e = opsEdit(prj_, q, a);
-    if (!e || lockedMsg(this, a->locked, a->name)) return false;
-    const auto n = e->opsAdded.size();
-    e->opsAdded.erase(std::remove_if(e->opsAdded.begin(), e->opsAdded.end(), [&](const Operation& o) { return o.id == opId; }), e->opsAdded.end());
-    if (n == e->opsAdded.size()) e->opsRemoved.push_back(opId);
-    if (e->empty()) a->partEdits.erase(q.roleKey);
-    commit("«" + q.name + "»: отверстие удалено вручную", true);
-    return true;
+    return editOverride(partId, [&](PartOverride& e) {
+        const auto n = e.opsAdded.size();
+        e.opsAdded.erase(std::remove_if(e.opsAdded.begin(), e.opsAdded.end(), [&](const Operation& o) { return o.id == opId; }), e.opsAdded.end());
+        if (n == e.opsAdded.size()) e.opsRemoved.push_back(opId);
+    }, "«" + p->name + "»: отверстие удалено вручную");
 }
 
 bool SceneController::resetPartOps(const Id& partId) {
     const Part* p = findPart(partId);
     if (!p) return false;
-    const Part q = *p;
-    Assembly* a = prj_.assembly(q.assemblyId);
-    if (!a || lockedMsg(this, a->locked, a->name)) return false;
-    auto it = a->partEdits.find(q.roleKey);
-    if (it == a->partEdits.end() || !it->second.hasOps()) return false;
-    it->second.opsAdded.clear();
-    it->second.opsRemoved.clear();
-    if (it->second.empty()) a->partEdits.erase(it);
-    commit("«" + q.name + "»: присадка возвращена к автоматической", true);
-    return true;
+    return editOverride(partId, [](PartOverride& e) { e.opsAdded.clear(); e.opsRemoved.clear(); },
+                        "«" + p->name + "»: присадка возвращена к автоматической");
 }
 
 Id SceneController::addCustomPart(const Id& asmId, const CustomPart& c0) {

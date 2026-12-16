@@ -77,30 +77,19 @@ int main() {
         validateProject(p3, d5);
         CHECK(d5.hasCode("file.dupId"));
     }
-    // миграция со схемы 0
+    // старые файлы (схемы 0–1, шаблон секций) не открываются — понятная ошибка
     {
-        QJsonObject v0 = projectToJson(prj);
-        v0.remove("integrity");
-        v0.remove("schemaVersion");
-        QJsonArray asms = v0["assemblies"].toArray();
-        QJsonObject a = asms[0].toObject();
-        a["params"] = QJsonObject{{"W", 1500}, {"H", 2000}, {"D", 550}, {"plinth", "rule.plinth.height"},
-                                  {"sections", "2"}, {"shelfPitch", 400}, {"drawerSection", 0}, {"drawerCount", 0}};
-        asms[0] = a;
-        v0["assemblies"] = asms;
-        QJsonObject rules;
-        rules["door.gap"] = 4.0;
-        v0["rules"] = rules;
+        QJsonObject v1 = projectToJson(prj);
+        v1.remove("integrity");
+        v1["schemaVersion"] = 1;
         Project p4;
         Diagnostics d6;
-        CHECK(projectFromJson(v0, p4, d6));
-        CHECK(d6.hasCode("file.migrated"));
-        CHECK(p4.assemblies[0].params.find("W")->formula == "1500");
-        CHECK_NEAR(p4.rules["door.gap"].value, 4, 0);
-        CHECK(p4.rules.count("hinge.cupDiameter") == 1);  // недостающие правила взяты по умолчанию
-        auto g = regenerateAll(p4);
-        CHECK(!g[0].diag.hasErrors());
-        CHECK_NEAR(p4.assemblies[0].params.get("sections"), 2, 0);
+        CHECK(!projectFromJson(v1, p4, d6));
+        CHECK(d6.hasCode("file.oldFormat"));
+        QJsonObject v0 = v1;
+        v0.remove("schemaVersion");
+        Diagnostics d6b;
+        CHECK(!projectFromJson(v0, p4, d6b) && d6b.hasCode("file.oldFormat"));
     }
     // файл новее программы — отказ с понятным сообщением
     {

@@ -2,14 +2,14 @@
 #include <algorithm>
 #include <cstdio>
 // Контрольный проект A (ТЗ, разд. 16) — логическая часть:
-// шкаф 1800×2400×600, ЛДСП 16, ХДФ 3, МДФ 19, три двери; изменение ширины
-// пересчитывает конструкцию по правилам; проверки; спецификация.
-#include <algorithm>
+// шкаф 1800×2400×600, ЛДСП 16, ХДФ 3, МДФ 19, три двери; изменение габарита
+// пересчитывает ниши, фасады и присадку; проверки; спецификация.
 #include <map>
 
 #include "TestUtil.h"
 #include "furniture/CabinetGenerator.h"
 #include "furniture/Checks.h"
+#include "furniture/Layout.h"
 #include "io/Specification.h"
 
 using namespace f3d;
@@ -21,118 +21,106 @@ static const Part* byKey(const GeneratedAssembly& g, const std::string& k) {
     for (const auto& p : g.parts) if (p.roleKey == k) return &p;
     return nullptr;
 }
+// n-я слева деталь роли (по X), n-й снизу ящичный фасад
+static const Part* nth(const GeneratedAssembly& g, PartRole r, int n, bool byZ = false) {
+    std::vector<const Part*> v;
+    for (const auto& p : g.parts) if (p.role == r) v.push_back(&p);
+    std::sort(v.begin(), v.end(), [&](const Part* x, const Part* y) { return byZ ? x->z0 < y->z0 : x->x0 < y->x0; });
+    return n < int(v.size()) ? v[size_t(n)] : nullptr;
+}
 static void setFormula(Assembly& a, const char* n, const char* f) { a.params.find(n)->formula = f; }
+
+// Раскладка: n секций, в секции ds (1…n, 0 — нет) снизу 2 ящика, над ними полки; дверь на каждую секцию без ящиков сверху
+static void layout(const Project& prj, Assembly& a, int n, int ds) {
+    a.root = Zone{};
+    a.root.id = newId();
+    a.fronts.clear();
+    if (n > 1) splitZone(a.root, a.root.id, SplitAxis::X, n);
+    for (int i = 0; i < n; ++i) {
+        const Id s = n > 1 ? a.root.kids[size_t(i)].id : a.root.id;
+        Id doorZone = s;
+        if (i + 1 == ds) {
+            splitZone(a.root, s, SplitAxis::Z, 2);
+            Zone* z = a.root.find(s);
+            z->sizes[0] = {ZoneSize::Kind::Mm, 2 * prj.methodOf(a).drawerHeight - 16};
+            const Id dz = z->kids[0].id;
+            doorZone = z->kids[1].id;
+            makeDrawers(a.root, dz, 2);
+        }
+        makeShelves(a.root, doorZone, 4);
+        a.fronts.push_back({newId(), FrontKind::Door, HingeSide::Auto, {doorZone}});
+    }
+}
 
 int main() {
     Project prj = makeDefaultProject();
     prj.assemblies.push_back(makeDefaultCabinet(prj));
     Assembly& a = prj.assemblies[0];
-
-    // --- исходное изделие ---
     GeneratedAssembly g1 = generateCabinet(prj, a);
-    for (const auto& d : g1.diag.items) std::printf("  [%s] %s\n", severityName(d.severity), d.message.c_str());
     CHECK(!g1.diag.hasErrors());
-    CHECK_NEAR(a.params.get("sections"), 3, 0);
-    CHECK(countRole(g1, PartRole::Door) == 3);                 // три двери
     CHECK(countRole(g1, PartRole::Side) == 2);
+    CHECK(countRole(g1, PartRole::Door) == 3);
     CHECK(countRole(g1, PartRole::Partition) == 2);
-    CHECK(countRole(g1, PartRole::DrawerFront) == 2);          // ящики в секции 1
-    CHECK(countRole(g1, PartRole::Shelf) > 0);
-    const Part* side = byKey(g1, "side.L");
-    CHECK(side && side->thickness == 16);
-    CHECK(side && side->width == 2400);
-    const Part* back = byKey(g1, "back");
-    CHECK(back && back->thickness == 3);
-    const Part* door2 = byKey(g1, "door.s2");
+    CHECK(countRole(g1, PartRole::Back) == 1);
+    CHECK(countRole(g1, PartRole::Plinth) == 1);
+    const Part* door2 = nth(g1, PartRole::Door, 1);
     CHECK(door2 && door2->thickness == 19);
-    // габарит изделия: 1800 × 600 (корпус + задняя стенка) × 2400
+    // зазоры фасадов: между дверями 3 мм, до краёв 1,5 мм
     {
-        double xmax = 0, ymax = 0, zmax = 0;
-        for (const auto& p : g1.parts) {
-            Box3 b = partBox(p);
-            xmax = std::max(xmax, b.hi[0]); ymax = std::max(ymax, b.hi[1]); zmax = std::max(zmax, b.hi[2]);
-        }
-        CHECK_NEAR(xmax, 1800, 1e-9);
-        CHECK_NEAR(ymax, 600, 1e-9);
-        CHECK_NEAR(zmax, 2400, 1e-9);
+        const Part* d0 = nth(g1, PartRole::Door, 0);
+        const Part* d2 = nth(g1, PartRole::Door, 2);
+        CHECK_NEAR(d0->x0, 1.5, 1e-9);
+        CHECK_NEAR(door2->x0 - (d0->x0 + d0->length), 3, 1e-9);
+        CHECK_NEAR(d2->x0 + d2->length, 1800 - 1.5, 1e-9);
+        CHECK_NEAR(d0->z0 + d0->width, 2400 - 1.5, 1e-9);
     }
-    // петли по высоте двери: 2400 − 80 − 3 = 2317 мм → 5 петель
+    // стабильные ID при пересчёте
     {
-        int cups = 0;
-        for (const auto& op : door2->ops) cups += op.purpose == "чашка петли";
-        CHECK(cups == 5);
+        const Id sideId = byKey(g1, "side.L")->id, doorId = door2->id;
+        setFormula(a, "W", "2400");
+        GeneratedAssembly g2 = generateCabinet(prj, a);
+        CHECK(!g2.diag.hasErrors());
+        CHECK(byKey(g2, "side.L")->id == sideId);
+        CHECK(countRole(g2, PartRole::Partition) == 2);   // число секций — из дерева ниш, не из ширины
+        // секция 2 шире 650 мм → пара дверей вместо одной; ID одиночной двери исчез
+        CHECK(countRole(g2, PartRole::Door) == 6);
+        bool same = false;
+        for (const auto& p : g2.parts) same |= p.id == doorId;
+        CHECK(!same);
+        const auto d = diffGenerated(g1, g2);
+        CHECK(!d.empty());
+        setFormula(a, "W", "1800");
     }
-
-    // --- проверки: корректное изделие проходит без ошибок ---
-    Diagnostics chk = runChecks(prj, {g1});
-    for (const auto& d : chk.items)
-        if (d.severity == Severity::Error) std::printf("  ОШИБКА: %s\n", d.message.c_str());
-    CHECK(!chk.hasErrors());
-
-    // --- меняем ширину: 1800 → 2400 ---
-    const double doorW1 = door2->length;
-    const Id sideId = side->id, door1Id = byKey(g1, "door.s1")->id;
-    setFormula(a, "W", "2400");
-    GeneratedAssembly g2 = generateCabinet(prj, a);
-    CHECK(!g2.diag.hasErrors());
-    CHECK_NEAR(a.params.get("sections"), 4, 0);               // секции пересчитаны по правилу
-    CHECK(countRole(g2, PartRole::Door) == 4);
-    CHECK(byKey(g2, "side.L")->id == sideId);                  // ID стабильны
-    CHECK(byKey(g2, "door.s1")->id == door1Id);
-    CHECK(byKey(g2, "side.L")->thickness == 16);               // толщины не растягиваются
-    CHECK(byKey(g2, "door.s2")->thickness == 19);
-    CHECK(byKey(g2, "back.1") && byKey(g2, "back.1")->thickness == 3);  // стенка разделена по правилу back.split
-    CHECK(byKey(g2, "back.2") && !byKey(g2, "back"));
-    // ширина двери не растянута пропорционально (×1,333), а пересчитана по секциям
-    const double doorW2 = byKey(g2, "door.s2")->length;
-    CHECK(std::fabs(doorW2 - doorW1 * 2400.0 / 1800.0) > 50);
-    CHECK(doorW2 < 650);
-    ModelDiff diff = diffGenerated(g1, g2);
-    CHECK(!diff.added.empty());
-    CHECK(diff.removed.size() == 1 && diff.removed[0] == byKey(g1, "back")->id);  // целая стенка заменена частями
-    std::printf("  изменение ширины: %s\n", diff.summary().c_str());
+    // слишком узко: ниши меньше минимума — понятная ошибка, детали не строятся дальше
     {
-        Diagnostics c2 = runChecks(prj, {g2});
-        for (const auto& d : c2.items) if (d.severity == Severity::Error) std::printf("  ОШИБКА (W=2400): %s\n", d.message.c_str());
-        CHECK(!c2.hasErrors());
+        setFormula(a, "W", "300");
+        GeneratedAssembly g3 = generateCabinet(prj, a);
+        CHECK(g3.diag.hasCode("zone.size"));
+        setFormula(a, "W", "1800");
     }
-
-    // --- узкий шкаф: две двери в одной секции ---
-    setFormula(a, "W", "1400");
-    setFormula(a, "sections", "1");
-    setFormula(a, "drawerSection", "0");
-    GeneratedAssembly g3 = generateCabinet(prj, a);
-    CHECK(countRole(g3, PartRole::Door) == 2);
-    CHECK(byKey(g3, "door.s1.L") && byKey(g3, "door.s1.R"));
-    CHECK(!runChecks(prj, {g3}).hasErrors());
-
-    // --- система не исправляет молча: невозможная конструкция даёт ошибку ---
-    setFormula(a, "W", "1800");
-    setFormula(a, "sections", "10");
-    GeneratedAssembly g4 = generateCabinet(prj, a);
-    CHECK(g4.diag.hasCode("rule.sectionWidth"));
-    CHECK(g4.parts.empty());
-    setFormula(a, "sections", "3");
-    setFormula(a, "drawerSection", "5");
-    GeneratedAssembly g5 = generateCabinet(prj, a);
-    CHECK(g5.diag.hasCode("rule.drawerSection"));
-    CHECK(countRole(g5, PartRole::DrawerFront) == 0);
-    setFormula(a, "W", "50000");
-    CHECK(generateCabinet(prj, a).diag.hasCode("param.range"));
-    setFormula(a, "W", "1800");
-    setFormula(a, "drawerSection", "1");
+    // шаблон: одна секция без ящиков — одна пара дверей
+    {
+        Project q = makeDefaultProject();
+        q.assemblies.push_back(makeDefaultCabinet(q));
+        layout(q, q.assemblies[0], 1, 0);
+        q.assemblies[0].params.find("W")->formula = "900";
+        auto g = regenerateAll(q)[0];
+        CHECK(!g.diag.hasErrors());
+        CHECK(countRole(g, PartRole::Door) == 2);
+        CHECK(countRole(g, PartRole::Partition) == 0);
+    }
 
     // --- правила редактируются: зазор дверей ---
-    prj.rules["door.gap"].value = 0.5;
+    prj.methods[0].doorGap = 0.5;
     GeneratedAssembly g6 = generateCabinet(prj, a);
     CHECK(runChecks(prj, {g6}).hasCode("geom.facadeGap"));
-    prj.rules["door.gap"].value = 3;
+    prj.methods[0].doorGap = 3;
 
     // --- проверка присадки: конфликт отверстий находится ---
     GeneratedAssembly g7 = generateCabinet(prj, a);
     {
         Part* d = nullptr;
-        for (auto& p : g7.parts) if (p.roleKey == "door.s2") d = &p;
+        for (auto& p : g7.parts) if (p.role == PartRole::Door && (!d || p.x0 < d->x0)) d = &p;
         Operation bad = d->ops.front();  // вторая чашка поверх первой
         bad.id = "x";
         bad.p2 += 10;
@@ -153,7 +141,7 @@ int main() {
 
     // --- лист: деталь не помещается ---
     setFormula(a, "H", "2800");
-    setFormula(a, "plinth", "0");
+    prj.methods[0].plinth = ConstructionMethod::Plinth::None;
     prj.materials[3].sheetLength = 2440;  // МДФ 19 — формат 2440×1220
     prj.materials[3].sheetWidth = 1220;
     GeneratedAssembly g8 = generateCabinet(prj, a);
@@ -161,7 +149,7 @@ int main() {
     prj.materials[3].sheetLength = 2800;
     prj.materials[3].sheetWidth = 2070;
     setFormula(a, "H", "2400");
-    setFormula(a, "plinth", "rule.plinth.height");
+    prj.methods[0].plinth = ConstructionMethod::Plinth::Panel;
 
     // --- второй шкаф перед первым: двери задевают при открывании ---
     prj.assemblies.push_back(makeDefaultCabinet(prj, "Тумба"));
@@ -201,14 +189,14 @@ int main() {
         CHECK(m.parts.size() == n.parts.size());
         CHECK(!runChecks(pm, {m}).hasErrors());
         // ящики были в левой секции — стали в правой; ID деталей те же
-        const Part* dn = byKey(n, "dfront.s1.d1");
-        const Part* dm = byKey(m, "dfront.s1.d1");
+        const Part* dn = nth(n, PartRole::DrawerFront, 0, true);
+        const Part* dm = byKey(m, dn->roleKey);
         CHECK(dn && dm && dn->id == dm->id);
         CHECK_NEAR(dm->x0, 1800 - (dn->x0 + dn->length), 1e-9);
         CHECK(dm->x0 > 900);
         CHECK(byKey(m, "side.L")->name == "Бок правый");
         // чашки петель левой двери оказались у правого края
-        const Part* d1 = byKey(m, "door.s1");
+        const Part* d1 = byKey(m, nth(n, PartRole::Door, 0)->roleKey);
         for (const auto& op : d1->ops) if (op.purpose == "чашка петли") CHECK(op.p1 > d1->length / 2);
         // дважды отразить — исходное
         mirrorGenerated(m, 1800);
@@ -254,8 +242,7 @@ int main() {
                 for (bool mir : {false, true}) {
                     Assembly& a = tp.assemblies[0];
                     a.params.find("W")->formula = std::to_string(n * 550);
-                    a.params.find("sections")->formula = std::to_string(n);
-                    a.params.find("drawerSection")->formula = std::to_string(ds);
+                    layout(tp, a, n, ds);
                     a.mirrored = mir;
                     auto g = regenerateAll(tp);
                     Diagnostics d = runChecks(tp, g);

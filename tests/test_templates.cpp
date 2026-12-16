@@ -23,9 +23,7 @@ int main() {
     auto gen = regenerateAll(prj);
     std::string shelfKey;
     for (const auto& p : gen[0].parts) if (p.role == PartRole::Shelf) { shelfKey = p.roleKey; break; }
-    PartEdit e;
-    e.dz = 40;
-    a.partEdits[shelfKey] = e;
+    a.overrides[shelfKey].materialId = prj.materials[0].id;
     CustomPart c;
     c.id = newId();
     c.name = "Полка для шляп";
@@ -39,7 +37,8 @@ int main() {
     CHECK(t.name == "Прихожая 1500" && t.description == "с полкой для шляп");
     CHECK(t.data.assemblies.size() == 1);
     CHECK(t.data.assemblies[0].placement.x == 0);              // положение не хранится
-    CHECK(t.data.assemblies[0].partEdits.count(shelfKey));
+    CHECK(t.data.assemblies[0].overrides.count(shelfKey));
+    CHECK(t.data.methods.size() == 1 && t.data.methods[0].id == prj.methodOf(a).id);
     CHECK(t.data.assemblies[0].customParts.size() == 1);
     CHECK(!t.data.materials.empty() && t.data.materials.size() <= prj.materials.size());
 

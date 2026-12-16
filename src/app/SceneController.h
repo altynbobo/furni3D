@@ -63,15 +63,28 @@ public:
     void undo();
     void redo();
 
-    // ---- ручные правки деталей (этап 2, часть 4) ----
-    // Правка детали: fn меняет PartEdit (база — значения правила на момент правки)
-    bool editPart(const Id& partId, const std::function<void(PartEdit&)>& fn, const std::string& label);
-    bool movePart(const Id& partId, double dx, double dy, double dz);           // в координатах изделия
+    // ---- единая модель изделия: ниши, фасады, метод, свойства деталей (каждая команда — один шаг истории) ----
+    bool editAssembly(const Id& asmId, const std::function<bool(Assembly&)>& fn, const std::string& label);
+    const ZoneBox* zoneBox(const Id& asmId, const Id& zid) const;
+    bool splitZoneCmd(const Id& asmId, const Id& zid, SplitAxis axis, int parts, double at = -1);
+    bool shelvesCmd(const Id& asmId, const Id& zid, int count, bool adjustable = true);   // count 0 — по шагу метода
+    bool drawersCmd(const Id& asmId, const Id& zid, int count);                           // count 0 — по высоте ящика метода
+    bool fillCmd(const Id& asmId, const Id& zid, ZoneFill fill);
+    bool clearZoneCmd(const Id& asmId, const Id& zid);
+    bool zoneSizeCmd(const Id& asmId, const Id& zid, ZoneSize sz);
+    bool dividerCmd(const Id& asmId, const Id& zid, int k, const Divider& d);
+    bool removeDividerCmd(const Id& asmId, const Id& zid, int k);
+    Id addFrontCmd(const Id& asmId, const std::vector<Id>& zones, FrontKind kind = FrontKind::Door, HingeSide hinge = HingeSide::Auto);
+    bool setFrontCmd(const Id& asmId, const Front& f);
+    bool removeFrontCmd(const Id& asmId, const Id& frontId);
+    bool setMethodCmd(const Id& asmId, const Id& methodId);
+    void setMethods(const std::vector<ConstructionMethod>& lib, const std::string& label);
+    // Свойства детали поверх метода: материал, кромка, отверстия
+    bool editOverride(const Id& partId, const std::function<void(PartOverride&)>& fn, const std::string& label);
+    bool movePart(const Id& partId, double dx, double dy, double dz);           // стойка/полка — размеры ниш; свободная — сама
     bool setPartGeometry(const Id& partId, double length, double width, double x0, double y0, double z0);
-    bool resetPart(const Id& partId);                                           // вернуть к правилу
-    bool acceptRule(const Id& partId);                                          // принять пересчёт правила
-    bool removePart(const Id& partId);
-    bool restorePart(const Id& asmId, const std::string& roleKey);
+    bool resetPart(const Id& partId);                                           // свойства — как в методе
+    bool removePart(const Id& partId);                                          // по месту в модели
     Id addCustomPart(const Id& asmId, const CustomPart& c);
     // Связь «точка к точке»: точки — мировые координаты (из привязки), смещение — мм в осях изделия
     bool partPointFractions(const Id& partId, const std::array<double, 3>& world, std::array<double, 3>& frac) const;

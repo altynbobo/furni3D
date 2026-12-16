@@ -1,4 +1,5 @@
 #include "Model.h"
+#include "Layout.h"
 
 #include <cmath>
 
@@ -166,20 +167,7 @@ RuleSet defaultRules() {
     auto add = [&](const char* key, double v, const char* unit, const char* group, const char* d) {
         r[key] = Rule{v, unit, group, d};
     };
-    add("plinth.height", 80, "мм", "Корпус", "Высота цоколя");
-    add("plinth.inset", 50, "мм", "Корпус", "Отступ цоколя от переднего края");
-    add("section.targetWidth", 600, "мм", "Корпус", "Желаемая ширина секции (для расчёта числа секций)");
-    add("section.minWidth", 250, "мм", "Корпус", "Минимальная ширина секции");
-    add("back.inset", 2, "мм", "Корпус", "Задняя стенка меньше корпуса на величину с каждой стороны");
-    add("back.split", 1, "", "Корпус", "1 — делить заднюю стенку по перегородкам, если она больше листа");
-    add("back.jointGap", 2, "мм", "Корпус", "Зазор в стыке частей задней стенки");
-    add("door.gap", 3, "мм", "Фасады", "Зазор между фасадами");
-    add("door.edgeGap", 1.5, "мм", "Фасады", "Зазор фасада до края корпуса");
-    add("door.maxWidth", 650, "мм", "Фасады", "Макс. ширина одной двери; шире — две двери в секции");
     add("door.minGap", 1.0, "мм", "Проверки", "Минимально допустимый зазор между фасадами");
-    add("shelf.pitch", 400, "мм", "Полки", "Шаг полок по высоте");
-    add("shelf.sideGap", 1, "мм", "Полки", "Зазор полки до боковин (на сторону)");
-    add("shelf.frontInset", 20, "мм", "Полки", "Отступ полки от переднего края");
     add("hinge.edgeOffset", 100, "мм", "Петли", "Отступ крайних петель от края двери");
     add("hinge.cupDiameter", 35, "мм", "Петли", "Диаметр чашки петли");
     add("hinge.cupDepth", 12.5, "мм", "Петли", "Глубина чашки петли");
@@ -196,12 +184,6 @@ RuleSet defaultRules() {
     add("shelfpin.diameter", 5, "мм", "Крепёж", "Диаметр отверстия под полкодержатель");
     add("shelfpin.depth", 10, "мм", "Крепёж", "Глубина отверстия под полкодержатель");
     add("shelfpin.edgeOffset", 37, "мм", "Крепёж", "Отступ полкодержателя от переднего/заднего края");
-    add("drawer.pitch", 180, "мм", "Ящики", "Высота фасада ящика (шаг)");
-    add("drawer.runnerGap", 13, "мм", "Ящики", "Зазор под направляющую с каждой стороны");
-    add("drawer.boxReduce", 60, "мм", "Ящики", "Короб ящика ниже фасада на");
-    add("drawer.grooveOffset", 10, "мм", "Ящики", "Паз под дно: отступ от нижнего края бока");
-    add("drawer.grooveWidth", 4, "мм", "Ящики", "Ширина паза под дно");
-    add("drawer.grooveDepth", 6, "мм", "Ящики", "Глубина паза под дно");
     add("hole.minEdgeDistance", 3, "мм", "Проверки", "Мин. стенка от края отверстия до края детали");
     add("hole.minRemaining", 3, "мм", "Проверки", "Мин. остаток материала под глухим отверстием");
     add("hole.minSpacing", 2, "мм", "Проверки", "Мин. перемычка между отверстиями на одной грани");
@@ -216,6 +198,7 @@ Project makeDefaultProject() {
     Project p;
     p.info.id = newId();
     p.rules = defaultRules();
+    p.methods = {defaultMethod()};
     p.hardware = defaultHardwareCatalog();
 
     auto mat = [&](const char* name, MaterialKind k, double t, const char* color, double rough, bool grain,
@@ -247,6 +230,46 @@ Project makeDefaultProject() {
     return p;
 }
 
+Zone* Zone::find(const Id& zid) {
+    if (id == zid) return this;
+    for (auto& k : kids) if (Zone* z = k.find(zid)) return z;
+    return nullptr;
+}
+const Zone* Zone::find(const Id& zid) const { return const_cast<Zone*>(this)->find(zid); }
+Zone* Zone::parentOf(const Id& zid, int* index) {
+    for (size_t i = 0; i < kids.size(); ++i) {
+        if (kids[i].id == zid) { if (index) *index = int(i); return this; }
+        if (Zone* p = kids[i].parentOf(zid, index)) return p;
+    }
+    return nullptr;
+}
+
+ConstructionMethod defaultMethod() {
+    ConstructionMethod m;
+    m.id = "method.standard";
+    m.name = "Стандарт: накладные фасады, ХДФ накладная, цоколь";
+    m.hardware = defaultHardwareSlots();
+    return m;
+}
+
+const ConstructionMethod* Project::method(const Id& id) const {
+    for (const auto& m : methods) if (m.id == id) return &m;
+    return methods.empty() ? nullptr : &methods.front();
+}
+
+const ConstructionMethod& Project::methodOf(const Assembly& a) const {
+    static const ConstructionMethod fallback = defaultMethod();
+    const ConstructionMethod* m = method(a.methodId);
+    return m ? *m : fallback;
+}
+
+Id Project::hardwareSlot(const Assembly& a, const std::string& slot) const {
+    if (auto it = a.hardwareSlots.find(slot); it != a.hardwareSlots.end() && !it->second.empty()) return it->second;
+    const auto& m = methodOf(a);
+    if (auto it = m.hardware.find(slot); it != m.hardware.end()) return it->second;
+    return {};
+}
+
 Assembly makeDefaultCabinet(const Project& prj, const std::string& name) {
     Assembly a;
     a.id = newId();
@@ -256,14 +279,9 @@ Assembly makeDefaultCabinet(const Project& prj, const std::string& name) {
         Parameter p; p.name = n; p.formula = f; p.unit = unit; p.label = label; p.minValue = mn; p.maxValue = mx;
         a.params.add(p);
     };
-    P("W", "1800", "мм", "Ширина", 300, 4000);
-    P("H", "2400", "мм", "Высота", 300, 2800);
-    P("D", "600", "мм", "Глубина (с задней стенкой)", 250, 900);
-    P("plinth", "rule.plinth.height", "мм", "Цоколь", 0, 300);
-    P("sections", "max(1, round((W - 2*tBody) / rule.section.targetWidth))", "шт", "Число секций", 1, 12);
-    P("shelfPitch", "rule.shelf.pitch", "мм", "Шаг полок", 150, 1000);
-    P("drawerSection", "1", "№", "Секция с ящиками (0 — нет)", 0, 12);
-    P("drawerCount", "2", "шт", "Количество ящиков", 0, 6);
+    P("W", "1800", "мм", "Ширина", 200, 4000);
+    P("H", "2400", "мм", "Высота", 200, 2800);
+    P("D", "600", "мм", "Глубина", 150, 900);
 
     // материалы по умолчанию — по названию из библиотеки проекта
     auto byName = [&](const char* n) {
@@ -282,8 +300,27 @@ Assembly makeDefaultCabinet(const Project& prj, const std::string& name) {
     a.edgeSlots["bodyFront"] = edgeByName("ПВХ 2 мм Белая");
     a.edgeSlots["bodyHidden"] = edgeByName("ПВХ 0,4 мм Белая");
     a.edgeSlots["facade"] = Id{};  // эмалированный МДФ без кромки
-    a.hardwareSlots = defaultHardwareSlots();
-    (void)prj;
+    a.methodId = prj.methods.empty() ? Id{} : prj.methods.front().id;
+
+    // Контрольное изделие: 3 секции; в первой снизу 2 ящика, над ними полки; во 2-й и 3-й — полки; дверь на каждую секцию
+    a.root.id = newId();
+    splitZone(a.root, a.root.id, SplitAxis::X, 3);
+    const Id s1 = a.root.kids[0].id, s2 = a.root.kids[1].id, s3 = a.root.kids[2].id;
+    const auto& m = prj.methodOf(a);
+    splitZone(a.root, s1, SplitAxis::Z, 2);
+    Zone* z1 = a.root.find(s1);
+    z1->sizes[0] = {ZoneSize::Kind::Mm, 2 * m.drawerHeight - 16};
+    const Id dz = z1->kids[0].id, up = z1->kids[1].id;
+    makeDrawers(a.root, dz, 2);
+    makeShelves(a.root, up, 4);
+    makeShelves(a.root, s2, 5);
+    makeShelves(a.root, s3, 5);
+    for (const Id& z : {up, s2, s3}) {
+        Front f;
+        f.id = newId();
+        f.zones = {z};
+        a.fronts.push_back(f);
+    }
     return a;
 }
 

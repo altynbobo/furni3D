@@ -121,8 +121,8 @@ HardwareCatalogDialog::HardwareCatalogDialog(SceneController* ctl, QWidget* pare
         const HardwareDef& d = ctl_->project().hardware[size_t(i)];
         QStringList users;
         for (const auto& a : ctl_->project().assemblies)
-            for (const auto& [slot, id] : a.hardwareSlots)
-                if (id == d.id) users << Q(a.name);
+            for (const char* slot : kHwSlots)
+                if (ctl_->project().hardwareSlot(a, slot) == d.id) { users << Q(a.name); break; }
         QString msg = "Удалить «" + Q(d.name) + "» из каталога проекта?";
         if (!users.isEmpty())
             msg += "\n\nИспользуется в изделиях: " + users.join(", ") + ".\nВ них размеры будут браться из правил проекта (предупреждение в журнале).";

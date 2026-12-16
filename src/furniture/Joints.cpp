@@ -122,8 +122,8 @@ bool clashes(const Part& p, PartFace face, double p1, double p2, double d, doubl
 
 void applyJoints(const Project& prj, const Assembly& a, GeneratedAssembly& g, std::vector<JointInfo>* out) {
     auto slotDef = [&](const char* slot) -> const HardwareDef* {
-        auto it = a.hardwareSlots.find(slot);
-        return it == a.hardwareSlots.end() ? nullptr : prj.hardwareDef(it->second);
+        const Id id = prj.hardwareSlot(a, slot);
+        return id.empty() ? nullptr : prj.hardwareDef(id);
     };
     auto rule = [&](const char* k, double def) {
         auto it = prj.rules.find(k);
@@ -348,9 +348,9 @@ void applyJoints(const Project& prj, const Assembly& a, GeneratedAssembly& g, st
 
 void applyManualOps(const Assembly& a, GeneratedAssembly& g) {
     for (auto& p : g.parts) {
-        auto it = a.partEdits.find(p.roleKey);
-        if (it == a.partEdits.end()) continue;
-        const PartEdit& e = it->second;
+        auto it = a.overrides.find(p.roleKey);
+        if (it == a.overrides.end()) continue;
+        const PartOverride& e = it->second;
         if (e.opsRemoved.empty() && e.opsAdded.empty()) continue;
         p.ops.erase(std::remove_if(p.ops.begin(), p.ops.end(), [&](const Operation& o) {
             return std::find(e.opsRemoved.begin(), e.opsRemoved.end(), o.id) != e.opsRemoved.end();

@@ -1,4 +1,5 @@
 #include "ProjectFile.h"
+#include "furniture/Layout.h"
 
 #include <QDateTime>
 #include <QFile>
@@ -184,6 +185,93 @@ Operation opFromJson(const QJsonObject& j) {
     return o;
 }
 
+QJsonObject zoneToJson(const Zone& z) {
+    QJsonObject o{{"id", qs(z.id)}};
+    static const char* fills[] = {"empty", "drawer", "rod"};
+    if (z.leaf()) {
+        if (z.fill != ZoneFill::Empty) o["fill"] = fills[int(z.fill)];
+        return o;
+    }
+    o["split"] = z.split == SplitAxis::X ? "x" : "z";
+    QJsonArray kids, sizes, divs;
+    static const char* kinds[] = {"rest", "mm", "percent"};
+    for (const auto& k : z.kids) kids.append(zoneToJson(k));
+    for (const auto& sz : z.sizes) sizes.append(QJsonObject{{"kind", kinds[int(sz.kind)]}, {"value", sz.value}});
+    for (const auto& d : z.dividers) divs.append(QJsonObject{{"panel", d.panel}, {"adjustable", d.adjustable}});
+    o["kids"] = kids; o["sizes"] = sizes; o["dividers"] = divs;
+    return o;
+}
+
+bool zoneFromJson(const QJsonObject& o, Zone& z, int depth) {
+    if (depth > 32) return false;
+    z.id = ss(o["id"]);
+    if (z.id.empty()) return false;
+    const QString f = o["fill"].toString();
+    z.fill = f == "drawer" ? ZoneFill::Drawer : f == "rod" ? ZoneFill::Rod : ZoneFill::Empty;
+    const QString sp = o["split"].toString();
+    if (sp.isEmpty()) return true;
+    z.split = sp == "x" ? SplitAxis::X : SplitAxis::Z;
+    const QJsonArray kids = o["kids"].toArray(), sizes = o["sizes"].toArray(), divs = o["dividers"].toArray();
+    if (kids.size() < 2 || sizes.size() != kids.size() || divs.size() != kids.size() - 1) return false;
+    for (const auto& k : kids) {
+        Zone c;
+        if (!zoneFromJson(k.toObject(), c, depth + 1)) return false;
+        z.kids.push_back(c);
+    }
+    for (const auto& sv : sizes) {
+        const QJsonObject x = sv.toObject();
+        const QString k = x["kind"].toString();
+        z.sizes.push_back({k == "mm" ? ZoneSize::Kind::Mm : k == "percent" ? ZoneSize::Kind::Percent : ZoneSize::Kind::Rest, x["value"].toDouble()});
+    }
+    for (const auto& dv : divs) {
+        const QJsonObject x = dv.toObject();
+        z.dividers.push_back({x["panel"].toBool(true), x["adjustable"].toBool(false)});
+    }
+    return true;
+}
+
+QJsonObject methodToJson(const ConstructionMethod& m) {
+    return QJsonObject{{"id", qs(m.id)}, {"name", qs(m.name)},
+                       {"top", m.top == ConstructionMethod::Mount::Over ? "over" : "between"},
+                       {"bottom", m.bottom == ConstructionMethod::Mount::Over ? "under" : "between"},
+                       {"back", m.back == ConstructionMethod::Back::Groove ? "groove" : m.back == ConstructionMethod::Back::None ? "none" : "overlay"},
+                       {"backInset", m.backInset}, {"backGrooveOffset", m.backGrooveOffset}, {"backGrooveDepth", m.backGrooveDepth},
+                       {"backSplit", m.backSplit}, {"backJointGap", m.backJointGap},
+                       {"plinth", m.plinth == ConstructionMethod::Plinth::Legs ? "legs" : m.plinth == ConstructionMethod::Plinth::None ? "none" : "panel"},
+                       {"plinthHeight", m.plinthHeight}, {"plinthInset", m.plinthInset},
+                       {"fronts", m.fronts == ConstructionMethod::Fronts::Inset ? "inset" : "overlay"},
+                       {"doorGap", m.doorGap}, {"edgeGap", m.edgeGap}, {"insetReveal", m.insetReveal}, {"doorMaxWidth", m.doorMaxWidth},
+                       {"dividerSetback", m.dividerSetback}, {"shelfSetback", m.shelfSetback}, {"shelfSideGap", m.shelfSideGap},
+                       {"shelfPitch", m.shelfPitch}, {"drawerHeight", m.drawerHeight}, {"runnerGap", m.runnerGap},
+                       {"drawerBoxReduce", m.drawerBoxReduce}, {"drawerGrooveOffset", m.drawerGrooveOffset},
+                       {"drawerGrooveWidth", m.drawerGrooveWidth}, {"drawerGrooveDepth", m.drawerGrooveDepth}, {"minZone", m.minZone},
+                       {"hardware", mapToJson(m.hardware)}};
+}
+
+ConstructionMethod methodFromJson(const QJsonObject& o) {
+    ConstructionMethod m;
+    auto num = [&](const char* k, double& v) { if (o.contains(k)) v = o[k].toDouble(v); };
+    m.id = ss(o["id"]); m.name = ss(o["name"]);
+    m.top = o["top"].toString() == "over" ? ConstructionMethod::Mount::Over : ConstructionMethod::Mount::Between;
+    m.bottom = o["bottom"].toString() == "under" ? ConstructionMethod::Mount::Over : ConstructionMethod::Mount::Between;
+    const QString b = o["back"].toString(), pl = o["plinth"].toString();
+    m.back = b == "groove" ? ConstructionMethod::Back::Groove : b == "none" ? ConstructionMethod::Back::None : ConstructionMethod::Back::Overlay;
+    m.plinth = pl == "legs" ? ConstructionMethod::Plinth::Legs : pl == "none" ? ConstructionMethod::Plinth::None : ConstructionMethod::Plinth::Panel;
+    m.fronts = o["fronts"].toString() == "inset" ? ConstructionMethod::Fronts::Inset : ConstructionMethod::Fronts::Overlay;
+    m.backSplit = o["backSplit"].toBool(true);
+    num("backInset", m.backInset); num("backGrooveOffset", m.backGrooveOffset); num("backGrooveDepth", m.backGrooveDepth);
+    num("backJointGap", m.backJointGap); num("plinthHeight", m.plinthHeight); num("plinthInset", m.plinthInset);
+    num("doorGap", m.doorGap); num("edgeGap", m.edgeGap); num("insetReveal", m.insetReveal); num("doorMaxWidth", m.doorMaxWidth);
+    num("dividerSetback", m.dividerSetback); num("shelfSetback", m.shelfSetback); num("shelfSideGap", m.shelfSideGap);
+    num("shelfPitch", m.shelfPitch); num("drawerHeight", m.drawerHeight); num("runnerGap", m.runnerGap);
+    num("drawerBoxReduce", m.drawerBoxReduce); num("drawerGrooveOffset", m.drawerGrooveOffset);
+    num("drawerGrooveWidth", m.drawerGrooveWidth); num("drawerGrooveDepth", m.drawerGrooveDepth); num("minZone", m.minZone);
+    m.hardware = mapFromJson(o["hardware"].toObject());
+    for (const auto& [slot, id] : defaultHardwareSlots())
+        if (!m.hardware.count(slot)) m.hardware[slot] = id;
+    return m;
+}
+
 QJsonObject assemblyToJson(const Assembly& a) {
     QJsonArray params;
     for (const auto& pr : a.params.all())
@@ -194,15 +282,26 @@ QJsonObject assemblyToJson(const Assembly& a) {
                    {"materialSlots", mapToJson(a.materialSlots)}, {"edgeSlots", mapToJson(a.edgeSlots)},
                    {"visible", a.visible}, {"locked", a.locked}, {"mirrored", a.mirrored}};
     auto edgesJson = [](const std::array<Id, 4>& e) { return QJsonArray{qs(e[0]), qs(e[1]), qs(e[2]), qs(e[3])}; };
-    if (!a.partEdits.empty()) {
+    ao["root"] = zoneToJson(a.root);
+    {
+        QJsonArray fr;
+        static const char* kinds[] = {"door", "doorPair", "flap"};
+        static const char* hinges[] = {"auto", "left", "right", "top"};
+        for (const auto& f : a.fronts) {
+            QJsonArray zs;
+            for (const auto& z : f.zones) zs.append(qs(z));
+            fr.append(QJsonObject{{"id", qs(f.id)}, {"kind", kinds[int(f.kind)]}, {"hinge", hinges[int(f.hinge)]}, {"zones", zs}});
+        }
+        ao["fronts"] = fr;
+    }
+    if (!a.methodId.empty()) ao["method"] = qs(a.methodId);
+    if (!a.overrides.empty()) {
         QJsonObject pe;
-        for (const auto& [k, e] : a.partEdits) {
+        for (const auto& [k, e] : a.overrides) {
             if (e.empty()) continue;
-            QJsonObject o{{"dLength", e.dLength}, {"dWidth", e.dWidth}, {"dx", e.dx}, {"dy", e.dy}, {"dz", e.dz},
-                          {"base", QJsonArray{e.baseLength, e.baseWidth, e.baseX, e.baseY, e.baseZ}}};
+            QJsonObject o;
             if (!e.materialId.empty()) o["material"] = qs(e.materialId);
             if (e.edgesSet) o["edges"] = edgesJson(e.edges);
-            if (e.removed) o["removed"] = true;
             if (!e.opsAdded.empty()) {
                 QJsonArray ops;
                 for (const auto& op : e.opsAdded) ops.append(opToJson(op));
@@ -215,7 +314,7 @@ QJsonObject assemblyToJson(const Assembly& a) {
             }
             pe[qs(k)] = o;
         }
-        ao["partEdits"] = pe;
+        ao["overrides"] = pe;
     }
     if (!a.hardwareSlots.empty()) ao["hardwareSlots"] = mapToJson(a.hardwareSlots);
     if (!a.customParts.empty()) {
@@ -255,30 +354,43 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
     a.edgeSlots = mapFromJson(o["edgeSlots"].toObject());
     a.visible = o["visible"].toBool(true); a.locked = o["locked"].toBool(false);
     a.mirrored = o["mirrored"].toBool(false);
-    // фурнитура: в старых проектах слотов нет — типовые позиции каталога
-    a.hardwareSlots = o.contains("hardwareSlots") ? mapFromJson(o["hardwareSlots"].toObject()) : defaultHardwareSlots();
-    for (const auto& [slot, id] : defaultHardwareSlots())  // новые слоты в старых проектах — типовые позиции
-        if (!a.hardwareSlots.count(slot)) a.hardwareSlots[slot] = id;
+    a.hardwareSlots = mapFromJson(o["hardwareSlots"].toObject());   // замены фурнитуры метода
     auto edgesFrom = [](const QJsonArray& e) {
         std::array<Id, 4> r;
         for (int i = 0; i < 4 && i < e.size(); ++i) r[size_t(i)] = ss(e[i]);
         return r;
     };
-    const QJsonObject pe = o["partEdits"].toObject();
+    if (!o.contains("root")) {
+        diag.add(Severity::Error, "file.oldFormat", "Изделие «" + a.name + "» сохранено старой версией (без ниш) — такие файлы не поддерживаются", a.id);
+        a.root.id = newId();
+    } else if (!zoneFromJson(o["root"].toObject(), a.root, 0)) {
+        diag.add(Severity::Error, "file.zone", "Изделие «" + a.name + "»: повреждено дерево ниш — изделие открыто пустым", a.id);
+        a.root = Zone{};
+        a.root.id = newId();
+    }
+    for (const auto& fv : o["fronts"].toArray()) {
+        const QJsonObject x = fv.toObject();
+        Front f;
+        f.id = ss(x["id"]);
+        const QString k = x["kind"].toString(), h = x["hinge"].toString();
+        f.kind = k == "doorPair" ? FrontKind::DoorPair : k == "flap" ? FrontKind::Flap : FrontKind::Door;
+        f.hinge = h == "left" ? HingeSide::Left : h == "right" ? HingeSide::Right : h == "top" ? HingeSide::Top : HingeSide::Auto;
+        for (const auto& z : x["zones"].toArray()) f.zones.push_back(ss(z));
+        if (f.id.empty() || f.zones.empty()) { diag.add(Severity::Warning, "file.front", "Повреждённый фасад пропущен", a.id); continue; }
+        a.fronts.push_back(f);
+    }
+    pruneFronts(a);
+    a.methodId = ss(o["method"]);
+    const QJsonObject pe = o["overrides"].toObject();
     for (auto it = pe.begin(); it != pe.end(); ++it) {
         const QJsonObject x = it.value().toObject();
-        PartEdit e;
-        e.dLength = x["dLength"].toDouble(); e.dWidth = x["dWidth"].toDouble();
-        e.dx = x["dx"].toDouble(); e.dy = x["dy"].toDouble(); e.dz = x["dz"].toDouble();
-        const QJsonArray b = x["base"].toArray();
-        if (b.size() == 5) { e.baseLength = b[0].toDouble(); e.baseWidth = b[1].toDouble(); e.baseX = b[2].toDouble(); e.baseY = b[3].toDouble(); e.baseZ = b[4].toDouble(); }
+        PartOverride e;
         e.materialId = ss(x["material"]);
         e.edgesSet = x.contains("edges");
         if (e.edgesSet) e.edges = edgesFrom(x["edges"].toArray());
-        e.removed = x["removed"].toBool(false);
         for (const auto& v : x["opsAdded"].toArray()) e.opsAdded.push_back(opFromJson(v.toObject()));
         for (const auto& v : x["opsRemoved"].toArray()) e.opsRemoved.push_back(ss(v));
-        a.partEdits[it.key().toStdString()] = e;
+        a.overrides[it.key().toStdString()] = e;
     }
     for (const auto& cv : o["customParts"].toArray()) {
         const QJsonObject x = cv.toObject();
@@ -350,6 +462,9 @@ QJsonObject projectToJson(const Project& p) {
                               {"params", prm}, {"lengths", qs(h.lengths)}, {"note", qs(h.note)}, {"verified", h.verified}});
     }
     root["hardware"] = hw;
+    QJsonArray methods;
+    for (const auto& m : p.methods) methods.append(methodToJson(m));
+    root["methods"] = methods;
 
     QJsonObject rules;
     for (const auto& [k, r] : p.rules)
@@ -425,6 +540,13 @@ bool migrateProjectJson(QJsonObject& root, Diagnostics& diag) {
         diag.add(Severity::Error, "file.newer",
                  "Файл создан более новой версией программы (схема " + std::to_string(v) + ", поддерживается до " +
                      std::to_string(kSchemaVersion) + ")");
+        return false;
+    }
+    // Схема 2 — изделия на дереве ниш. Файлы схем 0–1 (жёсткий шаблон секций) не поддерживаются.
+    if (v < 2) {
+        diag.add(Severity::Error, "file.oldFormat",
+                 "Файл сохранён старой версией Furni3D (схема " + std::to_string(v) +
+                     "): изделия в нём построены по шаблону секций, а не по нишам. Такие файлы не открываются — создайте проект заново");
         return false;
     }
     // Схема 0 — формат первого черновика: параметры сборки — объект «имя: значение»,
@@ -510,6 +632,9 @@ bool projectFromJson(QJsonObject root, Project& out, Diagnostics& diag) {
         p.hardware = defaultHardwareCatalog();  // проект до каталога фурнитуры
         diag.add(Severity::Info, "file.migrate", "Добавлен стартовый каталог фурнитуры и крепежа");
     }
+    p.methods.clear();
+    for (const auto& v : root["methods"].toArray()) p.methods.push_back(methodFromJson(v.toObject()));
+    if (p.methods.empty()) p.methods.push_back(defaultMethod());
     // Правила: значения по умолчанию + сохранённые (новые правила программы добавляются при открытии старых проектов)
     p.rules = defaultRules();
     const QJsonObject rules = root["rules"].toObject();
@@ -709,9 +834,13 @@ std::vector<std::string> compareProjects(const Project& a, const Project& b) {
         }
         {
             size_t ex = 0, ey = 0;
-            for (const auto& [k, e] : x.partEdits) ex += !e.empty();
-            for (const auto& [k, e] : y.partEdits) ey += !e.empty();
-            if (ex != ey) out.push_back("«" + y.name + "»: ручных правок деталей " + std::to_string(ex) + " → " + std::to_string(ey));
+            for (const auto& [k, e] : x.overrides) ex += !e.empty();
+            for (const auto& [k, e] : y.overrides) ey += !e.empty();
+            if (ex != ey) out.push_back("«" + y.name + "»: деталей со своими свойствами " + std::to_string(ex) + " → " + std::to_string(ey));
+            if (zoneIds(x.root).size() != zoneIds(y.root).size())
+                out.push_back("«" + y.name + "»: ниш " + std::to_string(zoneIds(x.root).size()) + " → " + std::to_string(zoneIds(y.root).size()));
+            if (x.fronts.size() != y.fronts.size())
+                out.push_back("«" + y.name + "»: фасадов " + std::to_string(x.fronts.size()) + " → " + std::to_string(y.fronts.size()));
             if (x.customParts.size() != y.customParts.size())
                 out.push_back("«" + y.name + "»: своих деталей " + std::to_string(x.customParts.size()) + " → " + std::to_string(y.customParts.size()));
         }

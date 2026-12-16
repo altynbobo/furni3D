@@ -96,19 +96,93 @@ struct Operation {
 // Ручная правка детали поверх правил (ключ — roleKey детали). Размер и положение хранятся
 // как отклонения от правила, поэтому правка переживает пересчёт изделия. base* — значения
 // правила на момент правки: если правило их изменило, выдаётся предупреждение (не молча).
-struct PartEdit {
-    double dLength = 0, dWidth = 0;
-    double dx = 0, dy = 0, dz = 0;      // в координатах изделия
-    Id materialId;                      // пусто — по правилу
+// ===================== Единая модель изделия: корпус → дерево ниш =====================
+// Ниша — пустое пространство, ограниченное панелями. Деление ниши стойкой (по X) или полкой (по Z)
+// даёт дочерние ниши; лист дерева — наполнение (ящик, штанга или пусто). Фасады навешиваются на ниши.
+// Метод конструирования решает только, КАК стыкуются детали (крыша/дно, задняя стенка, фасады, зазоры).
+// Свойства конкретной детали (материал, кромка, отверстия) — единый слой PartOverride по roleKey.
+
+// Размер участка ниши вдоль оси деления
+struct ZoneSize {
+    enum class Kind { Rest, Mm, Percent };
+    Kind kind = Kind::Rest;   // Rest — остаток делится поровну между «остаточными» участками
+    double value = 0;         // мм (в свету) или % от доступного
+};
+
+enum class SplitAxis { None, X, Z };      // X — стойки (вертикальные), Z — полки (горизонтальные)
+enum class ZoneFill { Empty, Drawer, Rod };
+
+// Разделитель между соседними нишами
+struct Divider {
+    bool panel = true;         // false — деление без панели (например, между ящиками)
+    bool adjustable = false;   // для полки (Z): съёмная на полкодержателях; иначе — жёсткая на крепеже
+};
+
+struct Zone {
+    Id id;
+    SplitAxis split = SplitAxis::None;
+    std::vector<Zone> kids;            // при делении — не меньше двух
+    std::vector<ZoneSize> sizes;       // размер каждой дочерней ниши
+    std::vector<Divider> dividers;     // kids.size() − 1
+    ZoneFill fill = ZoneFill::Empty;   // для листа
+    bool leaf() const { return split == SplitAxis::None || kids.empty(); }
+    Zone* find(const Id& zid);
+    const Zone* find(const Id& zid) const;
+    Zone* parentOf(const Id& zid, int* index = nullptr);
+};
+
+enum class FrontKind { Door, DoorPair, Flap };   // дверь, пара дверей, откидной/подъёмный (Flap)
+enum class HingeSide { Auto, Left, Right, Top };
+
+// Фасад на одну или несколько соседних ниш (прямоугольник, охватывающий их)
+struct Front {
+    Id id;
+    FrontKind kind = FrontKind::Door;
+    HingeSide hinge = HingeSide::Auto;
+    std::vector<Id> zones;
+};
+
+// Метод конструирования (библиотека проекта): как стыкуются детали
+struct ConstructionMethod {
+    Id id;
+    std::string name = "Стандарт";
+    enum class Mount { Between, Over };            // крыша/дно между боковинами или на/под боковинами
+    Mount top = Mount::Between, bottom = Mount::Between;
+    enum class Back { Overlay, Groove, None };     // задняя стенка накладная, в паз, без неё
+    Back back = Back::Overlay;
+    double backInset = 2;          // накладная: меньше корпуса с каждой стороны
+    double backGrooveOffset = 10;  // в паз: от заднего края до паза
+    double backGrooveDepth = 8;
+    bool backSplit = true;         // делить заднюю стенку по стойкам, если больше листа
+    double backJointGap = 2;
+    enum class Plinth { Panel, Legs, None };
+    Plinth plinth = Plinth::Panel;
+    double plinthHeight = 80, plinthInset = 50;
+    enum class Fronts { Overlay, Inset };          // накладные или вкладные фасады
+    Fronts fronts = Fronts::Overlay;
+    double doorGap = 3, edgeGap = 1.5, insetReveal = 2;
+    double doorMaxWidth = 650;     // шире — пара дверей (при «авто»)
+    double dividerSetback = 0;     // стойки и жёсткие полки: отступ от переднего края
+    double shelfSetback = 20;      // съёмные полки: отступ от переднего края
+    double shelfSideGap = 1;       // съёмные полки: зазор до стенок на сторону
+    double shelfPitch = 400;       // шаг для команды «полки с шагом»
+    double drawerHeight = 180;     // высота фасада ящика для команды «ящики»
+    double runnerGap = 13, drawerBoxReduce = 60;
+    double drawerGrooveOffset = 10, drawerGrooveWidth = 4, drawerGrooveDepth = 6;
+    double minZone = 100;          // минимальный размер ниши в свету
+    std::map<std::string, Id> hardware;   // фурнитура по умолчанию: hinge, runner, handle, confirmat, dowel, shelfPin
+};
+ConstructionMethod defaultMethod();
+
+// Свойства конкретной детали поверх метода: материал, кромка, отверстия
+struct PartOverride {
+    Id materialId;                      // пусто — по слоту материала
     bool edgesSet = false;
     std::array<Id, 4> edges;
-    bool removed = false;
-    double baseLength = 0, baseWidth = 0, baseX = 0, baseY = 0, baseZ = 0;
     std::vector<Operation> opsAdded;    // отверстия, добавленные вручную (и изменённые автоматические)
     std::vector<Id> opsRemoved;         // убранные автоматические отверстия (по ID)
-    bool hasGeometry() const { return dLength != 0 || dWidth != 0 || dx != 0 || dy != 0 || dz != 0; }
     bool hasOps() const { return !opsAdded.empty() || !opsRemoved.empty(); }
-    bool empty() const { return !hasGeometry() && materialId.empty() && !edgesSet && !removed && !hasOps(); }
+    bool empty() const { return materialId.empty() && !edgesSet && !hasOps(); }
 };
 
 // Своя деталь, добавленная вручную в изделие
@@ -144,10 +218,13 @@ struct Assembly {
     bool visible = true;
     bool locked = false;
     bool mirrored = false;  // зеркальное исполнение (отражение по ширине): петли, ящики, присадка — с другой стороны
-    std::map<std::string, PartEdit> partEdits;  // ручные правки деталей (по roleKey)
-    std::vector<CustomPart> customParts;        // свои детали
-    std::map<std::string, Id> hardwareSlots;    // фурнитура по назначению: hinge, runner, handle, confirmat, shelfPin
-    std::vector<PartMate> mates;                // связи «точка к точке»
+    Zone root;                                  // внутренний объём корпуса — дерево ниш
+    std::vector<Front> fronts;                  // фасады на ниши
+    Id methodId;                                // метод конструирования (пусто — первый в библиотеке)
+    std::map<std::string, PartOverride> overrides;  // свойства деталей (по roleKey)
+    std::vector<CustomPart> customParts;        // свободные детали, не делящие ниш
+    std::map<std::string, Id> hardwareSlots;    // замена фурнитуры метода для этого изделия (пусто — как в методе)
+    std::vector<PartMate> mates;                // связи «точка к точке» (для свободных деталей)
     const PartMate* mateOf(const std::string& roleKey) const {
         for (const auto& m : mates) if (m.part == roleKey) return &m;
         return nullptr;
@@ -263,6 +340,7 @@ struct Project {
     RenderSettings render;
     std::vector<ModelDim> dims;              // ручные размеры в модели
     std::vector<HardwareDef> hardware;       // каталог фурнитуры и крепежа проекта
+    std::vector<ConstructionMethod> methods; // методы конструирования
     std::vector<DrawingSheetDef> drawings;   // листы чертежей проекта
     DrawingStyle drawingStyle = defaultDrawingStyle();
 
@@ -271,6 +349,9 @@ struct Project {
     const Room* room(const Id& id) const;
     const EdgeBand* edge(const Id& id) const;
     const HardwareDef* hardwareDef(const Id& id) const;
+    const ConstructionMethod* method(const Id& id) const;   // пусто/нет — первый метод; методов нет — nullptr
+    const ConstructionMethod& methodOf(const Assembly& a) const;
+    Id hardwareSlot(const Assembly& a, const std::string& slot) const;  // изделие → метод
     Assembly* assembly(const Id& id);
     const Assembly* assembly(const Id& id) const;
 };
@@ -303,10 +384,12 @@ struct Part {
     // Кромка по торцам: UMin, UMax, VMin, VMax (пустой ID — без кромки)
     std::array<Id, 4> edges;
     std::vector<Operation> ops;
-    bool edited = false;   // есть ручная правка
-    bool custom = false;   // своя деталь (добавлена вручную)
-    // значения по правилу (до ручной правки) — для «вернуть к правилу» и показа отклонений
-    double ruleLength = 0, ruleWidth = 0, ruleX = 0, ruleY = 0, ruleZ = 0;
+    bool edited = false;   // есть свойства поверх метода (PartOverride)
+    bool custom = false;   // свободная деталь (CustomPart)
+    // место в дереве ниш: разделитель (zoneId — делимая ниша, divider — номер) или содержимое ниши / фасад
+    Id zoneId;
+    int divider = -1;
+    Id frontId;
 
     // Габарит в координатах сборки (dx, dy, dz)
     std::array<double, 3> extent() const;
@@ -327,8 +410,20 @@ struct HardwareItem {
     int quantity = 1;
 };
 
+// Ниша в результате пересчёта: габарит в свету (координаты изделия) — для выбора в 3D и панели
+struct ZoneBox {
+    Id id;
+    std::string name;      // «Ниша 2.1»
+    bool leaf = true;
+    ZoneFill fill = ZoneFill::Empty;
+    SplitAxis split = SplitAxis::None;
+    double x0 = 0, x1 = 0, y0 = 0, y1 = 0, z0 = 0, z1 = 0;
+    int depth = 0;         // уровень в дереве (0 — корень)
+};
+
 struct GeneratedAssembly {
     Id assemblyId;
+    std::vector<ZoneBox> zones;
     std::vector<Part> parts;
     std::vector<HardwareItem> hardware;
     Diagnostics diag;

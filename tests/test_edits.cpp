@@ -1,12 +1,12 @@
-// Ручная правка деталей поверх правил (этап 2, часть 4)
+// Правки в единой модели: свойства деталей (материал, кромка), удаление по месту в модели (разделитель — слияние ниш,
+// ящик — пустая ниша), свободные детали, проверки и сохранение.
 #include <QTemporaryDir>
 
 #include "TestUtil.h"
 #include "furniture/CabinetGenerator.h"
 #include "furniture/Checks.h"
+#include "furniture/Layout.h"
 #include "io/ProjectFile.h"
-
-#include <algorithm>
 
 using namespace f3d;
 
@@ -14,144 +14,119 @@ static const Part* byKey(const GeneratedAssembly& g, const std::string& k) {
     for (const auto& p : g.parts) if (p.roleKey == k) return &p;
     return nullptr;
 }
-
-static PartEdit editFor(const Part& p) {
-    PartEdit e;
-    e.baseLength = p.ruleLength; e.baseWidth = p.ruleWidth;
-    e.baseX = p.ruleX; e.baseY = p.ruleY; e.baseZ = p.ruleZ;
-    return e;
+static int countRole(const GeneratedAssembly& g, PartRole r) {
+    int n = 0;
+    for (const auto& p : g.parts) n += p.role == r;
+    return n;
 }
 
 int main() {
     Project prj = makeDefaultProject();
     prj.assemblies.push_back(makeDefaultCabinet(prj));
-    auto gen = regenerateAll(prj);
-    const size_t nParts = gen[0].parts.size();
+    Assembly& a = prj.assemblies[0];
+    auto g = regenerateAll(prj)[0];
+    CHECK(!g.diag.hasErrors());
 
-    // полка: найдём первую
-    std::string shelfKey;
-    for (const auto& p : gen[0].parts) if (p.role == PartRole::Shelf) { shelfKey = p.roleKey; break; }
-    CHECK(!shelfKey.empty());
-    const Part shelf0 = *byKey(gen[0], shelfKey);
-    CHECK(!shelf0.edited);
-    CHECK(shelf0.ruleZ == shelf0.z0);
+    // полка знает своё место в дереве ниш
+    const Part* shelf = nullptr;
+    for (const auto& p : g.parts) if (p.role == PartRole::Shelf) { shelf = &p; break; }
+    CHECK(shelf && shelf->divider >= 0 && a.root.find(shelf->zoneId));
+    const std::string shelfKey = shelf->roleKey;
 
-    // сдвиг и укорачивание
+    // материал и кромка — свойства поверх метода; геометрия не меняется
     {
-        PartEdit e = editFor(shelf0);
-        e.dz = 50;
-        e.dLength = -20;
-        prj.assemblies[0].partEdits[shelfKey] = e;
-        gen = regenerateAll(prj);
-        const Part* s = byKey(gen[0], shelfKey);
-        CHECK(s && s->edited);
-        CHECK_NEAR(s->z0, shelf0.z0 + 50, 1e-9);
-        CHECK_NEAR(s->length, shelf0.length - 20, 1e-9);
-        CHECK_NEAR(s->ruleZ, shelf0.z0, 1e-9);           // значение по правилу помнится
-        CHECK(!gen[0].diag.hasCode("edit.conflict"));     // правило не менялось — конфликта нет
-        CHECK(!gen[0].diag.hasCode("edit.moved"));        // полка: полкодержатели пересчитаны — предупреждать не о чем
-        CHECK(s->id == shelf0.id);                        // ID детали тот же
-    }
-    // правило пересчитало деталь (шкаф шире) — правка сохранена поверх, предупреждение
-    {
-        prj.assemblies[0].params.find("W")->formula = "2100";
-        gen = regenerateAll(prj);
-        const Part* s = byKey(gen[0], shelfKey);
-        CHECK(s);
-        CHECK(gen[0].diag.hasCode("edit.conflict"));
-        CHECK_NEAR(s->length, s->ruleLength - 20, 1e-9);  // −20 от нового размера по правилу
-        // «Принять»: база = новое правило — предупреждение уходит
-        PartEdit& e = prj.assemblies[0].partEdits[shelfKey];
-        e.baseLength = s->ruleLength; e.baseWidth = s->ruleWidth; e.baseX = s->ruleX; e.baseY = s->ruleY; e.baseZ = s->ruleZ;
-        gen = regenerateAll(prj);
-        CHECK(!gen[0].diag.hasCode("edit.conflict"));
-        prj.assemblies[0].params.find("W")->formula = "1800";
-        gen = regenerateAll(prj);
-    }
-    // материал и кромка
-    {
-        const Material* other = nullptr;
-        for (const auto& m : prj.materials) if (m.id != byKey(gen[0], shelfKey)->materialId && m.thickness != 16) { other = &m; break; }
-        CHECK(other != nullptr);
-        PartEdit& e = prj.assemblies[0].partEdits[shelfKey];
-        e.materialId = other->id;
+        Id mdf;
+        for (const auto& m : prj.materials) if (m.thickness == 19) mdf = m.id;
+        PartOverride& e = a.overrides[shelfKey];
+        e.materialId = mdf;
         e.edgesSet = true;
         e.edges = {Id{}, Id{}, Id{}, Id{}};
-        gen = regenerateAll(prj);
-        const Part* s = byKey(gen[0], shelfKey);
-        CHECK(s->materialId == other->id);
-        CHECK_NEAR(s->thickness, other->thickness, 1e-9);  // толщина — от материала
-        CHECK(std::all_of(s->edges.begin(), s->edges.end(), [](const Id& x) { return x.empty(); }));
+        auto g2 = regenerateAll(prj)[0];
+        const Part* s2 = byKey(g2, shelfKey);
+        CHECK(s2 && s2->materialId == mdf && s2->thickness == 19 && s2->edited);
+        CHECK(s2->edges[2].empty());
+        CHECK_NEAR(s2->length, shelf->length, 1e-9);
+        a.overrides.erase(shelfKey);
     }
-    // удаление детали
-    std::string doorKey;
-    for (const auto& p : gen[0].parts) if (p.role == PartRole::Door) { doorKey = p.roleKey; break; }
+    // свойства у детали, которой больше нет, — сообщение, а не ошибка
     {
-        PartEdit e;
-        e.removed = true;
-        prj.assemblies[0].partEdits[doorKey] = e;
-        gen = regenerateAll(prj);
-        CHECK(byKey(gen[0], doorKey) == nullptr);
-        CHECK(gen[0].parts.size() == nParts - 1);
+        a.overrides["shelf.nope"].materialId = prj.materials[0].id;
+        auto g2 = regenerateAll(prj)[0];
+        CHECK(g2.diag.hasCode("edit.orphan") && !g2.diag.hasErrors());
+        a.overrides.erase("shelf.nope");
     }
-    // своя деталь
+    // удалить полку = убрать разделитель: соседние пустые ниши сливаются, полок на одну меньше
+    {
+        const Zone saved = a.root;
+        const int before = countRole(g, PartRole::Shelf);
+        CHECK(removeDivider(a.root, shelf->zoneId, shelf->divider));
+        auto g2 = regenerateAll(prj)[0];
+        CHECK(countRole(g2, PartRole::Shelf) == before - 1);
+        CHECK(!g2.diag.hasErrors());
+        a.root = saved;
+    }
+    // удалить последнюю полку в нише — ниша снова лист
+    {
+        Zone z;
+        z.id = newId();
+        CHECK(makeShelves(z, z.id, 1));
+        CHECK(!z.leaf());
+        CHECK(removeDivider(z, z.id, 0));
+        CHECK(z.leaf() && z.kids.empty());
+    }
+    // ящик убрать — ниша пустая, деталей ящика нет, присадки направляющих нет
+    {
+        const Zone saved = a.root;
+        std::vector<Id> drawers;
+        for (const auto& p : g.parts) if (p.role == PartRole::DrawerFront) drawers.push_back(p.zoneId);
+        CHECK(drawers.size() == 2);
+        for (const auto& z : drawers) CHECK(setFill(a.root, z, ZoneFill::Empty));
+        auto g2 = regenerateAll(prj)[0];
+        CHECK(countRole(g2, PartRole::DrawerFront) == 0 && countRole(g2, PartRole::DrawerSide) == 0);
+        int runners = 0;
+        for (const auto& p : g2.parts) for (const auto& o : p.ops) runners += o.purpose == "направляющая";
+        CHECK(runners == 0);
+        a.root = saved;
+    }
+    // штанга в нише — позиция фурнитуры
+    {
+        const Zone saved = a.root;
+        const Id s2 = a.root.kids[1].id;
+        CHECK(clearZone(a.root, s2));
+        CHECK(setFill(a.root, s2, ZoneFill::Rod));
+        auto g2 = regenerateAll(prj)[0];
+        bool rod = false;
+        for (const auto& h : g2.hardware) rod |= h.name.find("Штанга") != std::string::npos;
+        CHECK(rod);
+        a.root = saved;
+    }
+    // свободная деталь: строится как есть, видна проверкам (внутри боковины — пересечение)
     {
         CustomPart c;
         c.id = newId();
-        c.name = "Полка под ТВ";
-        c.orient = PanelOrient::Horizontal;
-        c.x0 = 16; c.y0 = 0; c.z0 = 1000; c.length = 500; c.width = 400;
-        prj.assemblies[0].customParts.push_back(c);
-        gen = regenerateAll(prj);
-        const Part* p = nullptr;
-        for (const auto& x : gen[0].parts) if (x.id == c.id) p = &x;
-        CHECK(p && p->custom && p->name == "Полка под ТВ");
-        CHECK_NEAR(p->z0, 1000, 1e-9);
-        CHECK(!p->materialId.empty());                  // материал корпуса по умолчанию
-        CHECK(gen[0].parts.size() == nParts);           // −1 дверь +1 своя
+        c.name = "Планка";
+        c.orient = PanelOrient::Vertical;
+        c.x0 = 0; c.y0 = 100; c.z0 = 500;
+        c.length = 300; c.width = 300;
+        a.customParts.push_back(c);
+        auto gen = regenerateAll(prj);
+        const Part* cp = nullptr;
+        for (const auto& p : gen[0].parts) if (p.id == c.id) cp = &p;
+        CHECK(cp && cp->custom);
+        CHECK(runChecks(prj, gen).hasCode("geom.overlap"));
+        a.customParts.clear();
     }
-    // правка исчезнувшей детали — сообщение, не ошибка
+    // сохранение: свойства и ниши переживают файл
     {
-        PartEdit e;
-        e.dz = 10;
-        prj.assemblies[0].partEdits["shelf.s9.n9"] = e;
-        gen = regenerateAll(prj);
-        CHECK(gen[0].diag.hasCode("edit.orphan"));
-        CHECK(!gen[0].diag.hasErrors());
-        prj.assemblies[0].partEdits.erase("shelf.s9.n9");
-    }
-    // проверки видят ручные правки (своя деталь внутри боковины — пересечение)
-    {
-        prj.assemblies[0].customParts[0].x0 = 0;  // залезла в левую боковину
-        gen = regenerateAll(prj);
-        Diagnostics d = runChecks(prj, gen);
-        CHECK(d.hasCode("geom.intersect") || d.hasCode("geom.overlap"));
-        prj.assemblies[0].customParts[0].x0 = 16;
-        gen = regenerateAll(prj);
-    }
-    // сохранение и открытие
-    {
-        QTemporaryDir tmp;
-        const QString fn = tmp.path() + "/e.furni3d";
+        a.overrides[shelfKey].materialId = prj.materials[0].id;
+        QTemporaryDir dir;
+        const QString fn = dir.filePath("e.f3d");
         CHECK(saveProject(prj, fn));
         Project back;
-        Diagnostics dg;
-        CHECK(loadProject(fn, back, dg));
-        const Assembly& a = back.assemblies[0];
-        CHECK(a.partEdits.count(shelfKey) && a.partEdits.at(shelfKey).dz == 50 && a.partEdits.at(shelfKey).dLength == -20);
-        CHECK(a.partEdits.at(shelfKey).edgesSet && !a.partEdits.at(shelfKey).materialId.empty());
-        CHECK(a.partEdits.count(doorKey) && a.partEdits.at(doorKey).removed);
-        CHECK(a.customParts.size() == 1 && a.customParts[0].name == "Полка под ТВ" && a.customParts[0].z0 == 1000);
-        auto g2 = regenerateAll(back);
-        CHECK(g2[0].parts.size() == gen[0].parts.size());
-        // сравнение версий видит ручные правки
-        Project noEdits = back;
-        noEdits.assemblies[0].partEdits.clear();
-        noEdits.assemblies[0].customParts.clear();
-        const auto changes = compareProjects(noEdits, back);
-        bool seen = false;
-        for (const auto& c : changes) seen |= c.find("ручных правок") != std::string::npos;
-        CHECK(seen);
+        Diagnostics d;
+        CHECK(loadProject(fn, back, d));
+        CHECK(back.assemblies[0].overrides.count(shelfKey));
+        CHECK(zoneIds(back.assemblies[0].root) == zoneIds(a.root));
     }
     return testResult("test_edits");
 }

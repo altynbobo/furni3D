@@ -11,7 +11,7 @@
 
 namespace f3d {
 
-constexpr int kSchemaVersion = 1;
+constexpr int kSchemaVersion = 2;  // 2 — дерево ниш, методы конструирования
 constexpr const char* kFormatName = "Furni3D project";
 constexpr const char* kFileSuffix = "furni3d";
 

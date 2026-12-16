@@ -113,7 +113,7 @@ int main() {
         Diagnostics d2;
         CHECK(projectFromJson(root, old, d2));
         CHECK(old.hardware.size() == defaultHardwareCatalog().size());
-        CHECK(old.assemblies[0].hardwareSlots == defaultHardwareSlots());
+        CHECK(old.hardwareSlot(old.assemblies[0], "hinge") == defaultHardwareSlots().at("hinge"));
         CHECK(d2.hasCode("file.migrate"));
         // ссылка на удалённую позицию — предупреждение при открытии
         Project broken = prj;

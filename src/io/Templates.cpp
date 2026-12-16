@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <set>
 
+#include "furniture/Layout.h"
+
 namespace f3d {
 
 QByteArray templateToJson(const Project& prj, const Assembly& a, const std::string& name, const std::string& description) {
@@ -23,7 +25,8 @@ QByteArray templateToJson(const Project& prj, const Assembly& a, const std::stri
     std::set<Id> mats, edges;
     for (const auto& [slot, id] : a.materialSlots) mats.insert(id);
     for (const auto& [slot, id] : a.edgeSlots) if (!id.empty()) edges.insert(id);
-    for (const auto& [k, e] : a.partEdits) {
+    t.methods = {prj.methodOf(a)};   // метод конструирования едет вместе с шаблоном
+    for (const auto& [k, e] : a.overrides) {
         if (!e.materialId.empty()) mats.insert(e.materialId);
         if (e.edgesSet) for (const auto& id : e.edges) if (!id.empty()) edges.insert(id);
     }
@@ -73,6 +76,16 @@ bool templateFromJson(const QByteArray& bytes, AssemblyTemplate& out, Diagnostic
 
 Id insertTemplate(Project& prj, const AssemblyTemplate& t, double x, double y, std::vector<std::string>* notes) {
     Assembly a = t.data.assemblies.front();
+    // метод конструирования шаблона: такого в проекте нет — добавляем
+    if (const ConstructionMethod* tm = t.data.method(a.methodId)) {
+        bool have = false;
+        for (const auto& m : prj.methods) have |= m.id == tm->id;
+        if (!have) {
+            prj.methods.push_back(*tm);
+            if (notes) notes->push_back("Добавлен метод конструирования «" + tm->name + "» из шаблона");
+        }
+        a.methodId = tm->id;
+    }
     std::map<Id, Id> matMap, edgeMap;
     auto mapMaterial = [&](const Material& m) {
         if (prj.material(m.id)) return m.id;
@@ -96,7 +109,7 @@ Id insertTemplate(Project& prj, const AssemblyTemplate& t, double x, double y, s
     auto me = [&](Id& id) { if (auto it = edgeMap.find(id); it != edgeMap.end()) id = it->second; };
     for (auto& [slot, id] : a.materialSlots) mm(id);
     for (auto& [slot, id] : a.edgeSlots) me(id);
-    for (auto& [k, e] : a.partEdits) {
+    for (auto& [k, e] : a.overrides) {
         if (!e.materialId.empty()) mm(e.materialId);
         for (auto& id : e.edges) me(id);
     }
@@ -143,7 +156,7 @@ std::vector<TemplateInfo> listTemplates(const QString& dir) {
         if (const Parameter* p = a.params.find("W")) info.W = std::atof(p->formula.c_str());
         if (const Parameter* p = a.params.find("H")) info.H = std::atof(p->formula.c_str());
         if (const Parameter* p = a.params.find("D")) info.D = std::atof(p->formula.c_str());
-        info.parts = int(a.partEdits.size() + a.customParts.size());
+        info.parts = int(zoneIds(a.root).size());
         info.modified = QFileInfo(path).lastModified();
         out.push_back(info);
     }

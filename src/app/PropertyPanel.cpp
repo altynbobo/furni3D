@@ -568,35 +568,20 @@ void PropertyPanel::buildAssembly(const Assembly& a) {
     al->addStretch(1);
     lay_->addWidget(actSec);
 
-    // Ручные правки деталей: сводка, удалённые детали, свои детали
+    // Свободные детали и свойства деталей поверх метода
     {
         int edited = 0;
-        std::vector<std::string> removedKeys;
-        for (const auto& [k, e] : a.partEdits) {
-            if (e.removed) removedKeys.push_back(k);
-            else if (!e.empty()) ++edited;
-        }
-        auto* es = new Section(QString("Ручные правки деталей (%1)").arg(edited + int(removedKeys.size()) + int(a.customParts.size())),
-                               edited + removedKeys.size() + a.customParts.size() > 0);
+        for (const auto& [k, e] : a.overrides) edited += !e.empty();
+        auto* es = new Section(QString("Свободные детали и свойства (%1)").arg(edited + int(a.customParts.size())),
+                               edited + a.customParts.size() > 0);
         auto* el = new QVBoxLayout(es->body());
         el->setContentsMargins(4, 0, 4, 0);
-        auto* info = new QLabel(QString("Изменено деталей: %1 · удалено: %2 · своих: %3\n"
-                                        "Двойной щелчок по детали в 3D — выбрать её и править в свойствах или тянуть мышью.")
-                                    .arg(edited).arg(removedKeys.size()).arg(a.customParts.size()));
+        auto* info = new QLabel(QString("Деталей со своим материалом/кромкой/отверстиями: %1 · свободных деталей: %2\n"
+                                        "Стойки и полки двигаются мышью или числом — меняются размеры ниш.")
+                                    .arg(edited).arg(a.customParts.size()));
         info->setWordWrap(true);
         info->setStyleSheet("color: gray");
         el->addWidget(info);
-        for (const auto& k : removedKeys) {
-            auto* row = new QWidget;
-            auto* rl = new QHBoxLayout(row);
-            rl->setContentsMargins(0, 0, 0, 0);
-            rl->addWidget(new QLabel("Удалена: " + Q(k)), 1);
-            auto* rb = new QPushButton("Вернуть");
-            rb->setEnabled(!a.locked);
-            connect(rb, &QPushButton::clicked, this, [this, id, k] { QTimer::singleShot(0, this, [this, id, k] { ctl_->restorePart(id, k); }); });
-            rl->addWidget(rb);
-            el->addWidget(row);
-        }
         auto* add = new QPushButton("+ Своя деталь…");
         add->setEnabled(!a.locked);
         connect(add, &QPushButton::clicked, this, [this, id] {
@@ -720,8 +705,7 @@ void PropertyPanel::buildAssembly(const Assembly& a) {
                 cb->addItem((h.verified ? "" : "⚠ ") + Q(h.name) + (h.article.empty() ? QString() : " · " + Q(h.article)), Q(h.id));
                 cb->setItemData(cb->count() - 1, Q(h.note.empty() ? h.name : h.note), Qt::ToolTipRole);
             }
-            auto it = a.hardwareSlots.find(slot);
-            cb->setCurrentIndex(std::max(0, cb->findData(it == a.hardwareSlots.end() ? QString() : Q(it->second))));
+            cb->setCurrentIndex(std::max(0, cb->findData(Q(prj.hardwareSlot(a, slot)))));
             cb->setEnabled(!a.locked);
             const std::string sl = slot;
             const QString cur = cb->currentData().toString();
@@ -803,26 +787,18 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
     // ---- отметка ручной правки ----
     if (p.edited) {
         QStringList dev;
-        if (p.custom) dev << "своя деталь (добавлена вручную)";
-        else {
-            auto d = [&](double v, const char* n) { if (std::fabs(v) > 0.05) dev << QString("%1 %2%3").arg(n, v > 0 ? "+" : "", mm(v)); };
-            d(p.length - p.ruleLength, "длина");
-            d(p.width - p.ruleWidth, "ширина");
-            d(p.x0 - p.ruleX, "X");
-            d(p.y0 - p.ruleY, "Y");
-            d(p.z0 - p.ruleZ, "Z");
-            if (auto it = a ? a->partEdits.find(p.roleKey) : decltype(a->partEdits.end()){}; a && it != a->partEdits.end()) {
+        if (p.custom) dev << "свободная деталь";
+        if (a)
+            if (auto it = a->overrides.find(p.roleKey); it != a->overrides.end()) {
                 if (!it->second.materialId.empty()) dev << "материал";
                 if (it->second.edgesSet) dev << "кромка";
+                if (it->second.hasOps()) dev << "отверстия";
             }
-        }
-        auto* badge = new QLabel("✎ Изменена вручную: " + dev.join(", "));
+        auto* badge = new QLabel("✎ Свои свойства: " + dev.join(", "));
         badge->setWordWrap(true);
         badge->setStyleSheet("color: #e0a040; font-weight: bold");
         lay_->addWidget(badge);
     }
-    bool conflict = false;
-    for (const auto& x : g.diag.items) conflict |= x.code == "edit.conflict" && x.objectId == p.id;
 
     auto* box = new Section("Деталь", true);
     auto* f = new QFormLayout(box->body());
@@ -840,16 +816,33 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
         sb->setEnabled(!locked);
         return sb;
     };
+    // где деталь в модели: свободная — правится целиком; стойка/полка — положение по оси деления; остальное — нишами и методом
+    const bool freePart = p.custom, isDiv = p.divider >= 0;
+    bool axisX = false;
+    if (isDiv && a)
+        if (const Zone* z = a->root.find(p.zoneId)) axisX = z->split == SplitAxis::X;
     auto* sL = spin(p.length);
     auto* sW = spin(p.width);
     sL->setMinimum(1);
     sW->setMinimum(1);
+    sL->setEnabled(!locked && freePart);
+    sW->setEnabled(!locked && freePart);
     f->addRow("Длина (u):", sL);
     f->addRow("Ширина (v):", sW);
     f->addRow("Толщина:", new QLabel(mm(p.thickness) + " мм — от материала"));
     auto* sX = spin(p.x0);
     auto* sY = spin(p.y0);
     auto* sZ = spin(p.z0);
+    sX->setEnabled(!locked && (freePart || (isDiv && axisX)));
+    sY->setEnabled(!locked && freePart);
+    sZ->setEnabled(!locked && (freePart || (isDiv && !axisX)));
+    if (!freePart) {
+        auto* where = new QLabel(isDiv ? QString("Положение %1 — меняет размеры соседних ниш").arg(axisX ? "X" : "Z")
+                                       : "Размер и положение задаются нишей и методом конструирования");
+        where->setWordWrap(true);
+        where->setStyleSheet("color: gray");
+        f->addRow(where);
+    }
     f->addRow("X в изделии:", sX);
     f->addRow("Y в изделии:", sY);
     f->addRow("Z в изделии:", sZ);
@@ -874,8 +867,8 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
             const QString mid = matBox->currentData().toString();
             if (mid == cur) return;
             QTimer::singleShot(0, this, [=] {
-                ctl_->editPart(pid.toStdString(), [&](PartEdit& e) { e.materialId = mid.toStdString(); },
-                               "«" + p.name + "»: материал вручную");
+                ctl_->editOverride(pid.toStdString(), [&](PartOverride& e) { e.materialId = mid.toStdString(); },
+                                   "«" + p.name + "»: свой материал");
             });
         });
     }
@@ -898,7 +891,7 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
             for (int k = 0; k < 4; ++k) e4[size_t(k)] = eb[size_t(k)]->currentData().toString().toStdString();
             if (e4 == p.edges) return;
             QTimer::singleShot(0, this, [=] {
-                ctl_->editPart(pid.toStdString(), [&](PartEdit& e) { e.edgesSet = true; e.edges = e4; }, "«" + p.name + "»: кромка вручную");
+                ctl_->editOverride(pid.toStdString(), [&](PartOverride& e) { e.edgesSet = true; e.edges = e4; }, "«" + p.name + "»: своя кромка");
             });
         });
     }
@@ -917,22 +910,18 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
             if (++col == 2) { col = 0; ++rr; }
         };
         if (p.edited && !p.custom) {
-            auto* b = new QPushButton("↺ Вернуть к правилу");
-            b->setToolTip("Убрать все ручные правки этой детали");
+            auto* b = new QPushButton("↺ Свойства как в методе");
+            b->setToolTip("Убрать свой материал, кромку и ручные отверстия этой детали");
             b->setEnabled(!locked);
             connect(b, &QPushButton::clicked, this, [=] { QTimer::singleShot(0, this, [=] { ctl_->resetPart(pid.toStdString()); }); });
             add(b);
         }
-        if (conflict) {
-            auto* b = new QPushButton("✓ Принять пересчёт");
-            b->setToolTip("Правило изменило деталь после ручной правки. Принять: оставить правку и убрать предупреждение");
-            b->setEnabled(!locked);
-            connect(b, &QPushButton::clicked, this, [=] { QTimer::singleShot(0, this, [=] { ctl_->acceptRule(pid.toStdString()); }); });
-            add(b);
-        }
         auto* del = new QPushButton("✕ Удалить деталь");
         del->setEnabled(!locked);
-        del->setToolTip(p.custom ? "Удалить свою деталь" : "Деталь будет исключена из изделия (вернуть — в свойствах изделия)");
+        del->setToolTip(p.custom ? "Удалить свободную деталь" : isDiv ? "Убрать разделитель — соседние ниши сольются"
+                                 : !p.frontId.empty() ? "Убрать фасад с ниш" : p.zoneId.empty() ? "Деталь корпуса — задаётся методом"
+                                                                                                  : "Убрать ящик из ниши");
+        del->setEnabled(!locked && (p.custom || isDiv || !p.frontId.empty() || !p.zoneId.empty()));
         connect(del, &QPushButton::clicked, this, [=] { QTimer::singleShot(0, this, [=] { ctl_->removePart(pid.toStdString()); }); });
         add(del);
         auto* b = new QPushButton("Чертёж детали (Ctrl+P)");
@@ -1007,7 +996,7 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
     std::set<Id> manualIds;
     bool hasManualOps = false;
     if (a) {
-        if (auto it = a->partEdits.find(p.roleKey); it != a->partEdits.end()) {
+        if (auto it = a->overrides.find(p.roleKey); it != a->overrides.end()) {
             for (const auto& o : it->second.opsAdded) manualIds.insert(o.id);
             hasManualOps = it->second.hasOps();
         }

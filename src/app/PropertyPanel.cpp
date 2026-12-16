@@ -1286,7 +1286,32 @@ void PropertyPanel::buildKitchenModule(const Assembly& a) {
             r->addWidget(b);
         }
         f->addRow(r);
-        auto* note = new QLabel("Положение, высота и глубина — от ряда и стандарта; ширина — параметр W модуля.");
+        // своя высота и глубина поверх стандарта (0 — по стандарту)
+        for (int k = 0; k < 2; ++k) {
+            auto* sb = new QDoubleSpinBox;
+            sb->setRange(0, 2800);
+            sb->setDecimals(0);
+            sb->setSuffix(" мм");
+            sb->setSpecialValueText("по стандарту");
+            sb->setValue(k == 0 ? a.moduleH : a.moduleD);
+            sb->setEnabled(!a.locked);
+            sb->setToolTip(k == 0 ? "Своя высота модуля (навесной — вниз от линии верха навесных); 0 — по стандарту кухни"
+                                  : "Своя глубина модуля (нижний — от линии фасадов, навесной — от стены); 0 — по стандарту");
+            const Id mid = a.id;
+            connect(sb, &QDoubleSpinBox::editingFinished, this, [this, sb, mid, k] {
+                const double v = sb->value();
+                QTimer::singleShot(0, this, [=] {
+                    ctl_->editAssembly(mid, [&](Assembly& x) {
+                        double& t = k == 0 ? x.moduleH : x.moduleD;
+                        if (std::fabs(t - v) < 0.5) return false;
+                        t = v;
+                        return true;
+                    }, k == 0 ? "своя высота модуля" : "своя глубина модуля");
+                });
+            });
+            f->addRow(k == 0 ? "Высота:" : "Глубина:", sb);
+        }
+        auto* note = new QLabel("Положение — от ряда; высота и глубина — по стандарту кухни или свои; ширина — параметр W модуля.");
         note->setWordWrap(true);
         note->setStyleSheet("color: gray");
         f->addRow(note);
@@ -1520,7 +1545,65 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
     f->addRow("X в изделии:", sX);
     f->addRow("Y в изделии:", sY);
     f->addRow("Z в изделии:", sZ);
-    {
+    // свободная деталь: размер и положение — числом или формулой (W, H, D изделия, T — толщина, rule.*)
+    const CustomPart* cp = nullptr;
+    if (freePart && a)
+        for (const auto& c : a->customParts) if (c.id == p.id) cp = &c;
+    if (cp) {
+        QDoubleSpinBox* spins[5] = {sL, sW, sX, sY, sZ};
+        static const char* labels[5] = {"Длина (u):", "Ширина (v):", "X в изделии:", "Y в изделии:", "Z в изделии:"};
+        const double vals[5] = {p.length, p.width, p.x0, p.y0, p.z0};
+        for (int i = 0; i < 5; ++i) {
+            auto* ed = new QLineEdit(cp->formula[size_t(i)].empty() ? mm(vals[i]) : Q(cp->formula[size_t(i)]));
+            ed->setEnabled(!locked);
+            ed->setToolTip("Число (мм) или формула: W − 2*T, D − 20, H/2, rule.door.gap… · сейчас " + mm(vals[i]) + " мм");
+            if (!cp->formula[size_t(i)].empty()) ed->setStyleSheet("color: #3fb6e0");   // формула — голубым
+            auto* row = new QWidget;
+            auto* hl = new QHBoxLayout(row);
+            hl->setContentsMargins(0, 0, 0, 0);
+            hl->addWidget(ed, 1);
+            if (!cp->formula[size_t(i)].empty()) {
+                auto* val = new QLabel("= " + mm(vals[i]));
+                val->setStyleSheet("color: gray");
+                hl->addWidget(val);
+            }
+            // заменить строку со счётчиком на строку с формулой
+            int r = -1;
+            QFormLayout::ItemRole role;
+            f->getWidgetPosition(spins[i], &r, &role);
+            if (r >= 0) f->removeRow(r);
+            f->insertRow(r >= 0 ? r : f->rowCount(), labels[i], row);
+            const QString pid = Q(p.id), orig = ed->text();
+            const int field = i;
+            const double L0 = p.length, W0 = p.width, X0 = p.x0, Y0 = p.y0, Z0 = p.z0;
+            connect(ed, &QLineEdit::editingFinished, this, [=] {
+                QString t = ed->text().trimmed();
+                if (t == orig) return;
+                QString num = t;
+                num.replace(',', '.');
+                bool ok = false;
+                const double v = num.toDouble(&ok);
+                QTimer::singleShot(0, this, [=] {
+                    if (ok) {
+                        double nv[5] = {L0, W0, X0, Y0, Z0};
+                        const bool same = std::fabs(nv[field] - v) < 0.05;
+                        nv[field] = v;
+                        // число снимает формулу поля (setPartGeometry делает это для изменённого значения)
+                        if (same) ctl_->setCustomFormula(pid.toStdString(), field, std::string());
+                        else ctl_->setPartGeometry(pid.toStdString(), nv[0], nv[1], nv[2], nv[3], nv[4]);
+                    } else {
+                        ctl_->setCustomFormula(pid.toStdString(), field, t.toStdString());
+                    }
+                });
+            });
+        }
+        auto* fh = new QLabel("Размеры и положение — числом или формулой от W, H, D изделия и T (толщина детали): "
+                              "модуль из таких панелей пересчитывается при другой ширине.");
+        fh->setWordWrap(true);
+        fh->setStyleSheet("color: gray");
+        f->addRow(fh);
+    }
+    if (!cp) {
         const QString pid = Q(p.id);
         const double L0 = p.length, W0 = p.width, X0 = p.x0, Y0 = p.y0, Z0 = p.z0;
         for (auto* sb : {sL, sW, sX, sY, sZ})
@@ -1548,7 +1631,7 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
     }
     f->addRow("Материал:", matBox);
     // кромка по четырём торцам
-    static const char* sideNames[4] = {"Торец U− (лев.)", "Торец U+ (прав.)", "Торец V− (ниж.)", "Торец V+ (верх.)"};
+    static const char* sideNames[4] = {"Кромка Ш1 (торец длины)", "Кромка Ш2 (торец длины)", "Кромка Д1 (вдоль длины)", "Кромка Д2 (вдоль длины)"};
     std::array<QComboBox*, 4> eb{};
     for (int i = 0; i < 4; ++i) {
         eb[size_t(i)] = new QComboBox;

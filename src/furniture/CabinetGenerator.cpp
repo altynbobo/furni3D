@@ -1208,6 +1208,29 @@ void applyOverrides(const Project& prj, const Assembly& a, GeneratedAssembly& g)
         p.custom = p.edited = true;
         if (auto it = a.overrides.find(p.roleKey); it != a.overrides.end() && !it->second.materialId.empty())
             if (const Material* mm2 = prj.material(it->second.materialId)) { p.materialId = it->second.materialId; p.thickness = mm2->thickness; }
+        // формулы панели: W, H, D изделия, T — толщина этой детали, rule.*, tBody…
+        if (c.hasFormula()) {
+            const double T = p.thickness;
+            const auto base = makeResolver(prj, a);
+            const Expression::Resolver R = [&](const std::string& n, double& out) -> bool {
+                if (n == "T") { out = T; return true; }
+                if (const Parameter* pr = a.params.find(n)) { out = pr->value; return true; }
+                return base(n, out);
+            };
+            double* slot[5] = {&p.length, &p.width, &p.x0, &p.y0, &p.z0};
+            static const char* what[5] = {"длина", "ширина", "X", "Y", "Z"};
+            for (int i = 0; i < 5; ++i) {
+                if (c.formula[size_t(i)].empty()) continue;
+                try {
+                    const double v = Expression::parse(c.formula[size_t(i)]).evaluate(R);
+                    if (i < 2 && v < 1) throw ExprError("размер меньше 1 мм");
+                    *slot[i] = v;
+                } catch (const std::exception& ex) {
+                    g.diag.add(Severity::Error, "custom.formula",
+                               "«" + c.name + "»: формула (" + what[i] + ") «" + c.formula[size_t(i)] + "» — " + ex.what(), c.id);
+                }
+            }
+        }
         g.parts.push_back(p);
     }
 }

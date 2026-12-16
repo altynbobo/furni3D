@@ -1,4 +1,5 @@
 #include "SceneController.h"
+#include "io/ModuleLibrary.h"
 #include "furniture/Layout.h"
 #include "furniture/Kitchen.h"
 
@@ -256,15 +257,64 @@ void SceneController::setVisible(const Id& id, bool visible) {
         }
 }
 
+bool SceneController::partShown(const Assembly& a, const Part& p) const {
+    if (!a.visible || a.hiddenParts.count(p.id)) return false;
+    if (!isolated_.empty() && !isolated_.count(p.id) && !isolated_.count(a.id)) return false;
+    return true;
+}
+
+int SceneController::hiddenCount() const {
+    int n = isolated_.empty() ? 0 : 1;
+    for (const auto& r : prj_.rooms) n += !r.visible;
+    for (const auto& a : prj_.assemblies) n += !a.visible + int(a.hiddenParts.size());
+    for (const auto& o : prj_.imported) n += !o.visible;
+    return n;
+}
+
+void SceneController::setPartsHidden(const std::vector<Id>& ids, bool hidden) {
+    int n = 0;
+    for (const auto& id : ids) {
+        const Part* p = findPart(id);
+        if (!p) continue;
+        Assembly* a = prj_.assembly(p->assemblyId);
+        if (!a) continue;
+        if (hidden ? a->hiddenParts.insert(id).second : a->hiddenParts.erase(id) > 0) ++n;
+    }
+    if (n == 0) return;
+    history_.commit(prj_, (hidden ? "Скрыть детали (" : "Показать детали (") + std::to_string(n) + ")");
+    startBuild(false);
+    emit structureChanged();
+    emit modelChanged(QString(hidden ? "Скрыто деталей: %1 · показать — Ctrl+Shift+H" : "Показано деталей: %1").arg(n));
+}
+
+void SceneController::isolate(const std::vector<Id>& ids) {
+    isolated_.clear();
+    for (const auto& id : ids) if (findPart(id) || prj_.assembly(id)) isolated_.insert(id);
+    startBuild(false);
+    emit structureChanged();
+    emit modelChanged(isolated_.empty() ? QString() : QString("Изоляция: показано только выбранное · вернуть всё — Ctrl+Shift+H"));
+}
+
+void SceneController::clearIsolation() {
+    if (isolated_.empty()) return;
+    isolated_.clear();
+    startBuild(false);
+    emit structureChanged();
+}
+
 int SceneController::showAllHidden() {
     int n = 0;
+    if (!isolated_.empty()) { isolated_.clear(); ++n; }
+    int parts = 0;
+    for (auto& a : prj_.assemblies) { parts += int(a.hiddenParts.size()); a.hiddenParts.clear(); }
+    n += parts;
     bool imported = false;
     bool rooms = false;
     for (auto& r : prj_.rooms) if (!r.visible) { r.visible = true; ++n; rooms = true; }
     for (auto& a : prj_.assemblies) if (!a.visible) { a.visible = true; ++n; }
     for (auto& o : prj_.imported) if (!o.visible) { o.visible = true; ++n; imported = true; }
     if (n == 0) return 0;
-    history_.commit(prj_, "Показать все скрытые (" + std::to_string(n) + ")");
+    if (parts > 0 || n > 0) history_.commit(prj_, "Показать все скрытые (" + std::to_string(n) + ")");
     regenerate(false);
     if (imported) emit importedChanged();
     if (rooms) emit roomsChanged();
@@ -334,6 +384,43 @@ Id SceneController::addKitchenModule(const Id& rowId, KitchenModule kind, double
     const std::string nm = m.name;
     prj_.assemblies.push_back(std::move(m));
     commit("Добавлен модуль «" + nm + "»", true);
+    return id;
+}
+
+static double freeX(const Project& p) {
+    double x = 0;
+    bool any = false;
+    for (const auto& a : p.assemblies)
+        if (a.kitchenRow.empty() && a.type == AssemblyType::Cabinet) { x = std::max(x, a.placement.x + a.params.get("W")); any = true; }
+    return any ? x + 50 : 0;
+}
+
+Id SceneController::insertLibraryModule(const AssemblyTemplate& t, double width, const Id& rowId, const Id& after, std::vector<std::string>* notes) {
+    if (const Assembly* row = prj_.assembly(rowId); row && lockedMsg(this, row->locked, row->name)) return {};
+    const Id id = f3d::insertModule(prj_, t, width, rowId, after, freeX(prj_), 0, notes);
+    if (id.empty()) return {};
+    commit("Добавлен модуль «" + prj_.assembly(id)->name + "» из библиотеки", true);
+    return id;
+}
+
+Id SceneController::addEmptyModule(int line, double width, const std::string& name, double ownH, double ownD, const Id& rowId, const Id& after) {
+    Assembly m = makeEmptyModule(prj_, line, width, name);
+    m.moduleH = ownH;
+    m.moduleD = ownD;
+    if (Assembly* row = prj_.assembly(rowId); row && row->type == AssemblyType::KitchenRow) {
+        if (lockedMsg(this, row->locked, row->name)) return {};
+        auto& v = kitchenLine(m.module) == KitchenLine::Wall ? row->row.wall : row->row.base;
+        int at = -1;
+        if (auto it = std::find(v.begin(), v.end(), after); !after.empty() && it != v.end()) at = int(it - v.begin()) + 1;
+        addToRow(*row, m, at);
+    } else {
+        applyStandardSize(prj_, m);
+        m.placement.x = freeX(prj_);
+    }
+    const Id id = m.id;
+    const std::string nm = m.name;
+    prj_.assemblies.push_back(std::move(m));
+    commit("Добавлен пустой модуль «" + nm + "»", true);
     return id;
 }
 
@@ -769,8 +856,17 @@ bool SceneController::movePart(const Id& partId, double dx, double dy, double dz
             commit("«" + name + "»: смещение связи изменено", true);
             return true;
         }
+        // положение по формуле: сдвиг дописывается к формуле — привязка к размерам изделия сохраняется
+        auto shift = [](std::string& f, double& v, double d) {
+            if (std::fabs(d) < 0.05) return;
+            v += d;
+            if (f.empty()) return;
+            char b[48];
+            std::snprintf(b, sizeof b, d < 0 ? " - %g" : " + %g", std::fabs(std::round(d * 10) / 10));
+            f = "(" + f + ")" + b;
+        };
         for (auto& c : a->customParts)
-            if (c.id == partId) { c.x0 += dx; c.y0 += dy; c.z0 += dz; }
+            if (c.id == partId) { shift(c.formula[2], c.x0, dx); shift(c.formula[3], c.y0, dy); shift(c.formula[4], c.z0, dz); }
         commit("«" + name + "»" + buf, true);
         return true;
     }
@@ -906,14 +1002,40 @@ bool SceneController::setPartGeometry(const Id& partId, double length, double wi
     if (q.custom) {
         Assembly* a = prj_.assembly(q.assemblyId);
         if (!a || lockedMsg(this, a->locked, a->name)) return false;
+        // поле, изменённое числом, теряет формулу; остальные формулы остаются
+        const double nv[5] = {std::max(1.0, length), std::max(1.0, width), x0, y0, z0};
+        const double ov[5] = {q.length, q.width, q.x0, q.y0, q.z0};
         for (auto& c : a->customParts)
-            if (c.id == partId) { c.length = std::max(1.0, length); c.width = std::max(1.0, width); c.x0 = x0; c.y0 = y0; c.z0 = z0; }
+            if (c.id == partId) {
+                double* dst[5] = {&c.length, &c.width, &c.x0, &c.y0, &c.z0};
+                for (int i = 0; i < 5; ++i)
+                    if (std::fabs(nv[i] - ov[i]) > 0.05) { *dst[i] = nv[i]; c.formula[size_t(i)].clear(); }
+            }
         commit("«" + q.name + "»: размер и положение", true);
         return true;
     }
     if (q.divider >= 0) return movePart(partId, x0 - q.x0, 0, z0 - q.z0);
     emit modelChanged(QString::fromStdString("Размер «" + q.name + "» задаётся нишами и методом"));
     return false;
+}
+
+bool SceneController::setCustomFormula(const Id& partId, int field, const std::string& text) {
+    const Part* p = findPart(partId);
+    if (!p || !p->custom || field < 0 || field > 4) return false;
+    Assembly* a = prj_.assembly(p->assemblyId);
+    if (!a || lockedMsg(this, a->locked, a->name)) return false;
+    const std::string name = p->name;
+    try {
+        if (!text.empty()) (void)Expression::parse(text);
+    } catch (const std::exception& e) {
+        emit modelChanged(QString::fromStdString("Формула «" + text + "»: " + e.what()));
+        return false;
+    }
+    for (auto& c : a->customParts)
+        if (c.id == partId) c.formula[size_t(field)] = text;
+    static const char* what[5] = {"длина", "ширина", "X", "Y", "Z"};
+    commit("«" + name + "»: " + what[field] + (text.empty() ? " — числом" : " = " + text), true);
+    return true;
 }
 
 bool SceneController::resetPart(const Id& partId) {
@@ -1186,6 +1308,7 @@ void SceneController::startBuild(bool full) {
         const Assembly* a = prj_.assembly(g.assemblyId);
         if (!a || !a->visible) continue;
         for (const auto& p : g.parts) {
+            if (!partShown(*a, p)) continue;
             const QString id = QString::fromStdString(p.id);
             current.insert(id);
             const std::string sig = signature(p, *a);

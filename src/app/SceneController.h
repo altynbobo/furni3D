@@ -15,6 +15,7 @@
 #include "geom/ShapeBuilder.h"
 #include "io/ProjectFile.h"
 #include "io/Templates.h"
+#include "io/ModuleLibrary.h"
 
 namespace f3d {
 
@@ -55,12 +56,22 @@ public:
     void rename(const Id& id, const std::string& name);
     void setVisible(const Id& id, bool visible);
     void setLocked(const Id& id, bool locked);
-    int showAllHidden();  // показать все скрытые изделия и объекты одним шагом истории; возвращает их число
+    int showAllHidden();  // показать все скрытые изделия, детали и объекты одним шагом истории, снять изоляцию; возвращает их число
+    // ---- скрытие деталей и изоляция ----
+    void setPartsHidden(const std::vector<Id>& partIds, bool hidden);   // скрытие сохраняется в проекте
+    void isolate(const std::vector<Id>& ids);   // показать только эти детали/изделия (временно, не в файле)
+    void clearIsolation();
+    bool isolated() const { return !isolated_.empty(); }
+    bool partShown(const Assembly& a, const Part& p) const;
+    int hiddenCount() const;   // скрытых изделий, деталей, объектов (+1, если есть изоляция)
     Id addCabinet();
     // ---- кухня ----
     Id addKitchenRow(int roomIndex, int wall, const Id& standardId);   // roomIndex < 0 — ряд без помещения
     Id addKitchenModule(const Id& rowId, KitchenModule kind, double width, const Id& after = {});
     bool moveKitchenModule(const Id& moduleId, int delta);
+    // библиотека модулей: вставить в ряд (после after) или, без ряда, в помещение рядом с остальными
+    Id insertLibraryModule(const AssemblyTemplate& t, double width, const Id& rowId, const Id& after, std::vector<std::string>* notes);
+    Id addEmptyModule(int line, double width, const std::string& name, double ownH, double ownD, const Id& rowId, const Id& after);
     bool setKitchenRow(const Id& rowId, const KitchenRowData& d, const std::string& label);
     void setKitchenStandards(const std::vector<KitchenStandard>& lib);
     void addImported(const ImportedObject& o);
@@ -108,6 +119,8 @@ public:
     // Вставить шаблон изделия правее всех изделий (зазор 50 мм); notes — что сделано с материалами и правилами
     Id insertTemplate(const AssemblyTemplate& t, std::vector<std::string>* notes = nullptr);
     bool setCustomPart(const Id& asmId, const CustomPart& c, const std::string& label);
+    // формула свободной детали: field 0 — длина, 1 — ширина, 2…4 — X, Y, Z; пусто — снять формулу (остаётся число)
+    bool setCustomFormula(const Id& partId, int field, const std::string& text);
     // Ручные размеры в модели
     Id addModelDim(const ModelDim& d);
     bool removeModelDim(const Id& id);
@@ -171,6 +184,7 @@ private:
     bool showOps_ = false;
     quint64 revision_ = 0;
     QHash<QString, quint64> issued_;   // документ → ревизия модели при выгрузке
+    std::set<Id> isolated_;            // изоляция: показываются только эти детали и изделия
 
     struct CacheEntry { std::string sig; TopoDS_Shape shape; Id asmId; Id material; PartRole role; std::string name; };
     QHash<QString, CacheEntry> cache_;  // ID детали → тело

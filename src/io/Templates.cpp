@@ -113,11 +113,24 @@ Id insertTemplate(Project& prj, const AssemblyTemplate& t, double x, double y, s
         if (!e.materialId.empty()) mm(e.materialId);
         for (auto& id : e.edges) me(id);
     }
+    // свободные детали получают новые id — связи и свойства, заданные по «custom.<id>», переносим
+    std::map<std::string, std::string> keyMap;
     for (auto& c : a.customParts) {
+        const Id old = c.id;
         c.id = newId();
+        keyMap["custom." + old] = "custom." + c.id;
         if (!c.materialId.empty()) mm(c.materialId);
         for (auto& id : c.edges) me(id);
     }
+    auto remap = [&](std::string& k) { if (auto it = keyMap.find(k); it != keyMap.end()) k = it->second; };
+    for (auto& m : a.mates) { m.id = newId(); remap(m.part); remap(m.target); }
+    {
+        std::map<std::string, PartOverride> ov;
+        for (auto& [k, e] : a.overrides) { std::string kk = k; remap(kk); ov[kk] = e; }
+        a.overrides = std::move(ov);
+    }
+    a.kitchenRow.clear();   // ряд исходного проекта здесь не существует
+    a.hiddenParts.clear();
     a.id = newId();
     a.name = t.name.empty() ? a.name : t.name;
     a.placement.x = x;

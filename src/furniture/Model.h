@@ -7,6 +7,7 @@
 #pragma once
 #include <array>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -280,6 +281,13 @@ struct CustomPart {
     double length = 500, width = 300;
     Id materialId;                      // пусто — материал корпуса
     std::array<Id, 4> edges;
+    // Формулы (как в Базисе): длина, ширина, X, Y, Z от параметров изделия W, H, D, толщины T и правил rule.*;
+    // пусто — число выше. Модуль из таких панелей пересчитывается при другой ширине/высоте/глубине.
+    std::array<std::string, 5> formula;
+    bool hasFormula() const {
+        for (const auto& f : formula) if (!f.empty()) return true;
+        return false;
+    }
 };
 
 // Связь «точка к точке» (как сопряжение в Fusion 360 / Inventor): точка детали part ставится в точку детали target
@@ -302,6 +310,7 @@ struct Assembly {
     std::map<std::string, Id> materialSlots;   // body, back, facade, drawerBox, drawerBottom
     std::map<std::string, Id> edgeSlots;       // замена правил кромления метода: front, visible, hidden, facade (пусто — не кромить)
     bool visible = true;
+    std::set<Id> hiddenParts;                  // скрытые детали (id детали) — только отображение, в расчётах участвуют
     bool locked = false;
     bool mirrored = false;  // зеркальное исполнение (отражение по ширине): петли, ящики, присадка — с другой стороны
     Zone root;                                  // внутренний объём корпуса — дерево ниш
@@ -314,6 +323,7 @@ struct Assembly {
     // кухня: модуль — тип и ряд; ряд — состав и настройки
     KitchenModule module = KitchenModule::None;
     Id kitchenRow;
+    double moduleH = 0, moduleD = 0;            // своя высота/глубина модуля в ряду (0 — по стандарту кухни)
     KitchenRowData row;
     const PartMate* mateOf(const std::string& roleKey) const {
         for (const auto& m : mates) if (m.part == roleKey) return &m;

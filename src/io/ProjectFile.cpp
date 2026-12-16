@@ -283,6 +283,11 @@ QJsonObject assemblyToJson(const Assembly& a) {
                    {"placement", placementToJson(a.placement)}, {"params", params},
                    {"materialSlots", mapToJson(a.materialSlots)}, {"edgeSlots", mapToJson(a.edgeSlots)},
                    {"visible", a.visible}, {"locked", a.locked}, {"mirrored", a.mirrored}};
+    if (!a.hiddenParts.empty()) {
+        QJsonArray hp;
+        for (const auto& h : a.hiddenParts) hp.append(qs(h));
+        ao["hiddenParts"] = hp;
+    }
     auto edgesJson = [](const std::array<Id, 4>& e) { return QJsonArray{qs(e[0]), qs(e[1]), qs(e[2]), qs(e[3])}; };
     ao["root"] = zoneToJson(a.root);
     {
@@ -315,6 +320,8 @@ QJsonObject assemblyToJson(const Assembly& a) {
                                      "wallHood", "wallCorner", "tall", "fridge", "filler"};
         ao["kitchenModule"] = mods[int(a.module)];
         if (!a.kitchenRow.empty()) ao["kitchenRow"] = qs(a.kitchenRow);
+        if (a.moduleH > 0) ao["moduleH"] = a.moduleH;
+        if (a.moduleD > 0) ao["moduleD"] = a.moduleD;
     }
     if (a.type == AssemblyType::KitchenRow) {
         QJsonArray b, w;
@@ -349,10 +356,17 @@ QJsonObject assemblyToJson(const Assembly& a) {
     if (!a.customParts.empty()) {
         static const char* orients[] = {"horizontal", "frontal", "vertical"};
         QJsonArray cp;
-        for (const auto& c : a.customParts)
-            cp.append(QJsonObject{{"id", qs(c.id)}, {"name", qs(c.name)}, {"orient", orients[int(c.orient)]},
-                                  {"pos", QJsonArray{c.x0, c.y0, c.z0}}, {"length", c.length}, {"width", c.width},
-                                  {"material", qs(c.materialId)}, {"edges", edgesJson(c.edges)}});
+        for (const auto& c : a.customParts) {
+            QJsonObject x{{"id", qs(c.id)}, {"name", qs(c.name)}, {"orient", orients[int(c.orient)]},
+                          {"pos", QJsonArray{c.x0, c.y0, c.z0}}, {"length", c.length}, {"width", c.width},
+                          {"material", qs(c.materialId)}, {"edges", edgesJson(c.edges)}};
+            if (c.hasFormula()) {
+                QJsonArray f;
+                for (const auto& s : c.formula) f.append(qs(s));
+                x["formulas"] = f;   // длина, ширина, X, Y, Z
+            }
+            cp.append(x);
+        }
         ao["customParts"] = cp;
     }
     if (!a.mates.empty()) {
@@ -383,6 +397,7 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
     a.materialSlots = mapFromJson(o["materialSlots"].toObject());
     a.edgeSlots = mapFromJson(o["edgeSlots"].toObject());
     a.visible = o["visible"].toBool(true); a.locked = o["locked"].toBool(false);
+    for (const auto& h : o["hiddenParts"].toArray()) a.hiddenParts.insert(ss(h));
     a.mirrored = o["mirrored"].toBool(false);
     a.hardwareSlots = mapFromJson(o["hardwareSlots"].toObject());   // замены фурнитуры метода
     auto edgesFrom = [](const QJsonArray& e) {
@@ -442,6 +457,8 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
         const QString km = o["kitchenModule"].toString();
         for (int i = 0; i < 14; ++i) if (km == mods[i]) a.module = KitchenModule(i);
         a.kitchenRow = ss(o["kitchenRow"]);
+        a.moduleH = o["moduleH"].toDouble(0);
+        a.moduleD = o["moduleD"].toDouble(0);
     }
     if (a.type == AssemblyType::KitchenRow) {
         const QJsonObject r = o["row"].toObject();
@@ -474,6 +491,8 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
         c.length = x["length"].toDouble(500); c.width = x["width"].toDouble(300);
         c.materialId = ss(x["material"]);
         c.edges = edgesFrom(x["edges"].toArray());
+        const QJsonArray fs = x["formulas"].toArray();
+        for (int i = 0; i < 5 && i < fs.size(); ++i) c.formula[size_t(i)] = ss(fs[i]);
         a.customParts.push_back(c);
     }
     for (const auto& mv : o["mates"].toArray()) {

@@ -192,18 +192,19 @@ void layoutKitchens(Project& prj) {
         for (const auto& id : row.row.base) {
             Assembly* m = prj.assembly(id);
             const bool tall = kitchenLine(m->module) == KitchenLine::Tall;
-            setNum(*m, "H", tall ? s.tallHeight : s.counterTop - s.counterThickness);
-            setNum(*m, "D", s.baseDepth);
+            setNum(*m, "H", m->moduleH > 0 ? m->moduleH : tall ? s.tallHeight : s.counterTop - s.counterThickness);
+            setNum(*m, "D", m->moduleD > 0 ? m->moduleD : s.baseDepth);
             place(*m, x, 0, 0);
             x += widthOf(prj, *m);
         }
         double xw = row.row.wallStart;
         for (const auto& id : row.row.wall) {
             Assembly* m = prj.assembly(id);
-            const double h = m->module == KitchenModule::WallHood ? std::min(s.wallHeight, 360.0) : s.wallHeight;
+            const double h = m->moduleH > 0 ? m->moduleH : m->module == KitchenModule::WallHood ? std::min(s.wallHeight, 360.0) : s.wallHeight;
+            const double dw = m->moduleD > 0 ? m->moduleD : s.wallDepth;
             setNum(*m, "H", h);
-            setNum(*m, "D", s.wallDepth);
-            place(*m, xw, s.baseDepth - s.wallDepth, s.wallBottom + s.wallHeight - h);
+            setNum(*m, "D", dw);
+            place(*m, xw, s.baseDepth - dw, s.wallBottom + s.wallHeight - h);   // спиной к стене, верх по линии навесных
             xw += widthOf(prj, *m);
         }
         setNum(row, "W", std::max({x, xw, 1.0}));

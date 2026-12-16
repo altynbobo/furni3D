@@ -39,7 +39,16 @@ private:
     void mateDialog(const DimPick& a, const DimPick& b);   // смещение для связи «точка к точке»
     void updateFrontAnims();
     void updateZoneViews();
-    void updateEdgeStrips();                                // кромка в 3D (если включена)
+    void updateEdgeStrips();
+    void hideSelection();
+    // библиотека модулей
+    QString modulesDir();
+    void currentRow(Id& rowId, Id& after) const;
+    void insertModuleFile(const QString& path, double width);
+    void moduleLibraryDialog();
+    void saveToModuleLibrary(const QString& asmId);
+    void emptyModuleDialog();
+    void isolateSelection();                                // кромка в 3D (если включена)
     bool showEdges_ = false;
     void kitchenRowDialog();                                // ряд кухни у стены помещения
     void kitchenStandardsDialog();                          // стандарты кухни (свои размеры)

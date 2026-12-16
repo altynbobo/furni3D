@@ -1,6 +1,7 @@
 // 3D-область на OCCT (V3d/AIS, OpenGL, GPU): навигация, выбор, режимы
 // 2D / 3D / Render, PBR-материалы, тени, трассировка лучей (ТЗ, разд. 8–9).
 #pragma once
+#include <Graphic3d_ClipPlane.hxx>
 #include <AIS_InteractiveContext.hxx>
 #include <AIS_Shape.hxx>
 #include <AIS_ViewController.hxx>
@@ -113,6 +114,15 @@ public:
     void setSnapObjects(bool on) { snapOpt_.objects = on; }
     void setGridStep(double mm);
     void setDisplayStyle(DisplayStyle s);
+    // Доступ к внутренним деталям: внешние (бока, крыша, дно, задняя стенка, фасады, цоколь) полупрозрачные
+    // и не выбираются — щелчок попадает в полку за ними
+    void setOuterXray(bool on);
+    bool outerXray() const { return outerXray_; }
+    // Сечение: axis 0 — X, 1 — Y, 2 — Z (мировые оси); оставляется часть до pos (flip — за pos)
+    void setSection(bool on, int axis, double pos, bool flip);
+    bool sectionOn() const { return !clip_.IsNull() && clip_->IsOn(); }
+    // Диапазон сцены по оси (для ползунка сечения)
+    bool sceneRange(int axis, double& lo, double& hi) const;
     DisplayStyle displayStyle() const { return style_; }
     void setAxesVisible(bool on);
     // Вспомогательные линии
@@ -143,6 +153,8 @@ public:
 
 signals:
     void objectSelected(const QString& id);   // пусто — снято выделение
+    void hideRequested();                     // H — скрыть выбранное
+    void isolateRequested();                  // Shift+H — показать только выбранное
     void cursorWorld(double x, double y, double z, bool valid);
     void progressiveFrame(int sample);
     // Перетаскивание мышью завершено: сдвиг объектов по полу, мм
@@ -178,6 +190,7 @@ protected:
     void wheelEvent(QWheelEvent*) override;
     void showEvent(QShowEvent*) override;
     void keyPressEvent(QKeyEvent*) override;
+    bool focusNextPrevChild(bool next) override;   // Tab при выбранной детали — выбор размера, а не переход фокуса
 
     void OnSelectionChanged(const Handle(AIS_InteractiveContext)& ctx, const Handle(V3d_View)& view) override;
     void handleViewRedraw(const Handle(AIS_InteractiveContext)& ctx, const Handle(V3d_View)& view) override;
@@ -231,6 +244,12 @@ private:
     QStringList partOtherIds_;
     QHash<QString, gp_Trsf> asmTrsf_;   // изделие → мир
     std::vector<Handle(AIS_InteractiveObject)> autoDims_;
+    // размеры от выбранной детали до соседей: Tab — выбрать размер, число + Enter — поставить деталь на это расстояние
+    struct AutoDimInfo { int axis = 0, side = 1; double gap = 0; };
+    std::vector<AutoDimInfo> autoInfo_;
+    int activeDim_ = -1;
+    QString distPart_;
+    void announceActiveDim();
     Box3 worldBox(const QString& key) const;
     void collectPartBoxes(const QString& partId);
     void updatePartDrag(const Graphic3d_Vec2i& pos, Qt::KeyboardModifiers mods);
@@ -305,6 +324,7 @@ private:
     QStringList selectedOwners() const;
 public:
     bool stepBackSelection();            // Esc: деталь → изделие → ничего; false — нечего отменять
+    std::vector<Id> pickedItems() const; // выбранное: детали (внутри изделия) или изделия целиком
     QString enteredAssembly() const { return enteredAsm_; }
 private:
     // перетаскивание вспомогательной линии
@@ -323,6 +343,15 @@ private:
     QSet<QString> lockedIds_;
     QHash<QString, QString> names_;
     QHash<QString, QString> partNames_;   // имена деталей (для подсказок)
+    static bool guideAxisValue(const GuideLine& g, int axis, double& val);
+    QHash<QString, int> partRoles_;       // роль детали (PartRole) — для «прозрачных внешних»
+    bool outerXray_ = false;
+    bool isOuter(const QString& id) const;
+    void applySelectable(const QString& id, const Handle(AIS_Shape)& s);
+    Handle(Graphic3d_ClipPlane) clip_;
+    // выбор сквозь детали: повторный щелчок в ту же точку — следующая деталь под курсором
+    QStringList detectedOwners(const Graphic3d_Vec2i& pos);
+    QPoint lastClickPos_{-1000, -1000};
     SnapOptions snapOpt_;
     Box3 movingBox_;
     std::vector<Box3> otherBoxes_;

@@ -54,6 +54,8 @@
 #include <QStatusBar>
 #include <QStyle>
 #include <QTabWidget>
+#include <QSignalBlocker>
+#include <QSlider>
 #include <QTableWidget>
 #include <QTextStream>
 #include <QToolBar>
@@ -75,6 +77,10 @@
 #include "geom/Exchange.h"
 #include "io/Specification.h"
 #include "io/Examples.h"
+#include "io/ModuleLibrary.h"
+#include <QImage>
+#include <QPainter>
+#include <QBuffer>
 
 namespace f3d {
 
@@ -165,13 +171,18 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     connect(view_, &OcctView::progressiveFrame, this, [this](int n) {
         if (n % 16 == 0) stateLabel_->setText(QString("Трассировка путей: %1 проходов").arg(n));
     });
+    connect(view_, &OcctView::hideRequested, this, [this] { hideSelection(); });
+    connect(view_, &OcctView::isolateRequested, this, [this] { isolateSelection(); });
     connect(view_, &QWidget::customContextMenuRequested, this, [this](const QPoint& p) {
         QMenu m(this);
         m.addAction("Показать всё", view_, &OcctView::fitAll);
         m.addAction("Фокус на выбранном", view_, &OcctView::focusSelection);
-        int hidden = 0;
-        for (const auto& a : ctl_->project().assemblies) hidden += !a.visible;
-        for (const auto& o : ctl_->project().imported) hidden += !o.visible;
+        const int hidden = ctl_->hiddenCount();
+        if (!view_->pickedItems().empty()) {
+            const bool part = ctl_->findPart(view_->pickedItems().front()) != nullptr;
+            m.addAction(part ? "Скрыть деталь\tH" : "Скрыть\tH", this, [this] { hideSelection(); });
+            m.addAction("Показать только выбранное\tShift+H", this, [this] { isolateSelection(); });
+        }
         QAction* sh = m.addAction(QString("Показать все скрытые (%1)").arg(hidden), this, [this] { ctl_->showAllHidden(); });
         sh->setShortcut(QKeySequence("Ctrl+Shift+H"));
         sh->setEnabled(hidden > 0);
@@ -184,8 +195,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             }
             QString asmId = selected_;
             if (const Part* part = ctl_->findPart(id)) asmId = Q(part->assemblyId);
-            if (ctl_->project().assembly(asmId.toStdString()))
+            if (ctl_->project().assembly(asmId.toStdString())) {
+                m.addAction("Сохранить в библиотеку модулей…", this, [this, asmId] { saveToModuleLibrary(asmId); });
                 m.addAction("Сохранить как шаблон…", this, [this, asmId] { saveAsTemplate(asmId); });
+            }
             if (ctl_->project().assembly(asmId.toStdString()))
                 m.addAction("Сборочный чертёж", this, [this, asmId] { showAssemblyDrawing(asmId); })->setShortcut(QKeySequence("Ctrl+Shift+P"));
             m.addAction("Скрыть изделие", this, [this, asmId] { ctl_->setVisible(asmId.toStdString(), false); });
@@ -280,7 +293,10 @@ void MainWindow::buildDocks() {
         if (updating_ || col != 0 || !(it->flags() & Qt::ItemIsUserCheckable)) return;
         const Id id = it->data(0, Qt::UserRole).toString().toStdString();
         const bool vis = it->checkState(0) == Qt::Checked;
-        QTimer::singleShot(0, this, [this, id, vis] { ctl_->setVisible(id, vis); });
+        QTimer::singleShot(0, this, [this, id, vis] {
+            if (ctl_->findPart(id)) ctl_->setPartsHidden({id}, !vis);
+            else ctl_->setVisible(id, vis);
+        });
     });
     connect(tree_, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem* it) {
         const int cam = it->data(0, Qt::UserRole + 1).toInt();
@@ -299,6 +315,26 @@ void MainWindow::buildDocks() {
         if (const Room* r = ctl_->project().room(id)) { locked = r->locked; isTop = true; }
         QMenu m(this);
         m.addAction("Фокус", view_, &OcctView::focusSelection);
+        // скрыть/показать: изделие, деталь, помещение, объект
+        {
+            bool shown = true;
+            const Part* part = ctl_->findPart(id);
+            if (part) {
+                if (const Assembly* pa = ctl_->project().assembly(part->assemblyId)) shown = !pa->hiddenParts.count(id);
+            } else if (const Assembly* a = ctl_->project().assembly(id)) shown = a->visible;
+            else if (const Room* r = ctl_->project().room(id)) shown = r->visible;
+            else for (const auto& o : ctl_->project().imported) if (o.id == id) shown = o.visible;
+            if (part || isTop)
+                m.addAction(shown ? "Скрыть" : "Показать", this, [this, id, part, shown] {
+                    if (part) ctl_->setPartsHidden({id}, shown);
+                    else ctl_->setVisible(id, !shown);
+                });
+            if (part || ctl_->project().assembly(id))
+                m.addAction("Показать только это", this, [this, id] { ctl_->isolate({id}); });
+            const int hidden = ctl_->hiddenCount();
+            m.addAction(QString("Показать все скрытые (%1)").arg(hidden), this, [this] { ctl_->showAllHidden(); })->setEnabled(hidden > 0);
+            m.addSeparator();
+        }
         if (isTop) {
             m.addAction(locked ? "Разблокировать" : "Заблокировать", this, [this, id, locked] { ctl_->setLocked(id, !locked); });
             m.addAction("Переименовать…", this, [this, id, it] {
@@ -546,13 +582,31 @@ void MainWindow::buildActions() {
         selectId(Q(id), false);
         view_->selectObject(id);
     });
+    // «Добавить модуль» строится из библиотеки модулей (общая папка): группы → модули; стандартные — там же
     QMenu* km = kit->addMenu("Добавить модуль");
-    for (KitchenModule k : {KitchenModule::Base, KitchenModule::BaseDrawers, KitchenModule::Sink, KitchenModule::Oven, KitchenModule::Dishwasher,
-                            KitchenModule::Corner, KitchenModule::Filler, KitchenModule::Wall, KitchenModule::WallDryer, KitchenModule::WallHood,
-                            KitchenModule::WallCorner, KitchenModule::Tall, KitchenModule::Fridge}) {
-        if (k == KitchenModule::Wall || k == KitchenModule::Tall) km->addSeparator();
-        act(km, kitchenModuleName(k), QKeySequence(), [this, k] { addKitchenModuleUI(k); });
-    }
+    connect(km, &QMenu::aboutToShow, this, [this, km] {
+        km->clear();
+        const auto mods = listModules(modulesDir());
+        std::map<std::string, QMenu*> groups;
+        for (const auto& m : mods) {
+            QMenu*& g = groups[m.group];
+            if (!g) g = km->addMenu(Q(m.group));
+            QPixmap pm;
+            QAction* a = g->addAction(Q(m.name) + QString("  (%1)").arg(m.W, 0, 'f', 0));
+            if (pm.loadFromData(m.preview)) a->setIcon(QIcon(pm));
+            a->setToolTip(Q(m.description));
+            const QString path = m.path;
+            connect(a, &QAction::triggered, this, [this, path] { insertModuleFile(path, 0); });
+        }
+        if (mods.empty()) km->addAction("Библиотека пуста")->setEnabled(false);
+        km->addSeparator();
+        km->addAction("Пустой модуль…", this, [this] { emptyModuleDialog(); });
+        km->addAction("Библиотека модулей…", this, [this] { moduleLibraryDialog(); });
+    });
+    act(kit, "Библиотека модулей…", QKeySequence("Ctrl+Shift+L"), [this] { moduleLibraryDialog(); },
+        "Свои и стандартные модули: вставить в ряд или в помещение, удалить, переименовать");
+    act(kit, "Пустой модуль…", QKeySequence(), [this] { emptyModuleDialog(); },
+        "Корпус без наполнения: соберите своё из ниш и панелей, затем «Сохранить в библиотеку модулей»");
     kit->addSeparator();
     act(kit, "Стандарты кухни…", QKeySequence(), [this] { kitchenStandardsDialog(); },
         "Свои размеры кухни: высота столешницы, глубины, подвес навесных, цоколь — все модули ряда пересчитываются");
@@ -711,9 +765,13 @@ void MainWindow::buildActions() {
     }, "Край изделия встаёт на узел сетки (шаг — в меню кнопки в строке состояния)");
     actGrid_->setCheckable(true);
     actGrid_->setChecked(st0.value("snap/grid", false).toBool());
+    act(vw, "Скрыть выбранное\tH", QKeySequence(), [this] { hideSelection(); },
+        "Скрыть выбранные детали (внутри изделия) или изделия целиком — чтобы добраться до внутренних");
+    act(vw, "Показать только выбранное\tShift+H", QKeySequence(), [this] { isolateSelection(); },
+        "Изоляция: остальное временно скрыто; вернуть — Ctrl+Shift+H");
     act(vw, "Показать все скрытые", QKeySequence("Ctrl+Shift+H"), [this] {
         if (ctl_->showAllHidden() == 0) statusBar()->showMessage("Скрытых объектов нет", 3000);
-    }, "Вернуть видимость всем скрытым изделиям и импортированным объектам");
+    }, "Вернуть видимость всем скрытым изделиям, деталям и объектам, снять изоляцию");
     QAction* aWalls = act(vw, "Стены полупрозрачные", QKeySequence("Ctrl+Shift+W"), [this] {},
                           "В режимах 2D и 3D стены помещения полупрозрачные — видно мебель; в рендере всегда сплошные");
     aWalls->setCheckable(true);
@@ -724,6 +782,77 @@ void MainWindow::buildActions() {
         view_->setWallsTransparent(on);
         QSettings().setValue("ui/wallsXray", on);
     });
+    // Доступ к внутренним деталям
+    QAction* aOuter = act(vw, "Прозрачные внешние", QKeySequence("X"), [] {},
+                          "Бока, крыша, дно, задняя стенка и фасады полупрозрачные и не выбираются — щелчок попадает в полки за ними (X)");
+    aOuter->setCheckable(true);
+    connect(aOuter, &QAction::toggled, this, [this](bool on) {
+        view_->setOuterXray(on);
+        statusBar()->showMessage(on ? "Внешние детали прозрачные — щёлкайте по полкам и внутренним деталям (X — выключить)"
+                                    : "Внешние детали снова обычные", 4000);
+    });
+    {
+        // Сечение: панель внизу окна — ось, положение (ползунок и мм), сторона
+        auto* bar = new QToolBar("Сечение", this);
+        bar->setObjectName("barSection");
+        bar->setMovable(false);
+        addToolBar(Qt::BottomToolBarArea, bar);
+        bar->hide();
+        bar->addWidget(new QLabel("  Сечение: "));
+        auto* axis = new QComboBox;
+        axis->addItems({"по ширине (X)", "по глубине (Y)", "по высоте (Z)"});
+        axis->setCurrentIndex(1);
+        bar->addWidget(axis);
+        auto* slider = new QSlider(Qt::Horizontal);
+        slider->setMinimumWidth(320);
+        slider->setRange(0, 1000);
+        bar->addWidget(slider);
+        auto* pos = new QDoubleSpinBox;
+        pos->setRange(-100000, 100000);
+        pos->setDecimals(0);
+        pos->setSuffix(" мм");
+        pos->setToolTip("Положение плоскости сечения (мировые координаты), можно ввести число");
+        bar->addWidget(pos);
+        auto* flip = new QCheckBox("Другая сторона");
+        bar->addWidget(flip);
+        auto range = [this, axis](double& lo, double& hi) {
+            if (!view_->sceneRange(axis->currentIndex(), lo, hi)) { lo = 0; hi = 1000; }
+        };
+        auto apply = [this, bar, axis, pos, flip] { view_->setSection(bar->isVisible(), axis->currentIndex(), pos->value(), flip->isChecked()); };
+        connect(slider, &QSlider::valueChanged, this, [range, pos](int v) {
+            double lo, hi;
+            range(lo, hi);
+            QSignalBlocker b(pos);
+            pos->setValue(lo + (hi - lo) * v / 1000.0);
+        });
+        connect(slider, &QSlider::valueChanged, this, apply);
+        connect(pos, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [range, slider, apply](double v) {
+            double lo, hi;
+            range(lo, hi);
+            QSignalBlocker b(slider);
+            slider->setValue(hi > lo ? int(std::lround((v - lo) / (hi - lo) * 1000)) : 0);
+            apply();
+        });
+        connect(flip, &QCheckBox::toggled, this, apply);
+        connect(axis, qOverload<int>(&QComboBox::currentIndexChanged), this, [slider, apply] {
+            slider->setValue(500);
+            emit slider->valueChanged(500);
+            apply();
+        });
+        QAction* aSec = act(vw, "Сечение", QKeySequence("Shift+X"), [] {},
+                            "Секущая плоскость через изделия: видно полки и внутренние детали; срез закрашен (Shift+X)");
+        aSec->setCheckable(true);
+        bar->addAction(aSec);
+        connect(aSec, &QAction::toggled, this, [this, bar, slider, apply](bool on) {
+            bar->setVisible(on);
+            if (on) {
+                slider->setValue(500);
+                emit slider->valueChanged(500);
+            }
+            apply();
+            statusBar()->showMessage(on ? "Сечение: двигайте ползунок или введите положение в мм (Shift+X — выключить)" : "Сечение выключено", 4000);
+        });
+    }
     QAction* aNear = act(vw, "Скрывать ближние стены", QKeySequence(), [this] {},
                          "Стены между камерой и комнатой скрываются автоматически («кукольный домик»)");
     aNear->setCheckable(true);
@@ -1367,6 +1496,13 @@ void MainWindow::rebuildTree() {
                                                {Q(p.name), QString("%1×%2×%3").arg(p.length, 0, 'f', 0).arg(p.width, 0, 'f', 0).arg(p.thickness, 0, 'f', 0)});
                 pi->setIcon(0, ic("part"));
                 pi->setData(0, Qt::UserRole, Q(p.id));
+                pi->setFlags(pi->flags() | Qt::ItemIsUserCheckable);
+                const bool hid = a.hiddenParts.count(p.id) > 0;
+                pi->setCheckState(0, hid ? Qt::Unchecked : Qt::Checked);
+                if (hid) {
+                    pi->setForeground(0, QColor(128, 136, 146));
+                    pi->setToolTip(0, "Деталь скрыта. Поставьте галочку или Ctrl+Shift+H");
+                }
             }
             for (auto* f : folders) if (f) f->setText(1, QString("%1 шт").arg(f->childCount()));
             // Фурнитура и крепёж: сводно по артикулам; щелчок выделяет деталь-носитель
@@ -2575,6 +2711,7 @@ void MainWindow::updateEdgeStrips() {
             if (!a || !a->visible) continue;
             const gp_Trsf at = assemblyTrsf(a->placement);
             for (const auto& p : g.parts) {
+                if (!ctl_->partShown(*a, p)) continue;
                 for (int i = 0; i < 4; ++i) {
                     const EdgeBand* e = prj.edge(p.edges[size_t(i)]);
                     if (!e) continue;
@@ -2595,6 +2732,363 @@ void MainWindow::updateEdgeStrips() {
         }
     }
     view_->setEdgeStrips(out);
+}
+
+// Скрыть выбранное: внутри изделия — детали, иначе изделия целиком
+void MainWindow::hideSelection() {
+    std::vector<Id> ids = view_->pickedItems();
+    if (ids.empty() && !selected_.isEmpty()) ids.push_back(selected_.toStdString());
+    if (ids.empty()) { statusBar()->showMessage("Выберите деталь или изделие, затем H", 3000); return; }
+    std::vector<Id> parts;
+    for (const auto& id : ids) {
+        if (ctl_->findPart(id)) parts.push_back(id);
+        else ctl_->setVisible(id, false);
+    }
+    if (!parts.empty()) ctl_->setPartsHidden(parts, true);
+    while (view_->stepBackSelection()) {}   // снять выделение и размеры скрытого
+    selected_.clear();
+    props_->showObject(QString());
+}
+
+// Показать только выбранное (изоляция, не сохраняется в файле)
+void MainWindow::isolateSelection() {
+    std::vector<Id> ids = view_->pickedItems();
+    if (ids.empty() && !selected_.isEmpty()) ids.push_back(selected_.toStdString());
+    if (ids.empty()) { statusBar()->showMessage("Выберите детали или изделия, затем Shift+H", 3000); return; }
+    ctl_->isolate(ids);
+}
+
+// ===================== Библиотека модулей =====================
+// Превью: вид спереди, детали сзади наперёд (фасады сверху), без освещения — как схема в каталоге
+static QByteArray modulePreviewPng(const Project& prj0, const Assembly& a0) {
+    Project q = prj0;
+    Assembly a = a0;
+    a.kitchenRow.clear();
+    a.placement = Placement{};
+    a.hiddenParts.clear();
+    applyStandardSize(q, a);
+    q.assemblies = {a};
+    const auto gen = regenerateAll(q);
+    if (gen.empty() || gen[0].parts.empty()) return {};
+    std::vector<const Part*> parts;
+    double x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9;
+    for (const auto& p : gen[0].parts) {
+        const Box3 b = partBox(p);
+        x0 = std::min(x0, b.lo[0]); x1 = std::max(x1, b.hi[0]);
+        z0 = std::min(z0, b.lo[2]); z1 = std::max(z1, b.hi[2]);
+        parts.push_back(&p);
+    }
+    std::sort(parts.begin(), parts.end(), [](const Part* l, const Part* r) { return partBox(*l).lo[1] > partBox(*r).lo[1]; });
+    const int S = 160, m = 8;
+    QImage img(S, S, QImage::Format_ARGB32);
+    img.fill(Qt::transparent);
+    QPainter g(&img);
+    g.setRenderHint(QPainter::Antialiasing);
+    const double k = std::min((S - 2 * m) / std::max(1.0, x1 - x0), (S - 2 * m) / std::max(1.0, z1 - z0));
+    const double ox = (S - (x1 - x0) * k) / 2, oy = (S - (z1 - z0) * k) / 2;
+    for (const Part* p : parts) {
+        const Box3 b = partBox(*p);
+        const QRectF r(ox + (b.lo[0] - x0) * k, S - oy - (b.hi[2] - z0) * k, (b.hi[0] - b.lo[0]) * k, (b.hi[2] - b.lo[2]) * k);
+        QColor fill(247, 247, 244);
+        switch (p->role) {
+            case PartRole::Door: case PartRole::DrawerFront: case PartRole::Filler: fill = QColor(233, 228, 218); break;
+            case PartRole::Back: fill = QColor(205, 205, 205); break;
+            case PartRole::Appliance: fill = QColor(150, 160, 170); break;
+            case PartRole::Countertop: fill = QColor(184, 154, 116); break;
+            case PartRole::Glass: fill = QColor(180, 215, 230, 160); break;
+            default: break;
+        }
+        g.setBrush(fill);
+        g.setPen(QPen(QColor(60, 64, 70), 1.0));
+        g.drawRect(r);
+    }
+    g.end();
+    QByteArray png;
+    QBuffer buf(&png);
+    buf.open(QIODevice::WriteOnly);
+    img.save(&buf, "PNG");
+    return png;
+}
+
+QString MainWindow::modulesDir() {
+    const QString dir = QSettings().value("modules/dir", defaultModulesDir()).toString();
+    const int n = seedStandardModules(dir, ctl_->project(), modulePreviewPng);   // один раз: стандартные модули — файлами
+    if (n > 0) statusBar()->showMessage(QString("В библиотеку модулей записаны стандартные модули: %1 · %2").arg(n).arg(dir), 8000);
+    return dir;
+}
+
+// Куда ставить модуль: выбранный ряд или ряд выбранного модуля (после него); иначе последний ряд проекта
+void MainWindow::currentRow(Id& rowId, Id& after) const {
+    rowId.clear();
+    after.clear();
+    const Project& prj = ctl_->project();
+    const Assembly* sel = prj.assembly(selected_.toStdString());
+    if (!sel)
+        if (const Part* p = ctl_->findPart(selected_.toStdString())) sel = prj.assembly(p->assemblyId);
+    if (sel && sel->type == AssemblyType::KitchenRow) rowId = sel->id;
+    else if (sel && !sel->kitchenRow.empty()) { rowId = sel->kitchenRow; after = sel->id; }
+    if (rowId.empty())
+        for (const auto& a : prj.assemblies) if (a.type == AssemblyType::KitchenRow) rowId = a.id;
+}
+
+void MainWindow::insertModuleFile(const QString& path, double width) {
+    AssemblyTemplate t;
+    ModuleInfo info;
+    Diagnostics d;
+    if (!loadModule(path, t, &info, d)) {
+        QMessageBox::critical(this, "Модуль", "Не удалось прочитать модуль:\n" + path);
+        return;
+    }
+    Id rowId, after;
+    currentRow(rowId, after);
+    std::vector<std::string> notes;
+    const Id id = ctl_->insertLibraryModule(t, width, rowId, after, &notes);
+    if (id.empty()) return;
+    selectId(Q(id), false);
+    view_->selectObject(id);
+    QString msg = QString("«%1» — %2").arg(Q(info.name), rowId.empty() ? QString("в помещении (рядов кухни нет)") : QString("в ряду"));
+    for (const auto& n : notes) msg += " · " + Q(n);
+    statusBar()->showMessage(msg, 8000);
+}
+
+void MainWindow::saveToModuleLibrary(const QString& asmId) {
+    const Assembly* a = ctl_->project().assembly(asmId.toStdString());
+    if (!a || a->type == AssemblyType::KitchenRow) {
+        statusBar()->showMessage("Выберите модуль или изделие, чтобы сохранить его в библиотеку", 5000);
+        return;
+    }
+    const QString dir = modulesDir();
+    QDialog dlg(this);
+    dlg.setWindowTitle("Сохранить в библиотеку модулей");
+    auto* f = new QFormLayout(&dlg);
+    auto* name = new QLineEdit(Q(a->name));
+    auto* group = new QComboBox;
+    group->setEditable(true);
+    QStringList groups{"Нижние", "Навесные", "Пеналы", "Изделия"};
+    for (const auto& m : listModules(dir)) if (!groups.contains(Q(m.group))) groups << Q(m.group);
+    group->addItems(groups);
+    group->setCurrentText(moduleLineGroup(a->module));
+    auto* desc = new QLineEdit;
+    desc->setPlaceholderText("например: под встраиваемую микроволновку, с выдвижной корзиной");
+    auto* wmin = new QDoubleSpinBox;
+    auto* wmax = new QDoubleSpinBox;
+    const Parameter* W = a->params.find("W");
+    for (auto* sb : {wmin, wmax}) { sb->setRange(1, 4000); sb->setDecimals(0); sb->setSuffix(" мм"); }
+    wmin->setValue(W ? W->minValue : 200);
+    wmax->setValue(W ? W->maxValue : 1200);
+    auto* wr = new QHBoxLayout;
+    wr->addWidget(new QLabel("от"));
+    wr->addWidget(wmin);
+    wr->addWidget(new QLabel("до"));
+    wr->addWidget(wmax);
+    f->addRow("Название:", name);
+    f->addRow("Группа:", group);
+    f->addRow("Описание:", desc);
+    f->addRow("Ширина при вставке:", wr);
+    QPixmap pm;
+    const QByteArray png = modulePreviewPng(ctl_->project(), *a);
+    if (pm.loadFromData(png)) {
+        auto* pv = new QLabel;
+        pv->setPixmap(pm);
+        f->addRow("Превью:", pv);
+    }
+    auto* note = new QLabel(QString("Папка: %1\nВ модуль войдут корпус, ниши, фасады, ящики, свои панели с формулами, материалы, "
+                                    "кромка и метод. Своя ширина при вставке пересчитает панели по формулам.").arg(dir));
+    note->setWordWrap(true);
+    note->setStyleSheet("color: gray");
+    f->addRow(note);
+    auto* bb = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    f->addRow(bb);
+    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted) return;
+    const std::string n = name->text().trimmed().isEmpty() ? a->name : name->text().trimmed().toStdString();
+    const std::string gname = group->currentText().trimmed().isEmpty() ? std::string("Изделия") : group->currentText().trimmed().toStdString();
+    const QString path = moduleFileName(dir, gname, n);
+    if (QFileInfo::exists(path) &&
+        QMessageBox::question(this, "Модуль", "Модуль «" + Q(n) + "» уже есть в группе «" + Q(gname) + "». Заменить?") != QMessageBox::Yes)
+        return;
+    Assembly copy = *a;
+    if (Parameter* p = copy.params.find("W")) { p->minValue = wmin->value(); p->maxValue = std::max(wmin->value(), wmax->value()); }
+    QString err;
+    if (!saveTemplateFile(path, moduleToJson(ctl_->project(), copy, n, gname, desc->text().trimmed().toStdString(), png), &err)) {
+        QMessageBox::critical(this, "Модуль", "Не удалось сохранить модуль:\n" + err);
+        return;
+    }
+    statusBar()->showMessage("Модуль «" + Q(n) + "» сохранён в библиотеку: " + path, 8000);
+}
+
+void MainWindow::emptyModuleDialog() {
+    QDialog dlg(this);
+    dlg.setWindowTitle("Пустой модуль");
+    auto* f = new QFormLayout(&dlg);
+    auto* line = new QComboBox;
+    line->addItems({"Нижний (под столешницу)", "Навесной", "Пенал (высокий)"});
+    auto* w = new QDoubleSpinBox;
+    w->setRange(100, 2400); w->setDecimals(0); w->setSuffix(" мм"); w->setValue(600);
+    auto* h = new QDoubleSpinBox;
+    auto* d = new QDoubleSpinBox;
+    for (auto* sb : {h, d}) { sb->setRange(0, 2800); sb->setDecimals(0); sb->setSuffix(" мм"); sb->setSpecialValueText("по стандарту"); }
+    auto* name = new QLineEdit;
+    name->setPlaceholderText("Свой модуль");
+    f->addRow("Линия:", line);
+    f->addRow("Ширина:", w);
+    f->addRow("Высота:", h);
+    f->addRow("Глубина:", d);
+    f->addRow("Название:", name);
+    Id rowId, after;
+    currentRow(rowId, after);
+    const Assembly* row = ctl_->project().assembly(rowId);
+    auto* where = new QLabel(row ? "Встанет в ряд «" + Q(row->name) + "»" + (after.empty() ? QString(" в конец") : QString(" после выбранного модуля"))
+                                 : QString("Рядов кухни нет — модуль встанет в помещение как изделие"));
+    where->setWordWrap(true);
+    where->setStyleSheet("color: gray");
+    f->addRow(where);
+    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    f->addRow(bb);
+    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted) return;
+    const Id id = ctl_->addEmptyModule(line->currentIndex(), w->value(), name->text().trimmed().toStdString(), h->value(), d->value(), rowId, after);
+    if (id.empty()) return;
+    selectId(Q(id), false);
+    view_->selectObject(id);
+    statusBar()->showMessage("Пустой модуль: делите нишу (режим «Ниши», N), добавляйте свои панели (Свойства → «+ Своя деталь», "
+                             "размеры формулами W, H, D, T), затем правой кнопкой → «Сохранить в библиотеку модулей»", 15000);
+}
+
+void MainWindow::moduleLibraryDialog() {
+    const QString dir = modulesDir();
+    QDialog dlg(this);
+    dlg.setWindowTitle("Библиотека модулей");
+    dlg.resize(860, 560);
+    auto* hl = new QHBoxLayout(&dlg);
+    auto* tree = new QTreeWidget;
+    tree->setHeaderLabels({"Модуль", "Размер"});
+    tree->setIconSize(QSize(40, 40));
+    tree->setColumnWidth(0, 300);
+    hl->addWidget(tree, 3);
+    auto* right = new QVBoxLayout;
+    hl->addLayout(right, 2);
+    auto* pv = new QLabel;
+    pv->setMinimumSize(170, 170);
+    pv->setAlignment(Qt::AlignCenter);
+    right->addWidget(pv);
+    auto* info = new QLabel;
+    info->setWordWrap(true);
+    right->addWidget(info);
+    auto* ff = new QFormLayout;
+    auto* width = new QDoubleSpinBox;
+    width->setDecimals(0);
+    width->setSuffix(" мм");
+    ff->addRow("Ширина:", width);
+    right->addLayout(ff);
+    Id rowId, after;
+    currentRow(rowId, after);
+    const Assembly* row = ctl_->project().assembly(rowId);
+    auto* where = new QLabel(row ? "Вставка в ряд «" + Q(row->name) + "»" + (after.empty() ? QString(" (в конец)") : QString(" (после выбранного)"))
+                                 : QString("Рядов кухни нет — модуль встанет в помещение"));
+    where->setWordWrap(true);
+    where->setStyleSheet("color: gray");
+    right->addWidget(where);
+    auto* bIns = new QPushButton("Вставить");
+    auto* bRen = new QPushButton("Переименовать / группа…");
+    auto* bDel = new QPushButton("Удалить из библиотеки");
+    auto* bDir = new QPushButton("Открыть папку");
+    auto* bClose = new QPushButton("Закрыть");
+    for (auto* b : {bIns, bRen, bDel, bDir}) right->addWidget(b);
+    right->addStretch(1);
+    right->addWidget(new QLabel("<span style='color:gray'>Папка: " + dir.toHtmlEscaped() + "</span>"));
+    right->addWidget(bClose);
+    std::vector<ModuleInfo> mods;
+    auto reload = [&] {
+        tree->clear();
+        mods = listModules(dir);
+        std::map<std::string, QTreeWidgetItem*> groups;
+        for (size_t i = 0; i < mods.size(); ++i) {
+            const ModuleInfo& m = mods[i];
+            QTreeWidgetItem*& g = groups[m.group];
+            if (!g) {
+                g = new QTreeWidgetItem(tree, {Q(m.group)});
+                g->setExpanded(true);
+                g->setFlags(Qt::ItemIsEnabled);
+            }
+            auto* it = new QTreeWidgetItem(g, {Q(m.name) + (m.standard ? "  · стандартный" : ""),
+                                               QString("%1×%2×%3").arg(m.W, 0, 'f', 0).arg(m.H, 0, 'f', 0).arg(m.D, 0, 'f', 0)});
+            QPixmap pm;
+            if (pm.loadFromData(m.preview)) it->setIcon(0, QIcon(pm));
+            it->setData(0, Qt::UserRole, int(i));
+        }
+        tree->expandAll();
+    };
+    auto current = [&]() -> const ModuleInfo* {
+        auto* it = tree->currentItem();
+        if (!it || !it->parent()) return nullptr;
+        const int i = it->data(0, Qt::UserRole).toInt();
+        return i >= 0 && i < int(mods.size()) ? &mods[size_t(i)] : nullptr;
+    };
+    auto show = [&] {
+        const ModuleInfo* m = current();
+        for (auto* b : {bIns, bRen, bDel}) b->setEnabled(m != nullptr);
+        width->setEnabled(m != nullptr);
+        if (!m) { pv->clear(); info->clear(); return; }
+        QPixmap pm;
+        if (pm.loadFromData(m->preview)) pv->setPixmap(pm);
+        else pv->setText("нет превью");
+        info->setText(QString("<b>%1</b><br>%2<br>%3 · своих панелей: %4")
+                          .arg(Q(m->name).toHtmlEscaped(), Q(m->description).toHtmlEscaped(),
+                               m->kind == KitchenModule::None ? QString("изделие") : QString(kitchenModuleName(m->kind)))
+                          .arg(m->panels));
+        width->setRange(m->wMax > m->wMin ? m->wMin : 1, m->wMax > m->wMin ? m->wMax : 4000);
+        width->setValue(m->W);
+    };
+    connect(tree, &QTreeWidget::currentItemChanged, &dlg, show);
+    auto doInsert = [&] {
+        const ModuleInfo* m = current();
+        if (!m) return;
+        insertModuleFile(m->path, width->value());
+        dlg.accept();
+    };
+    connect(bIns, &QPushButton::clicked, &dlg, doInsert);
+    connect(tree, &QTreeWidget::itemDoubleClicked, &dlg, [&](QTreeWidgetItem* it) { if (it && it->parent()) doInsert(); });
+    connect(bDel, &QPushButton::clicked, &dlg, [&] {
+        const ModuleInfo* m = current();
+        if (!m) return;
+        if (QMessageBox::question(&dlg, "Удалить модуль", "Удалить «" + Q(m->name) + "» из библиотеки? Файл будет удалён из папки.") != QMessageBox::Yes)
+            return;
+        QFile::remove(m->path);
+        reload();
+        show();
+    });
+    connect(bRen, &QPushButton::clicked, &dlg, [&] {
+        const ModuleInfo* m = current();
+        if (!m) return;
+        bool ok = false;
+        const QString n = QInputDialog::getText(&dlg, "Переименовать", "Название:", QLineEdit::Normal, Q(m->name), &ok).trimmed();
+        if (!ok || n.isEmpty()) return;
+        QStringList gl{"Нижние", "Навесные", "Пеналы", "Изделия"};
+        for (const auto& x : mods) if (!gl.contains(Q(x.group))) gl << Q(x.group);
+        const QString g = QInputDialog::getItem(&dlg, "Группа", "Группа:", gl, std::max(0, int(gl.indexOf(Q(m->group)))), true, &ok).trimmed();
+        if (!ok || g.isEmpty()) return;
+        AssemblyTemplate t;
+        ModuleInfo mi;
+        Diagnostics d;
+        if (!loadModule(m->path, t, &mi, d)) return;
+        Assembly a = t.data.assemblies.front();
+        a.name = n.toStdString();
+        const QString path = moduleFileName(dir, g.toStdString(), n.toStdString());
+        if (path != m->path && QFileInfo::exists(path)) { QMessageBox::warning(&dlg, "Модуль", "Модуль с таким названием в этой группе уже есть"); return; }
+        // правила и материалы модуля сохраняются из его же мини-проекта
+        if (saveTemplateFile(path, moduleToJson(t.data, a, n.toStdString(), g.toStdString(), mi.description, mi.preview, mi.standard)) &&
+            path != m->path)
+            QFile::remove(m->path);
+        reload();
+    });
+    connect(bDir, &QPushButton::clicked, &dlg, [dir] { QDesktopServices::openUrl(QUrl::fromLocalFile(dir)); });
+    connect(bClose, &QPushButton::clicked, &dlg, &QDialog::reject);
+    reload();
+    show();
+    dlg.exec();
 }
 
 }  // namespace f3d

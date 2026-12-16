@@ -10,6 +10,8 @@
 #include <Prs3d_PointAspect.hxx>
 #include <Prs3d_DimensionAspect.hxx>
 #include <PrsDim_LengthDimension.hxx>
+#include <SelectMgr_EntityOwner.hxx>
+#include <Graphic3d_ClipPlane.hxx>
 #include <TopoDS.hxx>
 #include <BRepAdaptor_Curve.hxx>
 #include <Aspect_DisplayConnection.hxx>
@@ -40,6 +42,7 @@
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QKeyEvent>
+#include <set>
 #include <QMouseEvent>
 #include <QWheelEvent>
 #include <cmath>
@@ -262,8 +265,10 @@ void OcctView::setPartShapes(const Project& prj, const std::vector<PartShape>& s
         shapes_.insert(id, s);
         partAssembly_.insert(id, QString::fromStdString(ps.assemblyId));
         partNames_.insert(id, QString::fromStdString(ps.name));
+        partRoles_.insert(id, int(ps.role));
         applyStyle(s);
         ctx_->Display(s, s->DisplayMode(), 0, false);
+        applySelectable(id, s);
     }
     updateGround();
     updateGrid();
@@ -287,6 +292,7 @@ void OcctView::updatePartShapes(const Project& prj, const std::vector<PartShape>
     for (const auto& ps : changed) {
         const QString q = QString::fromStdString(ps.partId);
         partNames_.insert(q, QString::fromStdString(ps.name));
+        partRoles_.insert(q, int(ps.role));
         if (auto it = shapes_.find(q); it != shapes_.end()) {
             ctx_->ResetLocation(it.value());  // снять предпросмотр перетаскивания
             it.value()->SetShape(ps.shape);
@@ -300,6 +306,7 @@ void OcctView::updatePartShapes(const Project& prj, const std::vector<PartShape>
             partNames_.insert(q, QString::fromStdString(ps.name));
             applyStyle(s);
             ctx_->Display(s, s->DisplayMode(), 0, false);
+            applySelectable(q, s);
         }
     }
     updateGround();
@@ -597,6 +604,7 @@ void OcctView::applyStyle(const Handle(AIS_Shape)& s) {
     }
     const bool glass = m.kind == MaterialKind::Glass;
     s->SetTransparency(st == DisplayStyle::XRay ? 0.65 : (glass ? 0.7 : 0.0));
+    if (outerXray_ && !render && st != DisplayStyle::XRay && isOuter(id)) s->SetTransparency(0.82);
     if (roomOf_.contains(id)) {
         // стены помещения: в работе полупрозрачные (видно мебель), в рендере сплошные; пол без рёбер
         const bool fl = floorKeys_.contains(id);
@@ -604,6 +612,88 @@ void OcctView::applyStyle(const Handle(AIS_Shape)& s) {
         if (!fl && !render && wallsXray_ && st != DisplayStyle::Wireframe) s->SetTransparency(0.6);
         if (!render && st != DisplayStyle::HiddenLines) s->SetColor(hexColor(m.color));
     }
+}
+
+bool OcctView::isOuter(const QString& id) const {
+    auto it = partRoles_.find(id);
+    if (it == partRoles_.end()) return false;
+    switch (PartRole(it.value())) {
+        case PartRole::Side: case PartRole::Top: case PartRole::Bottom: case PartRole::Back: case PartRole::Door:
+        case PartRole::DrawerFront: case PartRole::Plinth: case PartRole::Filler: case PartRole::Countertop:
+        case PartRole::WallPanel: case PartRole::Glass: case PartRole::Appliance:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void OcctView::applySelectable(const QString& id, const Handle(AIS_Shape)& s) {
+    if (s.IsNull() || !ctx_->IsDisplayed(s)) return;
+    if (outerXray_ && isOuter(id)) ctx_->Deactivate(s);
+    else ctx_->Activate(s, 0);
+}
+
+void OcctView::setOuterXray(bool on) {
+    outerXray_ = on;
+    if (!initialized_) return;
+    for (auto it = shapes_.cbegin(); it != shapes_.cend(); ++it) {
+        if (!partAssembly_.contains(it.key())) continue;
+        applyStyle(it.value());
+        ctx_->Redisplay(it.value(), false);
+        applySelectable(it.key(), it.value());
+    }
+    view_->Invalidate();
+    update();
+}
+
+bool OcctView::sceneRange(int axis, double& lo, double& hi) const {
+    Bnd_Box b;
+    for (auto it = shapes_.cbegin(); it != shapes_.cend(); ++it)
+        if (partAssembly_.contains(it.key()) && ctx_->IsDisplayed(it.value()))
+            BRepBndLib::Add(it.value()->Shape(), b, false);
+    if (b.IsVoid()) return false;
+    double x0, y0, z0, x1, y1, z1;
+    b.Get(x0, y0, z0, x1, y1, z1);
+    lo = axis == 0 ? x0 : axis == 1 ? y0 : z0;
+    hi = axis == 0 ? x1 : axis == 1 ? y1 : z1;
+    return true;
+}
+
+void OcctView::setSection(bool on, int axis, double pos, bool flip) {
+    if (!initialized_) return;
+    if (clip_.IsNull()) {
+        clip_ = new Graphic3d_ClipPlane();
+        clip_->SetCapping(true);
+        clip_->SetCappingColor(Quantity_Color(0.86, 0.30, 0.22, Quantity_TOC_sRGB));   // срез — красноватый, как штриховка
+        clip_->SetUseObjectMaterial(false);
+        view_->AddClipPlane(clip_);
+    }
+    // плоскость отсекает полупространство, куда смотрит нормаль: оставляем сторону против нормали
+    gp_Dir n = axis == 0 ? gp::DX() : axis == 1 ? gp::DY() : gp::DZ();
+    if (flip) n.Reverse();
+    gp_Pnt p(axis == 0 ? pos : 0, axis == 1 ? pos : 0, axis == 2 ? pos : 0);
+    gp_Pln pl(p, n);
+    clip_->SetEquation(pl);
+    clip_->SetOn(on);
+    view_->Invalidate();
+    update();
+}
+
+QStringList OcctView::detectedOwners(const Graphic3d_Vec2i& pos) {
+    QStringList out;
+    ctx_->MoveTo(pos.x(), pos.y(), view_, false);
+    const Handle(StdSelect_ViewerSelector3d)& sel = ctx_->MainSelector();
+    for (int i = 1; i <= sel->NbPicked(); ++i) {
+        const Handle(SelectMgr_EntityOwner)& own = sel->Picked(i);
+        if (own.IsNull()) continue;
+        Handle(AIS_InteractiveObject) obj = Handle(AIS_InteractiveObject)::DownCast(own->Selectable());
+        if (obj.IsNull() || obj == ground_) continue;
+        if (Handle(TCollection_HAsciiString) o = Handle(TCollection_HAsciiString)::DownCast(obj->GetOwner()); !o.IsNull()) {
+            const QString q = QString::fromUtf8(o->ToCString());
+            if (!out.contains(q)) out << q;
+        }
+    }
+    return out;
 }
 
 void OcctView::setDisplayStyle(DisplayStyle st) {
@@ -1445,15 +1535,96 @@ void OcctView::mouseReleaseEvent(QMouseEvent* e) {
         if (dragging_) {
             finishDrag(dragDx_, dragDy_);
         } else {
-            // обычный щелчок: изделие целиком, а внутри «вошедшего» изделия — деталь (Shift/Ctrl — добавить/убрать)
-            clickSelect(detectedOwner(pixelPos(this, e->position())), pressShift_);
+            // обычный щелчок: изделие целиком, а внутри «вошедшего» изделия — деталь (Shift/Ctrl — добавить/убрать).
+            // Повторный щелчок в ту же точку — следующая деталь под курсором (сквозь передние)
+            const Graphic3d_Vec2i pp = pixelPos(this, e->position());
+            const QPoint qp(pp.x(), pp.y());
+            QString owner = detectedOwner(pp);
+            if (!pressShift_ && (qp - lastClickPos_).manhattanLength() <= 4) {
+                const QStringList under = detectedOwners(pp);
+                const QStringList sel = selectedOwners();
+                const bool partLevel = !enteredAsm_.isEmpty();
+                auto key = [&](const QString& o) { return partLevel && partAssembly_.contains(o) ? o : topOf(o); };
+                int cur = -1;
+                for (int i = 0; i < under.size() && cur < 0; ++i) if (sel.contains(under[i])) cur = i;
+                if (cur >= 0) {
+                    for (int k = 1; k <= under.size(); ++k) {
+                        const QString& c = under[(cur + k) % under.size()];
+                        if (key(c) != key(under[cur])) { owner = c; break; }
+                    }
+                    const QString nm = partNames_.value(owner, names_.value(topOf(owner)));
+                    if (!nm.isEmpty()) emit dragInfo(QString("Под курсором %1 · выбрано: %2 · ещё щелчок — следующая").arg(under.size()).arg(nm));
+                }
+            }
+            lastClickPos_ = qp;
+            clickSelect(owner, pressShift_);
         }
         return;
     }
     if (UpdateMouseButtons(pixelPos(this, e->position()), qtButtons(e->buttons()), qtMods(e->modifiers()), false)) update();
 }
 
+bool OcctView::focusNextPrevChild(bool next) {
+    if (!partDrag_ && !distPart_.isEmpty() && !autoInfo_.empty()) return false;   // Tab обрабатывается в keyPressEvent
+    return QWidget::focusNextPrevChild(next);
+}
+
+void OcctView::announceActiveDim() {
+    if (activeDim_ < 0 || activeDim_ >= int(autoInfo_.size())) { emit dragInfo(QString()); return; }
+    const AutoDimInfo& d = autoInfo_[size_t(activeDim_)];
+    static const char* side[3][2] = {{"слева", "справа"}, {"спереди", "сзади"}, {"снизу", "сверху"}};
+    const QString cur = std::fabs(d.gap - std::round(d.gap)) > 0.05 ? QString::number(d.gap, 'f', 1) : QString::number(d.gap, 'f', 0);
+    emit dragInfo(QString("«%1»: расстояние %2 — %3 мм%4  ·  число + Enter — поставить, Tab — другой размер, Esc — отмена")
+                      .arg(partNames_.value(distPart_), side[d.axis][d.side > 0 ? 1 : 0], cur,
+                           typed_.isEmpty() ? QString() : QString("  →  %1 мм").arg(typed_)));
+}
+
 void OcctView::keyPressEvent(QKeyEvent* e) {
+    // Размер до соседа с клавиатуры (как в Базисе): Tab — выбрать размерную линию, ввести число, Enter
+    if (!partDrag_ && !zoneMode_ && !distPart_.isEmpty() && !autoInfo_.empty() && selectedOwners().contains(distPart_)) {
+        const int n = int(autoInfo_.size());
+        if (e->key() == Qt::Key_Tab || e->key() == Qt::Key_Backtab) {
+            activeDim_ = activeDim_ < 0 ? 0 : (activeDim_ + (e->key() == Qt::Key_Tab ? 1 : n - 1)) % n;
+            typed_.clear();
+            showPartDistances(distPart_, gp_Vec());
+            announceActiveDim();
+            return;
+        }
+        if (activeDim_ >= 0 && activeDim_ < n) {
+            const QString t = e->text();
+            if (e->key() == Qt::Key_Escape) {
+                activeDim_ = -1;
+                typed_.clear();
+                showPartDistances(distPart_, gp_Vec());
+                emit dragInfo(QString());
+                return;
+            }
+            if (!t.isEmpty() && (t[0].isDigit() || t == "," || t == ".")) { typed_ += (t == "," ? QString(".") : t); announceActiveDim(); return; }
+            if (e->key() == Qt::Key_Backspace) { typed_.chop(1); announceActiveDim(); return; }
+            if ((e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) && !typed_.isEmpty()) {
+                bool ok = false;
+                const double v = typed_.toDouble(&ok);
+                typed_.clear();
+                if (!ok || v < 0) { announceActiveDim(); return; }
+                const AutoDimInfo d = autoInfo_[size_t(activeDim_)];
+                // сосед справа (side > 0): зазор = сосед.lo − деталь.hi → сдвиг на (зазор − v); слева — наоборот
+                gp_Vec w(0, 0, 0);
+                w.SetCoord(d.axis + 1, d.side > 0 ? d.gap - v : v - d.gap);
+                emit dragInfo(QString());
+                if (w.Magnitude() > 0.01) {
+                    const gp_Vec a = toAssembly(partAssembly_.value(distPart_), w);
+                    emit partMoveFinished(distPart_, a.X(), a.Y(), a.Z());
+                }
+                return;
+            }
+        }
+    }
+    // H — скрыть выбранное, Shift+H — изолировать (в режиме «Ниши» H — полка, см. ниже)
+    if (!zoneMode_ && e->key() == Qt::Key_H && !(e->modifiers() & (Qt::ControlModifier | Qt::AltModifier)) && !partDrag_ && typed_.isEmpty()) {
+        if (e->modifiers() & Qt::ShiftModifier) emit isolateRequested();
+        else emit hideRequested();
+        return;
+    }
     // «Ниши»: V — стойка, H — полка в точке курсора (панель встаёт в нишу и упирается в её границы)
     if (zoneMode_ && (e->key() == Qt::Key_V || e->key() == Qt::Key_H) && hoverZone_ >= 0 && hoverZone_ < int(zones_.size())) {
         const ZoneView& z = zones_[size_t(hoverZone_)];
@@ -1821,6 +1992,16 @@ QString OcctView::detectedOwner(const Graphic3d_Vec2i& pos) {
     return o.IsNull() ? QString() : QString::fromUtf8(o->ToCString());
 }
 
+std::vector<Id> OcctView::pickedItems() const {
+    std::vector<Id> out;
+    std::set<QString> seen;
+    for (const QString& o : selectedOwners()) {
+        const QString id = enteredAsm_.isEmpty() ? topOf(o) : o;
+        if (seen.insert(id).second) out.push_back(id.toStdString());
+    }
+    return out;
+}
+
 QStringList OcctView::selectedOwners() const {
     QStringList out;
     for (ctx_->InitSelected(); ctx_->MoreSelected(); ctx_->NextSelected())
@@ -2164,6 +2345,20 @@ gp_Vec OcctView::toAssembly(const QString& asmId, const gp_Vec& w) const {
     return v;
 }
 
+// Какую координату задаёт линия по оси axis (линия параллельна оси своей плоскости): вертикаль на виде спереди
+// (плоскость XZ, вдоль Z) — X = const, горизонталь там же — Z = const и т. д. Наклонные линии координату не задают.
+bool OcctView::guideAxisValue(const GuideLine& g, int axis, double& val) {
+    const double dir[3] = {g.dx, g.dy, g.dz}, pt[3] = {g.px, g.py, g.pz};
+    int along = -1;
+    for (int i = 0; i < 3; ++i) if (std::fabs(std::fabs(dir[i]) - 1) < 1e-9) along = i;
+    if (along < 0 || along == axis) return false;
+    // ось, перпендикулярная плоскости линии, линией не задаётся (линия «на любой глубине»)
+    const int normal = g.plane == GuidePlane::XY ? 2 : g.plane == GuidePlane::XZ ? 1 : 0;
+    if (axis == normal) return false;
+    val = pt[axis];
+    return true;
+}
+
 void OcctView::collectPartBoxes(const QString& partId) {
     partBox_ = worldBox(partId);
     partOthers_.clear();
@@ -2241,8 +2436,19 @@ void OcctView::updatePartDrag(const Graphic3d_Vec2i& pos, Qt::KeyboardModifiers 
             for (double cand : {o.lo[k] - partBox_.hi[k], o.hi[k] - partBox_.lo[k], o.lo[k] - partBox_.lo[k], o.hi[k] - partBox_.hi[k]})
                 if (std::fabs(cand - d[k]) < best) { best = std::fabs(cand - d[k]); bestD = cand; bestName = partNames_.value(partOtherIds_[int(i)]); }
         }
+        // вспомогательные линии: грань или центр детали встаёт на линию (линия задаёт координату по этой оси)
+        if (guidesVisible_) {
+            for (const auto& g : guideData_) {
+                double val = 0;
+                if (!guideAxisValue(g, k, val)) continue;
+                const double c = (partBox_.lo[k] + partBox_.hi[k]) / 2;
+                for (double cand : {val - partBox_.lo[k], val - partBox_.hi[k], val - c})
+                    if (std::fabs(cand - d[k]) < best) { best = std::fabs(cand - d[k]); bestD = cand; bestName = "\x01"; }
+            }
+        }
         if (bestD != d[k] || best < tol) {
-            if (!bestName.isEmpty()) how << QString("%1: к «%2»").arg(an[k], bestName);
+            if (bestName == "\x01") how << QString("%1: к вспомогательной линии").arg(an[k]);
+            else if (!bestName.isEmpty()) how << QString("%1: к «%2»").arg(an[k], bestName);
             d[k] = bestD;
         }
     }
@@ -2289,6 +2495,7 @@ void OcctView::cancelPartDrag() {
 void OcctView::clearAutoDims() {
     for (auto& d : autoDims_) ctx_->Remove(d, false);
     autoDims_.clear();
+    autoInfo_.clear();
 }
 
 Handle(AIS_InteractiveObject) OcctView::makeDim(const gp_Pnt& a, const gp_Pnt& b, const Quantity_Color& col, const QString& owner) {
@@ -2308,7 +2515,11 @@ Handle(AIS_InteractiveObject) OcctView::makeDim(const gp_Pnt& a, const gp_Pnt& b
     asp->SetCommonColor(col);
     asp->TextAspect()->SetHeight(15);
     asp->ArrowAspect()->SetLength(std::max(2.0, view_->Convert(9)));
-    asp->SetValueStringFormat("%.0f");
+    // целые — без дробной части, иначе один знак (2,5 мм); короткий размер — текст и стрелки снаружи
+    const double len = a.Distance(b);
+    asp->SetValueStringFormat(std::fabs(len - std::round(len)) > 0.05 ? "%.1f" : "%.0f");
+    asp->SetTextHorizontalPosition(Prs3d_DTHP_Fit);
+    asp->SetArrowOrientation(Prs3d_DAO_Fit);
     asp->SetExtensionSize(0);
     dim->SetDimensionAspect(asp);
     dim->SetFlyout(0);
@@ -2320,6 +2531,8 @@ Handle(AIS_InteractiveObject) OcctView::makeDim(const gp_Pnt& a, const gp_Pnt& b
 // Расстояния от детали до ближайших соседей своего изделия — в плоскости текущего вида
 void OcctView::showPartDistances(const QString& partId, const gp_Vec& off) {
     clearAutoDims();
+    if (partId != distPart_) { activeDim_ = -1; typed_.clear(); }
+    distPart_ = partId;
     if (partId.isEmpty() || !shapes_.contains(partId)) return;
     if (!partDrag_) collectPartBoxes(partId);
     Box3 mv = partBox_;
@@ -2343,7 +2556,7 @@ void OcctView::showPartDistances(const QString& partId, const gp_Vec& off) {
                 const double gap = s > 0 ? o.lo[k] - mv.hi[k] : mv.lo[k] - o.hi[k];
                 if (gap > -0.5 && gap < bestGap) { bestGap = gap; best = int(i); }
             }
-            if (best < 0 || bestGap < 0.5) continue;
+            if (best < 0 || bestGap < 1.0) continue;   // меньше 1 мм — вплотную, размер не нужен
             const Box3& o = partOthers_[size_t(best)];
             double q[3];
             for (int j = 0; j < 3; ++j)
@@ -2351,10 +2564,12 @@ void OcctView::showPartDistances(const QString& partId, const gp_Vec& off) {
             gp_Pnt a(q[0], q[1], q[2]), b = a;
             a.SetCoord(k + 1, s > 0 ? mv.hi[k] : mv.lo[k]);
             b.SetCoord(k + 1, s > 0 ? o.lo[k] : o.hi[k]);
-            Handle(AIS_InteractiveObject) d = makeDim(a, b, col, QString());
+            const bool active = !partDrag_ && int(autoInfo_.size()) == activeDim_;
+            Handle(AIS_InteractiveObject) d = makeDim(a, b, active ? Quantity_Color(1.0, 0.55, 0.1, Quantity_TOC_sRGB) : col, QString());
             if (d.IsNull()) continue;
             ctx_->Display(d, 0, -1, false);  // не выбирается
             autoDims_.push_back(d);
+            autoInfo_.push_back({k, s, bestGap});
         }
     }
     view_->Invalidate();

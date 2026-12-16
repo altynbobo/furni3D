@@ -158,7 +158,9 @@ std::vector<HardwareDef> defaultHardwareCatalog() {
         {{"type", 0}, {"sideGap", 13}}, "250,300,350,400,450,500,550,600,650");
     add("generic.runner.roller", HwCategory::Runner, "Типовая", "", "Направляющие роликовые (пара)",
         {{"type", 3}, {"sideGap", 13}, {"fullExtension", 0}, {"maxLoad", 20}}, "250,300,350,400,450,500,550,600");
-    add("generic.lift.gas", HwCategory::Lift, "Типовая", "", "Газлифт 80 Н", {{"force", 80}});
+    for (int f : {50, 80, 100, 120, 150})
+        add(f == 80 ? "generic.lift.gas" : "generic.lift.gas." + std::to_string(f), HwCategory::Lift, "Типовая", "",
+            "Газлифт " + std::to_string(f) + " Н", {{"force", f}, {"minHeight", 200}, {"maxHeight", 600}});
     for (int c : {96, 128, 160, 192, 256, 320})
         add("generic.handle." + std::to_string(c), HwCategory::Handle, "Типовая", "",
             "Ручка-скоба " + std::to_string(c) + " мм", {{"centers", c}, {"length", c + 12}});

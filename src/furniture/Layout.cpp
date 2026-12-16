@@ -127,13 +127,34 @@ void pruneFronts(Assembly& a) {
     const std::set<Id> have(ids.begin(), ids.end());
     for (auto& f : a.fronts)
         f.zones.erase(std::remove_if(f.zones.begin(), f.zones.end(), [&](const Id& z) { return !have.count(z); }), f.zones.end());
+    // фасад ящика живёт, пока в нише ящик
+    for (auto& f : a.fronts)
+        if (f.kind == FrontKind::Drawer && !f.zones.empty()) {
+            const Zone* z = a.root.find(f.zones.front());
+            if (!z || !z->leaf() || z->fill != ZoneFill::Drawer) f.zones.clear();
+        }
     a.fronts.erase(std::remove_if(a.fronts.begin(), a.fronts.end(), [](const Front& f) { return f.zones.empty(); }), a.fronts.end());
 }
 
 const Front* frontOf(const Assembly& a, const Id& zid) {
     for (const auto& f : a.fronts)
-        if (std::find(f.zones.begin(), f.zones.end(), zid) != f.zones.end()) return &f;
+        if (f.kind != FrontKind::Drawer && std::find(f.zones.begin(), f.zones.end(), zid) != f.zones.end()) return &f;
     return nullptr;
+}
+
+const Front* drawerFrontOf(const Assembly& a, const Id& zid) {
+    for (const auto& f : a.fronts)
+        if (f.kind == FrontKind::Drawer && !f.zones.empty() && f.zones.front() == zid) return &f;
+    return nullptr;
+}
+
+bool coveredByDoor(const Assembly& a, const Id& zid) {
+    for (const auto& f : a.fronts) {
+        if (f.kind == FrontKind::Drawer) continue;
+        for (const auto& z : f.zones)
+            if (const Zone* fz = a.root.find(z); fz && fz->find(zid)) return true;
+    }
+    return false;
 }
 
 std::vector<double> resolveSizes(const std::vector<ZoneSize>& sizes, double avail, std::string* why) {

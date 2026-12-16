@@ -46,7 +46,8 @@ struct ZoneView {
 struct FrontAnim {
     QString partId;
     bool rotate = true;
-    gp_Pnt axisPt;           // для двери: точка оси петель (ось — вертикаль)
+    gp_Pnt axisPt;           // для двери: точка оси петель
+    gp_Dir axisDir{0, 0, 1}; // ось петель: вертикаль у двери, горизонталь у откидного
     double angleDeg = 0;     // для двери: угол открывания со знаком
     gp_Vec slide;            // для ящика: вектор выдвижения
 };

@@ -2169,6 +2169,18 @@ void MainWindow::updateFrontAnims() {
             if (p.roleKey.rfind("dside.L.", 0) == 0) runner[p.roleKey.substr(8)] = p.length;
         for (const auto& p : g.parts) {
             const auto e = p.extent();
+            bool flap = false;
+            for (const auto& fr : a->fronts) flap |= fr.id == p.frontId && fr.kind == FrontKind::Flap;
+            if (p.role == PartRole::Door && flap) {   // откидной: ось — верхняя кромка, поднимается вверх
+                FrontAnim f;
+                f.partId = QString::fromStdString(p.id);
+                f.rotate = true;
+                f.axisPt = toWorld(p.x0, p.y0, p.z0 + e[2]);
+                f.axisDir = gp_Dir(c, s, 0);
+                f.angleDeg = -100;
+                out.push_back(f);
+                continue;
+            }
             if (p.role == PartRole::Door) {
                 // петли — где чашки; без чашек — по названию («правая» — справа)
                 int left = 0, right = 0;
@@ -2181,6 +2193,13 @@ void MainWindow::updateFrontAnims() {
                 f.axisPt = toWorld(hingeLeft ? p.x0 : p.x0 + e[0], p.y0, p.z0);
                 f.angleDeg = hingeLeft ? -100 : 100;
                 out.push_back(f);
+                // стекло рамочной двери поворачивается вместе с ней
+                for (const auto& q : g.parts)
+                    if (q.role == PartRole::Glass && q.roleKey == "glass." + p.roleKey) {
+                        FrontAnim gf = f;
+                        gf.partId = QString::fromStdString(q.id);
+                        out.push_back(gf);
+                    }
                 continue;
             }
             if (p.role != PartRole::DrawerFront && p.role != PartRole::DrawerSide && p.role != PartRole::DrawerBack &&
@@ -2230,7 +2249,7 @@ void MainWindow::updateZoneViews() {
             out.push_back(v);
         }
         for (const auto& p : g.parts)
-            if (p.role == PartRole::Door || p.role == PartRole::DrawerFront) ghost.insert(QString::fromStdString(p.id));
+            if (p.role == PartRole::Door || p.role == PartRole::DrawerFront || p.role == PartRole::Glass) ghost.insert(QString::fromStdString(p.id));
     }
     view_->setZones(out, ghost);
 }

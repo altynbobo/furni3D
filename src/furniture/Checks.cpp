@@ -112,7 +112,7 @@ static void checkOperations(const Project& prj, const Part& p, Diagnostics& d) {
     for (size_t i = 0; i < p.ops.size(); ++i) {
         const Operation& op = p.ops[i];
         if (op.type != OpType::Hole) {
-            if (op.depth >= T - minRem)
+            if (!op.through && op.depth >= T - minRem)   // сквозной вырез (окно под стекло) — не паз
                 d.add(Severity::Error, "ops.grooveDepth", p.name + ": паз глубиной " + mm(op.depth) + " мм в детали толщиной " + mm(T) + " мм", p.id);
             continue;
         }
@@ -349,6 +349,34 @@ Diagnostics runChecks(const Project& prj, const std::vector<GeneratedAssembly>& 
                     if (w.intersects(e.worldBox, 0.5))
                         d.add(Severity::Warning, "open.collision",
                               "«" + p.name + "» («" + a->name + "») при открывании задевает объект «" + e.name + "»", p.id, e.id);
+            }
+            // дверь у стены или соседнего изделия со стороны петель откроется меньше чем на 90°:
+            // при открывании полотно уходит за край корпуса на свою толщину плюс ручку
+            for (const auto& p : g.parts) {
+                if (p.role != PartRole::Door) continue;
+                int l = 0, r = 0, cups = 0;
+                for (const auto& o : p.ops)
+                    if (o.purpose == "чашка петли") { ++cups; (o.p1 < p.length / 2 ? l : r)++; }
+                if (!cups) continue;
+                bool top = false;
+                for (const auto& o : p.ops) top |= o.purpose == "чашка петли" && o.p2 > p.width * 0.8 && o.p1 > 60 && o.p1 < p.length - 60;
+                if (top) continue;   // откидной
+                const bool left = l >= r;
+                const Box3 b = partBox(p);
+                const double reach = p.thickness + 35;
+                Box3 zone;
+                zone.lo = {left ? b.lo[0] - reach : b.hi[0], b.lo[1] - reach, b.lo[2]};
+                zone.hi = {left ? b.lo[0] : b.hi[0] + reach, b.lo[1], b.hi[2]};
+                const Box3 w = toWorld(a->placement, zone);
+                for (const auto& [other, ob] : asmBoxes)
+                    if (other->id != a->id && w.intersects(ob, 0.5))
+                        d.add(Severity::Warning, "open.hinge",
+                              "«" + p.name + "» («" + a->name + "») откроется меньше чем на 90°: со стороны петель мешает «" + other->name + "»",
+                              p.id, other->id);
+                for (const auto& e : external)
+                    if (w.intersects(e.worldBox, 0.5))
+                        d.add(Severity::Warning, "open.hinge",
+                              "«" + p.name + "» («" + a->name + "») откроется меньше чем на 90°: со стороны петель мешает «" + e.name + "»", p.id, e.id);
             }
         }
     }

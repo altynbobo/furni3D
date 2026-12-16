@@ -27,8 +27,12 @@ bool setDivider(Zone& root, const Id& zid, int k, const Divider& d);
 std::vector<Id> zoneIds(const Zone& z);
 // Убрать из фасадов ссылки на несуществующие ниши; пустые фасады удалить
 void pruneFronts(Assembly& a);
-// Фасад, которому принадлежит ниша (или nullptr)
+// Дверь/откидной фасад на нише (фасады ящиков не считаются) или nullptr
 const Front* frontOf(const Assembly& a, const Id& zid);
+// Фасад ящика ниши (запись со свойствами) или nullptr — тогда фасад ящика по умолчанию
+const Front* drawerFrontOf(const Assembly& a, const Id& zid);
+// Двери/откидные, закрывающие нишу (сама ниша или её предок в фасаде) — для внутренних ящиков
+bool coveredByDoor(const Assembly& a, const Id& zid);
 
 // Размеры участков: доступная длина в свету → длины участков (мм). Ошибка — в why.
 std::vector<double> resolveSizes(const std::vector<ZoneSize>& sizes, double avail, std::string* why = nullptr);

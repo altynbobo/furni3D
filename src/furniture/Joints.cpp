@@ -32,7 +32,7 @@ std::string mm(double v) {
 bool joinable(const Part& p) {
     if (p.custom) return true;
     switch (p.role) {
-        case PartRole::Back: case PartRole::Door: case PartRole::DrawerFront: case PartRole::DrawerBottom: case PartRole::Shelf: return false;
+        case PartRole::Back: case PartRole::Door: case PartRole::DrawerFront: case PartRole::Glass: case PartRole::DrawerBottom: case PartRole::Shelf: return false;
         default: return true;
     }
 }

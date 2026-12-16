@@ -103,6 +103,17 @@ struct Ctx {
         }
         g.hardware.push_back(h);
     }
+    void hwDef(HardwareKind k, const std::string& key, const HardwareDef* d, const std::string& name, const std::string& art,
+               const Id& host, int qty, double len = 0) {
+        HardwareItem h;
+        h.id = derivedId(a.id, "hw." + key);
+        h.kind = k; h.name = name; h.article = art; h.hostPartId = host; h.quantity = qty; h.length = len;
+        if (d) {
+            h.defId = d->id; h.price = d->price; h.article = d->article;
+            h.name = d->name + (len > 0 ? " " + std::to_string(int(std::lround(len))) + " мм" : "");
+        }
+        g.hardware.push_back(h);
+    }
 };
 
 }  // namespace
@@ -171,13 +182,102 @@ struct Builder {
         return false;
     }
 
+    // наложение фасада на стенку: метод → накладной на корпус и полунакладной на стойку (или вкладной)
+    FrontLook::Overlay overlayAt(const Bound& b, const FrontLook& L) const {
+        if (L.overlay != FrontLook::Overlay::Method) return L.overlay;
+        if (M.fronts == ConstructionMethod::Fronts::Inset) return FrontLook::Overlay::Inset;
+        return b.kind == Bound::Carcass ? FrontLook::Overlay::Full : FrontLook::Overlay::Half;
+    }
+    bool insetFront(const FrontLook& L) const {
+        return L.overlay == FrontLook::Overlay::Inset ||
+               (L.overlay == FrontLook::Overlay::Method && M.fronts == ConstructionMethod::Fronts::Inset);
+    }
     // край фасада по границе ниши: side = −1 (левый/нижний край фасада), +1 (правый/верхний)
-    double facadeEdge(const Bound& b, int side) const {
-        const double gap = M.doorGap, eg = M.edgeGap;
+    double facadeEdge(const Bound& b, int side, const FrontLook& L) const {
+        const double gap = L.gap >= 0 ? L.gap : M.doorGap, eg = L.edgeGap >= 0 ? L.edgeGap : M.edgeGap;
         if (b.kind == Bound::Virtual) return b.center - side * gap / 2;
-        if (M.fronts == ConstructionMethod::Fronts::Inset)
-            return b.face - side * M.insetReveal;
-        return b.kind == Bound::Carcass ? b.outer - side * eg : b.center - side * gap / 2;
+        switch (overlayAt(b, L)) {
+            case FrontLook::Overlay::Inset: return b.face - side * M.insetReveal;
+            case FrontLook::Overlay::Half: return b.center - side * gap / 2;
+            default: return (2 * b.center - b.face) - side * eg;   // накладной: до дальней грани стенки
+        }
+    }
+    // материал и толщина фасада по виду
+    void frontMaterial(const FrontLook& L, Id& mat, double& th) const {
+        mat = L.materialId;
+        if (mat.empty() && L.style == FrontLook::Style::Glass)
+            for (const auto& m : prj.materials) if (m.kind == MaterialKind::Glass) { mat = m.id; break; }
+        if (mat.empty()) if (auto it = a.materialSlots.find("facade"); it != a.materialSlots.end()) mat = it->second;
+        const Material* m = prj.material(mat);
+        th = m ? m->thickness : tf;
+    }
+    Part& facadePart(const std::string& key, PartRole role, const std::string& name, const FrontLook& L, double x0, double z0,
+                     double len, double wid, bool inner, const Id& frontId, const Id& zoneId) {
+        Id mat;
+        double th;
+        frontMaterial(L, mat, th);
+        const double y = inner ? yFront + 2 : insetFront(L) ? yFront : yFront - th;
+        Part& p = c.addPart(key, role, name, "facade", PanelOrient::Frontal, x0, y, z0, len, wid);
+        p.materialId = mat;
+        p.thickness = th;
+        p.edges = L.style == FrontLook::Style::Glass ? std::array<Id, 4>{} : std::array<Id, 4>{eFacade, eFacade, eFacade, eFacade};
+        p.frontId = frontId;
+        p.zoneId = zoneId;
+        style(p, L, key);
+        return p;
+    }
+    // вид фасада: фрезеровка, окно под стекло и само стекло
+    void style(Part& p, const FrontLook& L, const std::string& key) {
+        const double f = L.frame;
+        if (L.style == FrontLook::Style::Milled || L.style == FrontLook::Style::FrameGlass) {
+            if (2 * f + 60 > std::min(p.length, p.width)) {
+                g.diag.add(Severity::Warning, "front.frame", "«" + a.name + "», «" + p.name + "»: фасад мал для рамки " + mm(f) +
+                                                                 " мм — вид «" + frontStyleName(L.style) + "» не применён", a.id);
+                return;
+            }
+        }
+        auto groove = [&](const char* k, PartFace face, bool alongU, double off, double w, double dep, double st, double en, const char* purpose) {
+            Operation op;
+            op.id = derivedId(p.id, k);
+            op.type = OpType::Groove; op.face = face; op.alongU = alongU;
+            op.offset = off; op.width = w; op.depth = dep; op.start = st; op.end = en;
+            op.purpose = purpose;
+            p.ops.push_back(op);
+        };
+        if (L.style == FrontLook::Style::Milled) {
+            const double w = 6, d = 3;
+            groove("mill.b", PartFace::A, true, f, w, d, f, p.length - f, "фрезеровка");
+            groove("mill.t", PartFace::A, true, p.width - f, w, d, f, p.length - f, "фрезеровка");
+            groove("mill.l", PartFace::A, false, f, w, d, f, p.width - f, "фрезеровка");
+            groove("mill.r", PartFace::A, false, p.length - f, w, d, f, p.width - f, "фрезеровка");
+        } else if (L.style == FrontLook::Style::FrameGlass) {
+            const double rb = 8, rd = std::min(6.0, p.thickness - 6);
+            groove("window", PartFace::A, true, p.width / 2, p.width - 2 * f, p.thickness, f, p.length - f, "окно под стекло");
+            p.ops.back().through = true;
+            groove("rebate", PartFace::B, true, p.width / 2, p.width - 2 * f + 2 * rb, rd, f - rb, p.length - f + rb, "четверть под стекло");
+            Id gid = L.glassId;
+            if (gid.empty()) for (const auto& m : prj.materials) if (m.kind == MaterialKind::Glass) { gid = m.id; break; }
+            const Material* gm = prj.material(gid);
+            if (!gm) {
+                g.diag.add(Severity::Warning, "front.glass", "«" + a.name + "»: в библиотеке нет стекла — стекло фасада не добавлено", a.id);
+                return;
+            }
+            const double gl = p.length - 2 * f + 2 * rb - 2, gw = p.width - 2 * f + 2 * rb - 2;
+            Part gp;
+            gp.id = derivedId(a.id, "glass." + key);
+            gp.roleKey = "glass." + key;
+            gp.role = PartRole::Glass;
+            gp.name = "Стекло (" + p.name + ")";
+            gp.assemblyId = a.id;
+            gp.materialId = gid;
+            gp.thickness = gm->thickness;
+            gp.orient = PanelOrient::Frontal;
+            gp.x0 = p.x0 + f - rb + 1; gp.z0 = p.z0 + f - rb + 1;
+            gp.y0 = p.y0 + p.thickness - rd;   // в четверти с тыльной стороны
+            gp.length = gl; gp.width = gw;
+            gp.frontId = p.frontId; gp.zoneId = p.zoneId;
+            g.parts.push_back(gp);
+        }
     }
 
     void build(const Zone& z, const ZoneGeo& r, const std::string& name, int depth) {
@@ -263,11 +363,100 @@ struct Builder {
     }
 
     // фасадный прямоугольник по границам ниши
-    void facadeRect(const ZoneGeo& r, double& x0, double& x1, double& z0, double& z1) const {
-        x0 = facadeEdge(r.L, -1); x1 = facadeEdge(r.R, +1);
-        z0 = facadeEdge(r.B, -1); z1 = facadeEdge(r.T, +1);
+    void facadeRect(const ZoneGeo& r, const FrontLook& L, double& x0, double& x1, double& z0, double& z1) const {
+        x0 = facadeEdge(r.L, -1, L); x1 = facadeEdge(r.R, +1, L);
+        z0 = facadeEdge(r.B, -1, L); z1 = facadeEdge(r.T, +1, L);
     }
-    double frontY() const { return M.fronts == ConstructionMethod::Fronts::Inset ? yFront : yFront - tf; }
+
+    // Ручка / толкатель / Gola. kind: 0 — дверь, 1 — ящик, 2 — откидной
+    void opening(Part& p, const FrontLook& L, int kind, bool hingeLeft, const std::string& key) {
+        if (L.opening == FrontLook::Opening::PushToOpen) {
+            const int n = kind == 0 && p.width > 1600 ? 2 : 1;
+            c.hwDef(HardwareKind::Handle, "push." + key, nullptr, kind == 1 ? "Push-to-open для направляющих ящика" : "Толкатель push-to-open",
+                    "PUSH", p.id, n);
+            return;
+        }
+        if (L.opening == FrontLook::Opening::Gola) {
+            c.hwDef(HardwareKind::Handle, "gola." + key, nullptr, "Профиль Gola (интегрированная ручка)", "GOLA", p.id, 1, p.length);
+            return;
+        }
+        const HardwareDef* d = L.handleId.empty() ? c.def("handle") : prj.hardwareDef(L.handleId);
+        const double C = d ? d->p("centers") : 128.0, D = d ? d->p("holeDiameter") : 5.0;
+        const double E = L.handleEdge >= 0 ? L.handleEdge : d ? d->p("edgeOffset") : 40.0;
+        const bool vert = L.orient == FrontLook::Orient::Vertical || (L.orient == FrontLook::Orient::Auto && kind == 0);
+        double u, v;
+        if (kind == 0) {
+            u = vert ? (hingeLeft ? p.length - E : E) : (hingeLeft ? p.length - E - C / 2 : E + C / 2);
+            v = L.handleHeight >= 0 ? L.handleHeight : std::min(p.width / 2, 1000.0);
+        } else if (kind == 1) {
+            u = p.length / 2;
+            v = L.handleHeight >= 0 ? L.handleHeight : p.width / 2;
+        } else {
+            u = p.length / 2;
+            v = L.handleHeight >= 0 ? L.handleHeight : E;
+        }
+        const double along = vert ? p.width : p.length, at = vert ? v : u;
+        if (at - C / 2 < 8 || at + C / 2 > along - 8 || u < 8 || u > p.length - 8 || v < 8 || v > p.width - 8) {
+            g.diag.add(Severity::Warning, "front.handle", "«" + a.name + "», «" + p.name + "»: ручка " + mm(C) +
+                                                              " мм не помещается на фасаде в заданном месте — выберите другую или смените положение", p.id);
+            return;
+        }
+        const char* purpose = L.style == FrontLook::Style::Glass ? "ручка (сверлит стекольщик)" : "ручка";
+        if (vert) {
+            c.hole(p, "handle.1", PartFace::B, u, v - C / 2, D, p.thickness, true, purpose);
+            c.hole(p, "handle.2", PartFace::B, u, v + C / 2, D, p.thickness, true, purpose);
+        } else {
+            c.hole(p, "handle.1", PartFace::B, u - C / 2, v, D, p.thickness, true, purpose);
+            c.hole(p, "handle.2", PartFace::B, u + C / 2, v, D, p.thickness, true, purpose);
+        }
+        c.hwDef(HardwareKind::Handle, "handle." + key, d, "Ручка-скоба " + mm(C) + " мм", "H-" + mm(C), p.id, 1);
+    }
+
+    // петля под наложение: из слота, а если в слоте другой тип — такая же петля нужного типа из каталога
+    const HardwareDef* hingeFor(int overlayCode) const {
+        const HardwareDef* d = c.def("hinge");
+        if (d && int(d->p("overlay")) == overlayCode) return d;
+        const HardwareDef* any = nullptr;
+        for (const auto& h : prj.hardware)
+            if (h.category == HwCategory::Hinge && int(h.p("overlay")) == overlayCode) {
+                if (d && h.brand == d->brand) return &h;
+                if (!any) any = &h;
+            }
+        return any ? any : d;
+    }
+
+    // подъёмник откидного фасада: по массе фасада и его высоте
+    void lift(Part& p, const FrontLook& L, const std::string& key) {
+        double mass = 0;
+        for (const auto& q : g.parts)
+            if (q.frontId == p.frontId && (q.id == p.id || q.role == PartRole::Glass)) {
+                const Material* m = prj.material(q.materialId);
+                mass += q.length * q.width * q.thickness * 1e-9 * (m ? m->density : 750);
+            }
+        const int n = p.length > 600 ? 2 : 1;
+        const double need = mass * 9.81 * 1.5 / n;   // усилие газлифта на один подъёмник, Н
+        const HardwareDef* pick = L.liftId.empty() ? nullptr : prj.hardwareDef(L.liftId);
+        if (!pick) {
+            double best = 1e18;
+            for (const auto& h : prj.hardware) {
+                if (h.category != HwCategory::Lift) continue;
+                if (p.width < h.p("minHeight") || p.width > h.p("maxHeight")) continue;
+                const bool gas = int(h.p("type")) == 0;
+                const double f = gas ? h.p("force") : 1e9;   // механизм настраивается под массу
+                if (gas && f < need) continue;
+                if (f < best) { best = f; pick = &h; }
+            }
+        }
+        char mbuf[64];
+        std::snprintf(mbuf, sizeof mbuf, "%.1f", mass);
+        if (!pick) {
+            g.diag.add(Severity::Warning, "lift.none", "«" + a.name + "», «" + p.name + "»: подъёмник не подобран (масса " + mbuf +
+                                                           " кг, высота " + mm(p.width) + " мм) — добавьте подходящий в каталог фурнитуры", p.id);
+            return;
+        }
+        c.hwDef(HardwareKind::Hinge, "lift." + key, pick, "Подъёмник", "LIFT", p.id, n);
+        g.notes.push_back("«" + p.name + "»: масса " + std::string(mbuf) + " кг, подъёмник «" + pick->name + "» × " + std::to_string(n));
+    }
 
     void drawer(const Zone& z, const ZoneGeo& r, const std::string& zname) {
         const int num = ++nDrawer;
@@ -277,24 +466,39 @@ struct Builder {
             g.diag.add(Severity::Error, "drawer.walls", "«" + a.name + "», " + zname + ": у ящика нет стенки слева или справа для направляющих", a.id);
             return;
         }
+        const Front* fRec = drawerFrontOf(a, z.id);
+        const FrontLook L = fRec ? fRec->look : FrontLook{};
+        // ящик за дверью — внутренний: фасад в проёме ниши, с запасом под петли двери, без выступающей ручки
+        const bool inner = coveredByDoor(a, z.id);
         double fx0, fx1, fz0, fz1;
-        facadeRect(r, fx0, fx1, fz0, fz1);
+        if (inner) {
+            const double hc = 20;   // плечо петли двери внутри корпуса
+            fx0 = r.L.face + (r.L.kind == Bound::Virtual ? 2 : hc);
+            fx1 = r.R.face - (r.R.kind == Bound::Virtual ? 2 : hc);
+            fz0 = r.z0 + 2; fz1 = r.z1 - 2;
+        } else {
+            facadeRect(r, L, fx0, fx1, fz0, fz1);
+        }
         const double fh = fz1 - fz0;
-        Part& fr = c.addPart("dfront." + dk, PartRole::DrawerFront, "Фасад " + dn, "facade", PanelOrient::Frontal, fx0, frontY(), fz0,
-                             fx1 - fx0, fh);
-        fr.edges = {eFacade, eFacade, eFacade, eFacade};
+        Part& fr = facadePart("dfront." + dk, PartRole::DrawerFront, (inner ? "Внутренний фасад " : "Фасад ") + dn, L, fx0, fz0, fx1 - fx0, fh, inner, fRec ? fRec->id : Id{}, z.id);
         fr.zoneId = z.id;
-        const double hC = c.def("handle") ? c.def("handle")->p("centers") : 128.0;
-        const double hD = c.def("handle") ? c.def("handle")->p("holeDiameter") : 5.0;
-        c.hole(P_("dfront." + dk), "handle.1", PartFace::B, fr.length / 2 - hC / 2, fh / 2, hD, tf, true, "ручка");
-        c.hole(P_("dfront." + dk), "handle.2", PartFace::B, fr.length / 2 + hC / 2, fh / 2, hD, tf, true, "ручка");
-        c.hw(HardwareKind::Handle, "handle." + dk, "Ручка-скоба 128 мм", "H-128", P_("dfront." + dk).id, 1, 0, "handle");
+        if (fRec) fr.frontId = fRec->id;
+        if (inner) {
+            g.notes.push_back(zname + ": ящик за дверью — внутренний (фасад в проёме, отступ 20 мм под петли)");
+            if (L.opening == FrontLook::Opening::Handle)
+                g.diag.add(Severity::Info, "drawer.inner", "«" + a.name + "», " + zname + ": у внутреннего ящика ручка не ставится — упрётся в дверь; "
+                                                                 "отверстия не размечены (выберите push-to-open или врезную ручку)", a.id);
+            else opening(P_("dfront." + dk), L, 1, false, dk);
+        } else {
+            opening(P_("dfront." + dk), L, 1, false, dk);
+        }
+        const double y0 = inner ? P_("dfront." + dk).y0 + P_("dfront." + dk).thickness : yFront;
 
         const HardwareDef* rdef = c.def("runner");
         std::vector<double> lens = rdef ? rdef->lengthList() : std::vector<double>{};
         if (lens.empty()) for (double L = 250; L <= 650; L += 50) lens.push_back(L);
         const double clearance = rdef ? rdef->p("minClearance") : 10.0;
-        const double depthAvail = yBack - yFront;
+        const double depthAvail = yBack - (inner ? yFront + 2 + tf : yFront);
         double runner = 0;
         for (double L : lens) if (L <= depthAvail - clearance) runner = L;
         if (runner == 0) {
@@ -311,7 +515,7 @@ struct Builder {
             g.diag.add(Severity::Error, "drawer.size", "«" + a.name + "», " + zname + ": ниша мала для ящика (короб " + mm(bw) + "×" + mm(boxH) + ")", a.id);
             return;
         }
-        const double bx = r.L.face + rg, y0 = yFront;
+        const double bx = r.L.face + rg;
         const double go = M.drawerGrooveOffset, gw = M.drawerGrooveWidth, gd = M.drawerGrooveDepth;
         Part& s1 = c.addPart("dside.L." + dk, PartRole::DrawerSide, "Бок левый " + dn, "drawerBox", PanelOrient::Vertical, bx, y0, bz, runner, boxH);
         s1.edges = {eHidden, eHidden, Id{}, eHidden};
@@ -373,6 +577,8 @@ struct Builder {
     }
 
     void front(const Front& f) {
+        if (f.kind == FrontKind::Drawer) return;   // фасады ящиков строит drawer()
+        const FrontLook& L = f.look;
         double x0 = 1e18, x1 = -1e18, z0 = 1e18, z1 = -1e18;
         const ZoneGeo* left = nullptr;
         const ZoneGeo* right = nullptr;
@@ -380,73 +586,79 @@ struct Builder {
             auto it = geo.find(zid);
             if (it == geo.end()) continue;
             double a0, a1, b0, b1;
-            facadeRect(it->second, a0, a1, b0, b1);
+            facadeRect(it->second, L, a0, a1, b0, b1);
             if (a0 < x0) { x0 = a0; left = &it->second; }
             if (a1 > x1) { x1 = a1; right = &it->second; }
             z0 = std::min(z0, b0); z1 = std::max(z1, b1);
         }
         if (!left) return;
+        const double gap = L.gap >= 0 ? L.gap : M.doorGap;
         const double fw = x1 - x0, dh = z1 - z0;
         const std::string fk = "front." + f.id;
+        const bool glassDoor = L.style == FrontLook::Style::Glass;
         if (f.kind == FrontKind::Flap) {
-            Part& fl = c.addPart(fk, PartRole::Door, "Откидной фасад", "facade", PanelOrient::Frontal, x0, frontY(), z0, fw, dh);
-            fl.edges = {eFacade, eFacade, eFacade, eFacade};
+            Part& fl = facadePart(fk, PartRole::Door, "Откидной фасад", L, x0, z0, fw, dh, false, f.id, f.zones.front());
             fl.frontId = f.id;
-            const double cup = c.hp("hinge", "cupOffset", "hinge.cupOffset");
+            fl.zoneId = f.zones.front();
+            const int code = int(overlayAt(left->T, L) == FrontLook::Overlay::Inset ? 2 : overlayAt(left->T, L) == FrontLook::Overlay::Half ? 1 : 0);
+            const HardwareDef* hd = hingeFor(code);
+            const double cup = hd ? hd->p("cupOffset") : c.rule("hinge.cupOffset");
             const int hn = std::max(2, int(std::ceil(fw / 600.0)) + 1);
-            for (int h = 0; h < hn; ++h) {
-                const double u = c.rule("hinge.edgeOffset") + (fw - 2 * c.rule("hinge.edgeOffset")) * h / (hn - 1);
-                c.hole(P_(fk), "hinge." + std::to_string(h), PartFace::B, u, dh - cup, c.hp("hinge", "cupDiameter", "hinge.cupDiameter"),
-                       c.hp("hinge", "cupDepth", "hinge.cupDepth"), false, "чашка петли");
-            }
-            c.hw(HardwareKind::Hinge, "hinge." + fk, "Петля для откидного фасада", "HG-F", P_(fk).id, hn, 0, "hinge");
-            c.hw(HardwareKind::Hinge, "lift." + fk, "Подъёмный механизм (подобрать по массе фасада)", "LIFT", P_(fk).id, 1);
+            if (!glassDoor)
+                for (int h = 0; h < hn; ++h) {
+                    const double u = c.rule("hinge.edgeOffset") + (fw - 2 * c.rule("hinge.edgeOffset")) * h / (hn - 1);
+                    c.hole(P_(fk), "hinge." + std::to_string(h), PartFace::B, u, dh - cup, hd ? hd->p("cupDiameter") : 35,
+                           hd ? hd->p("cupDepth") : 12.5, false, "чашка петли");
+                }
+            c.hwDef(HardwareKind::Hinge, "hinge." + fk, glassDoor ? nullptr : hd, "Петля для стеклянного фасада", "HG-G", P_(fk).id, hn);
+            opening(P_(fk), L, 2, false, fk);
+            lift(P_(fk), L, fk);
             return;
         }
         const bool pair = f.kind == FrontKind::DoorPair || (f.hinge == HingeSide::Auto && fw > M.doorMaxWidth);
         const int doors = pair ? 2 : 1;
-        const double dw = pair ? (fw - M.doorGap) / 2 : fw;
+        const double dw = pair ? (fw - gap) / 2 : fw;
         int hingeCount = dh <= 900 ? int(c.rule("hinge.h900")) : dh <= 1600 ? int(c.rule("hinge.h1600"))
                        : dh <= 2000 ? int(c.rule("hinge.h2000")) : int(c.rule("hinge.hMax"));
         hingeCount = std::max(2, hingeCount);
-        const double hC = c.def("handle") ? c.def("handle")->p("centers") : 128.0;
-        const double hD = c.def("handle") ? c.def("handle")->p("holeDiameter") : 5.0;
-        const double hEO = c.def("handle") ? c.def("handle")->p("edgeOffset") : 40.0;
         for (int k = 0; k < doors; ++k) {
             bool hingeLeft = pair ? k == 0 : f.hinge == HingeSide::Left ? true : f.hinge == HingeSide::Right ? false : (x0 + x1) / 2 <= W / 2;
             const std::string key = fk + (pair ? (k == 0 ? ".L" : ".R") : "");
-            Part& dr = c.addPart(key, PartRole::Door, std::string("Дверь") + (pair ? (k == 0 ? " левая" : " правая") : ""), "facade",
-                                 PanelOrient::Frontal, x0 + k * (dw + M.doorGap), frontY(), z0, dw, dh);
-            dr.edges = {eFacade, eFacade, eFacade, eFacade};
+            Part& dr = facadePart(key, PartRole::Door, std::string("Дверь") + (pair ? (k == 0 ? " левая" : " правая") : ""), L,
+                                  x0 + k * (dw + gap), z0, dw, dh, false, f.id, f.zones.front());
             dr.frontId = f.id;
-            const double eo = c.rule("hinge.edgeOffset");
-            const double cupOff = c.hp("hinge", "cupOffset", "hinge.cupOffset");
-            const double cu = hingeLeft ? cupOff : dw - cupOff;
-            const HardwareDef* hdef = c.def("hinge");
+            dr.zoneId = f.zones.front();
             const Bound& wb = hingeLeft ? left->L : right->R;
+            const FrontLook::Overlay ov = overlayAt(wb, L);
+            const int code = ov == FrontLook::Overlay::Inset ? 2 : ov == FrontLook::Overlay::Half ? 1 : 0;
+            const HardwareDef* hdef = hingeFor(code);
+            const double eo = c.rule("hinge.edgeOffset");
+            const double cupOff = hdef ? hdef->p("cupOffset") : c.rule("hinge.cupOffset");
+            const double cu = hingeLeft ? cupOff : dw - cupOff;
             const bool wall = wb.kind != Bound::Virtual && has(wb.key);
             if (!wall)
                 g.diag.add(Severity::Warning, "door.hingeWall", "«" + a.name + "»: у двери нет стенки со стороны петель — планки не размечены", a.id);
             for (int h = 0; h < hingeCount; ++h) {
                 const double v = eo + (dh - 2 * eo) * h / (hingeCount - 1);
-                c.hole(P_(key), "hinge." + std::to_string(h), PartFace::B, cu, v, c.hp("hinge", "cupDiameter", "hinge.cupDiameter"),
-                       c.hp("hinge", "cupDepth", "hinge.cupDepth"), false, "чашка петли");
+                if (!glassDoor)
+                    c.hole(P_(key), "hinge." + std::to_string(h), PartFace::B, cu, v, hdef ? hdef->p("cupDiameter") : 35,
+                           hdef ? hdef->p("cupDepth") : 12.5, false, "чашка петли");
                 if (hdef && wall) {
                     Part& w = P_(wb.key);
                     const double zc = z0 + v - w.z0, sp = hdef->p("plateSpacing") / 2;
+                    // вкладная петля: планка глубже на толщину фасада
+                    const double po = hdef->p("plateOffset") + (ov == FrontLook::Overlay::Inset ? P_(key).thickness : 0);
                     for (int s2 = 0; s2 < 2; ++s2)
                         c.hole(w, "plate." + key + "." + std::to_string(h) + "." + std::to_string(s2), hingeLeft ? PartFace::A : PartFace::B,
-                               (yFront - w.y0) + hdef->p("plateOffset"), zc + (s2 == 0 ? -sp : sp), hdef->p("plateHoleDiameter"),
-                               hdef->p("plateHoleDepth"), false, "планка петли");
+                               (yFront - w.y0) + po, zc + (s2 == 0 ? -sp : sp), hdef->p("plateHoleDiameter"), hdef->p("plateHoleDepth"), false,
+                               "планка петли");
                 }
             }
-            const double hu = hingeLeft ? dw - hEO : hEO;
-            const double hv = std::min(dh / 2, 1000.0);
-            c.hole(P_(key), "handle.1", PartFace::B, hu, hv - hC / 2, hD, tf, true, "ручка");
-            c.hole(P_(key), "handle.2", PartFace::B, hu, hv + hC / 2, hD, tf, true, "ручка");
             const Id did = P_(key).id;
-            c.hw(HardwareKind::Hinge, "hinge." + key, "Петля накладная 110° с доводчиком", "HG-110", did, hingeCount, 0, "hinge");
-            c.hw(HardwareKind::Handle, "handle." + key, "Ручка-скоба 128 мм", "H-128", did, 1, 0, "handle");
+            c.hwDef(HardwareKind::Hinge, "hinge." + key, glassDoor ? nullptr : hdef, "Петля для стеклянной двери", "HG-G", did, hingeCount);
+            if (L.opening == FrontLook::Opening::PushToOpen && hdef && hdef->p("softClose") > 0)
+                g.notes.push_back("«" + P_(key).name + "»: push-to-open — петли нужны без доводчика");
+            opening(P_(key), L, 0, hingeLeft, key);
         }
     }
 };

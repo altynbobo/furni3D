@@ -76,11 +76,18 @@ static TopoDS_Shape holeTool(const Part& p, const Operation& op) {
 TopoDS_Shape buildPartLocal(const Part& p, bool withOps, bool* opsFailed) {
     if (opsFailed) *opsFailed = false;
     TopoDS_Shape box = BRepPrimAPI_MakeBox(gp_Pnt(0, 0, 0), gp_Pnt(p.length, p.width, p.thickness)).Shape();
-    if (!withOps || p.ops.empty()) return box;
+    // внешний вид фасада (окно под стекло, фрезеровка) виден всегда; присадка — только при показе отверстий
+    auto look = [](const Operation& op) {
+        return op.purpose == "окно под стекло" || op.purpose == "фрезеровка" || op.purpose == "четверть под стекло";
+    };
+    bool anyLook = false;
+    for (const auto& op : p.ops) anyLook |= look(op);
+    if (p.ops.empty() || (!withOps && !anyLook)) return box;
     try {
         TopTools_ListOfShape args, tools;
         args.Append(box);
         for (const auto& op : p.ops) {
+            if (!withOps && !look(op)) continue;
             TopoDS_Shape t = holeTool(p, op);
             if (!t.IsNull()) tools.Append(t);
         }

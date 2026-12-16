@@ -2110,7 +2110,7 @@ void OcctView::applyFronts(double t) {
         auto it = shapes_.find(f.partId);
         if (it == shapes_.end()) continue;
         gp_Trsf tr;
-        if (f.rotate) tr.SetRotation(gp_Ax1(f.axisPt, gp_Dir(0, 0, 1)), f.angleDeg * t * M_PI / 180.0);
+        if (f.rotate) tr.SetRotation(gp_Ax1(f.axisPt, f.axisDir), f.angleDeg * t * M_PI / 180.0);
         else tr.SetTranslation(f.slide * t);
         ctx_->SetLocation(it.value(), t == 0 ? TopLoc_Location() : TopLoc_Location(tr));
     }

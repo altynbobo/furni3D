@@ -285,12 +285,21 @@ QJsonObject assemblyToJson(const Assembly& a) {
     ao["root"] = zoneToJson(a.root);
     {
         QJsonArray fr;
-        static const char* kinds[] = {"door", "doorPair", "flap"};
+        static const char* kinds[] = {"door", "doorPair", "flap", "drawer"};
         static const char* hinges[] = {"auto", "left", "right", "top"};
         for (const auto& f : a.fronts) {
             QJsonArray zs;
             for (const auto& z : f.zones) zs.append(qs(z));
-            fr.append(QJsonObject{{"id", qs(f.id)}, {"kind", kinds[int(f.kind)]}, {"hinge", hinges[int(f.hinge)]}, {"zones", zs}});
+            const FrontLook& L = f.look;
+            static const char* ovs[] = {"method", "full", "half", "inset"};
+            static const char* ops[] = {"handle", "push", "gola"};
+            static const char* ors[] = {"auto", "vertical", "horizontal"};
+            static const char* sts[] = {"flat", "milled", "frameGlass", "glass"};
+            QJsonObject lo{{"overlay", ovs[int(L.overlay)]}, {"gap", L.gap}, {"edgeGap", L.edgeGap}, {"opening", ops[int(L.opening)]},
+                           {"handle", qs(L.handleId)}, {"orient", ors[int(L.orient)]}, {"handleEdge", L.handleEdge},
+                           {"handleHeight", L.handleHeight}, {"style", sts[int(L.style)]}, {"material", qs(L.materialId)},
+                           {"frame", L.frame}, {"glass", qs(L.glassId)}, {"lift", qs(L.liftId)}};
+            fr.append(QJsonObject{{"id", qs(f.id)}, {"kind", kinds[int(f.kind)]}, {"hinge", hinges[int(f.hinge)]}, {"zones", zs}, {"look", lo}});
         }
         ao["fronts"] = fr;
     }
@@ -373,9 +382,27 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
         Front f;
         f.id = ss(x["id"]);
         const QString k = x["kind"].toString(), h = x["hinge"].toString();
-        f.kind = k == "doorPair" ? FrontKind::DoorPair : k == "flap" ? FrontKind::Flap : FrontKind::Door;
+        f.kind = k == "doorPair" ? FrontKind::DoorPair : k == "flap" ? FrontKind::Flap : k == "drawer" ? FrontKind::Drawer : FrontKind::Door;
         f.hinge = h == "left" ? HingeSide::Left : h == "right" ? HingeSide::Right : h == "top" ? HingeSide::Top : HingeSide::Auto;
         for (const auto& z : x["zones"].toArray()) f.zones.push_back(ss(z));
+        if (x.contains("look")) {
+            const QJsonObject lo = x["look"].toObject();
+            FrontLook& L = f.look;
+            auto idx = [&](const char* key, std::initializer_list<const char*> names) {
+                const QString v = lo[key].toString();
+                int i = 0;
+                for (const char* n : names) { if (v == n) return i; ++i; }
+                return 0;
+            };
+            L.overlay = FrontLook::Overlay(idx("overlay", {"method", "full", "half", "inset"}));
+            L.opening = FrontLook::Opening(idx("opening", {"handle", "push", "gola"}));
+            L.orient = FrontLook::Orient(idx("orient", {"auto", "vertical", "horizontal"}));
+            L.style = FrontLook::Style(idx("style", {"flat", "milled", "frameGlass", "glass"}));
+            L.gap = lo["gap"].toDouble(-1); L.edgeGap = lo["edgeGap"].toDouble(-1);
+            L.handleEdge = lo["handleEdge"].toDouble(-1); L.handleHeight = lo["handleHeight"].toDouble(-1);
+            L.frame = lo["frame"].toDouble(70);
+            L.handleId = ss(lo["handle"]); L.materialId = ss(lo["material"]); L.glassId = ss(lo["glass"]); L.liftId = ss(lo["lift"]);
+        }
         if (f.id.empty() || f.zones.empty()) { diag.add(Severity::Warning, "file.front", "Повреждённый фасад пропущен", a.id); continue; }
         a.fronts.push_back(f);
     }

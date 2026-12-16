@@ -94,6 +94,7 @@ const char* roleName(PartRole r) {
         case PartRole::DrawerSide: return "Бок ящика";
         case PartRole::DrawerBack: return "Задняя стенка ящика";
         case PartRole::DrawerBottom: return "Дно ящика";
+        case PartRole::Glass: return "Стекло фасада";
     }
     return "";
 }
@@ -242,6 +243,16 @@ Zone* Zone::parentOf(const Id& zid, int* index) {
         if (Zone* p = kids[i].parentOf(zid, index)) return p;
     }
     return nullptr;
+}
+
+const char* frontStyleName(FrontLook::Style s) {
+    switch (s) {
+        case FrontLook::Style::Flat: return "гладкий";
+        case FrontLook::Style::Milled: return "фрезерованный";
+        case FrontLook::Style::FrameGlass: return "рамка со стеклом";
+        case FrontLook::Style::Glass: return "стекло";
+    }
+    return "";
 }
 
 ConstructionMethod defaultMethod() {

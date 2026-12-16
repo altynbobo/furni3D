@@ -131,15 +131,37 @@ struct Zone {
     Zone* parentOf(const Id& zid, int* index = nullptr);
 };
 
-enum class FrontKind { Door, DoorPair, Flap };   // дверь, пара дверей, откидной/подъёмный (Flap)
+enum class FrontKind { Door, DoorPair, Flap, Drawer };   // дверь, пара дверей, откидной, фасад ящика
 enum class HingeSide { Auto, Left, Right, Top };
 
-// Фасад на одну или несколько соседних ниш (прямоугольник, охватывающий их)
+// Вид и поведение фасада — одинаково для двери, откидного и фасада ящика; всё «по умолчанию» берётся из метода
+struct FrontLook {
+    enum class Overlay { Method, Full, Half, Inset };   // по методу, накладной, полунакладной, вкладной
+    Overlay overlay = Overlay::Method;
+    double gap = -1, edgeGap = -1;                      // < 0 — из метода
+    enum class Opening { Handle, PushToOpen, Gola };    // ручка, толкатель, профиль Gola (без ручки)
+    Opening opening = Opening::Handle;
+    Id handleId;                                        // пусто — ручка изделия/метода
+    enum class Orient { Auto, Vertical, Horizontal };
+    Orient orient = Orient::Auto;                       // авто: дверь — вертикально, ящик/откидной — горизонтально
+    double handleEdge = -1;                             // от края фасада до оси ручки (< 0 — по каталогу)
+    double handleHeight = -1;                           // ось ручки от низа фасада (< 0 — авто)
+    enum class Style { Flat, Milled, FrameGlass, Glass };   // гладкий, фрезерованный, рамка со стеклом, стекло
+    Style style = Style::Flat;
+    Id materialId;                                      // пусто — слот «facade» (для стекла — стекло библиотеки)
+    double frame = 70;                                  // ширина рамки / отступ фрезеровки
+    Id glassId;                                         // стекло рамочного фасада (пусто — первое стекло библиотеки)
+    Id liftId;                                          // откидной: подъёмник (пусто — подбор по массе и высоте)
+};
+const char* frontStyleName(FrontLook::Style s);
+
+// Фасад на одну или несколько соседних ниш (прямоугольник, охватывающий их). Фасад ящика — на нишу с ящиком.
 struct Front {
     Id id;
     FrontKind kind = FrontKind::Door;
     HingeSide hinge = HingeSide::Auto;
     std::vector<Id> zones;
+    FrontLook look;
 };
 
 // Метод конструирования (библиотека проекта): как стыкуются детали
@@ -367,7 +389,7 @@ const char* orientName(PanelOrient o);
 
 
 enum class PartRole { Side, Top, Bottom, Partition, Shelf, Divider, Back, Plinth, Door,
-                      DrawerFront, DrawerSide, DrawerBack, DrawerBottom };
+                      DrawerFront, DrawerSide, DrawerBack, DrawerBottom, Glass };   // Glass — стекло рамочного фасада
 const char* roleName(PartRole r);
 
 struct Part {

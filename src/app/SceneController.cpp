@@ -602,8 +602,9 @@ Id SceneController::addFrontCmd(const Id& asmId, const std::vector<Id>& zones, F
     f.hinge = hinge;
     f.zones = zones;
     const bool ok = editAssembly(asmId, [&](Assembly& a) {
-        // ниша может быть только под одним фасадом
+        // ниша может быть только под одним фасадом (фасады ящиков — отдельно: ящик может стоять за дверью)
         for (auto& x : a.fronts)
+            if (x.kind != FrontKind::Drawer)
             x.zones.erase(std::remove_if(x.zones.begin(), x.zones.end(),
                                          [&](const Id& z) { return std::find(zones.begin(), zones.end(), z) != zones.end(); }),
                           x.zones.end());
@@ -616,7 +617,9 @@ Id SceneController::addFrontCmd(const Id& asmId, const std::vector<Id>& zones, F
 bool SceneController::setFrontCmd(const Id& asmId, const Front& f) {
     return editAssembly(asmId, [&](Assembly& a) {
         for (auto& x : a.fronts) if (x.id == f.id) { x = f; return true; }
-        return false;
+        if (f.kind != FrontKind::Drawer || f.zones.empty()) return false;
+        a.fronts.push_back(f);   // фасад ящика: запись со свойствами появляется при первой правке
+        return true;
     }, "фасад изменён");
 }
 
@@ -1077,8 +1080,8 @@ std::string SceneController::signature(const Part& p, const Assembly& a) const {
                   p.length, p.width, p.thickness, a.placement.x, a.placement.y, a.placement.z, a.placement.rotZ, p.materialId.c_str(),
                   int(showOps_), p.ops.size());
     std::string s = b;
-    if (showOps_)
-        for (const auto& op : p.ops) {
+    for (const auto& op : p.ops)
+        if (showOps_ || op.purpose == "окно под стекло" || op.purpose == "фрезеровка" || op.purpose == "четверть под стекло") {
             std::snprintf(b, sizeof b, "|%d%d%.3f,%.3f,%.3f,%.3f,%d,%.3f,%.3f,%.3f", int(op.type), int(op.face), op.p1, op.p2,
                           op.diameter, op.depth, int(op.through), op.offset, op.width, op.end);
             s += b;

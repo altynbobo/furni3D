@@ -903,30 +903,10 @@ void PropertyPanel::buildZones(const Assembly& a) {
         auto* ff = new QFormLayout;
         ff->setContentsMargins(0, 4, 0, 0);
         if (const Front* f = frontOf(a, zid)) {
-            const Front fc = *f;
-            auto* kind = new QComboBox;
-            kind->addItems({"Дверь (пара, если шире максимума)", "Пара дверей", "Откидной (подъёмный)"});
-            kind->setCurrentIndex(int(fc.kind));
-            kind->setEnabled(!locked);
-            auto* hinge = new QComboBox;
-            hinge->addItems({"Авто", "Слева", "Справа"});
-            hinge->setCurrentIndex(fc.hinge == HingeSide::Left ? 1 : fc.hinge == HingeSide::Right ? 2 : 0);
-            hinge->setEnabled(!locked && fc.kind == FrontKind::Door);
-            connect(kind, &QComboBox::activated, this, [this, aid, fc](int i) {
-                Front n = fc;
-                n.kind = FrontKind(i);
-                QTimer::singleShot(0, this, [this, aid, n] { ctl_->setFrontCmd(aid, n); });
-            });
-            connect(hinge, &QComboBox::activated, this, [this, aid, fc](int i) {
-                Front n = fc;
-                n.hinge = i == 1 ? HingeSide::Left : i == 2 ? HingeSide::Right : HingeSide::Auto;
-                QTimer::singleShot(0, this, [this, aid, n] { ctl_->setFrontCmd(aid, n); });
-            });
-            ff->addRow(QString("Фасад (ниш: %1):").arg(fc.zones.size()), kind);
-            ff->addRow("Петли:", hinge);
+            buildFrontEditor(a, *f, ff);
             auto* rm = new QPushButton("✕ Убрать фасад");
             rm->setEnabled(!locked);
-            connect(rm, &QPushButton::clicked, this, [this, aid, fid = fc.id] { QTimer::singleShot(0, this, [=] { ctl_->removeFrontCmd(aid, fid); }); });
+            connect(rm, &QPushButton::clicked, this, [this, aid, fid = f->id] { QTimer::singleShot(0, this, [=] { ctl_->removeFrontCmd(aid, fid); }); });
             ff->addRow(rm);
         } else {
             auto* row = new QHBoxLayout;
@@ -1020,6 +1000,101 @@ void PropertyPanel::buildZones(const Assembly& a) {
         sl->addLayout(dl);
     }
     lay_->addWidget(sec);
+}
+
+// Свойства фасада: тип, наложение, зазоры, открывание и ручка, вид, материал, подъёмник — поверх метода
+void PropertyPanel::buildFrontEditor(const Assembly& a, const Front& f, QFormLayout* ff) {
+    const Project& prj = ctl_->project();
+    const Id aid = a.id;
+    const bool locked = a.locked;
+    auto apply = [this, aid, f](std::function<void(Front&)> fn) {
+        Front n = f;
+        fn(n);
+        QTimer::singleShot(0, this, [this, aid, n] { ctl_->setFrontCmd(aid, n); });
+    };
+    auto combo = [&](const QString& label, QStringList items, int cur, std::function<void(Front&, int)> fn) {
+        auto* c = new QComboBox;
+        c->addItems(items);
+        c->setCurrentIndex(cur);
+        c->setEnabled(!locked);
+        connect(c, &QComboBox::activated, this, [apply, fn](int i) { apply([&](Front& n) { fn(n, i); }); });
+        ff->addRow(label, c);
+        return c;
+    };
+    auto num = [&](const QString& label, double v, double lo, double hi, const QString& autoText, std::function<void(Front&, double)> fn) {
+        auto* sb = new QDoubleSpinBox;
+        sb->setRange(lo, hi);
+        sb->setDecimals(1);
+        sb->setSuffix(" мм");
+        if (!autoText.isEmpty()) sb->setSpecialValueText(autoText);   // минимум = «авто / по методу»
+        sb->setValue(v < 0 ? lo : v);
+        sb->setKeyboardTracking(false);
+        sb->setEnabled(!locked);
+        connect(sb, &QDoubleSpinBox::valueChanged, this, [apply, fn, lo, autoText](double x) {
+            const double val = (!autoText.isEmpty() && x <= lo) ? -1 : x;
+            apply([&](Front& n) { fn(n, val); });
+        });
+        ff->addRow(label, sb);
+        return sb;
+    };
+    const FrontLook& L = f.look;
+    if (f.kind != FrontKind::Drawer) {
+        combo("Тип:", {"Дверь (пара, если шире максимума)", "Пара дверей", "Откидной (подъёмный)"}, int(f.kind),
+              [](Front& n, int i) { n.kind = FrontKind(i); if (n.kind == FrontKind::Flap) n.hinge = HingeSide::Top; else if (n.hinge == HingeSide::Top) n.hinge = HingeSide::Auto; });
+        if (f.kind == FrontKind::Door)
+            combo("Петли:", {"Авто", "Слева", "Справа"}, f.hinge == HingeSide::Left ? 1 : f.hinge == HingeSide::Right ? 2 : 0,
+                  [](Front& n, int i) { n.hinge = i == 1 ? HingeSide::Left : i == 2 ? HingeSide::Right : HingeSide::Auto; });
+    }
+    combo("Наложение:", {"По методу", "Накладной (на всю стенку)", "Полунакладной (на пол-стойки)", "Вкладной (в проёме)"}, int(L.overlay),
+          [](Front& n, int i) { n.look.overlay = FrontLook::Overlay(i); });
+    num("Зазор между фасадами:", L.gap, -0.1, 20, "по методу", [](Front& n, double v) { n.look.gap = v; });
+    num("Зазор до края:", L.edgeGap, -0.1, 20, "по методу", [](Front& n, double v) { n.look.edgeGap = v; });
+    combo("Открывание:", {"Ручка", "Push-to-open (толкатель)", "Профиль Gola"}, int(L.opening),
+          [](Front& n, int i) { n.look.opening = FrontLook::Opening(i); });
+    if (L.opening == FrontLook::Opening::Handle) {
+        auto* hc = new QComboBox;
+        hc->addItem("Как в изделии", QString());
+        for (const auto& h : prj.hardware)
+            if (h.category == HwCategory::Handle) hc->addItem(Q(h.name), Q(h.id));
+        hc->setCurrentIndex(std::max(0, hc->findData(Q(L.handleId))));
+        hc->setEnabled(!locked);
+        connect(hc, &QComboBox::activated, this, [apply, hc](int) {
+            const Id id = hc->currentData().toString().toStdString();
+            apply([&](Front& n) { n.look.handleId = id; });
+        });
+        ff->addRow("Ручка:", hc);
+        combo("Положение ручки:", {"Авто", "Вертикально", "Горизонтально"}, int(L.orient), [](Front& n, int i) { n.look.orient = FrontLook::Orient(i); });
+        num("От края до оси:", L.handleEdge, -0.1, 500, "по каталогу", [](Front& n, double v) { n.look.handleEdge = v; });
+        num("Высота оси от низа:", L.handleHeight, -0.1, 2500, "авто", [](Front& n, double v) { n.look.handleHeight = v; });
+    }
+    combo("Вид:", {"Гладкий", "Фрезерованный", "Рамка со стеклом", "Стекло"}, int(L.style), [](Front& n, int i) { n.look.style = FrontLook::Style(i); });
+    {
+        auto* mc = new QComboBox;
+        mc->addItem(L.style == FrontLook::Style::Glass ? "Стекло библиотеки" : "Как в изделии (фасады)", QString());
+        for (const auto& m : prj.materials) mc->addItem(Q(m.name), Q(m.id));
+        mc->setCurrentIndex(std::max(0, mc->findData(Q(L.materialId))));
+        mc->setEnabled(!locked);
+        connect(mc, &QComboBox::activated, this, [apply, mc](int) {
+            const Id id = mc->currentData().toString().toStdString();
+            apply([&](Front& n) { n.look.materialId = id; });
+        });
+        ff->addRow("Материал фасада:", mc);
+    }
+    if (L.style == FrontLook::Style::Milled || L.style == FrontLook::Style::FrameGlass)
+        num(L.style == FrontLook::Style::Milled ? "Отступ фрезеровки:" : "Ширина рамки:", L.frame, 20, 200, {}, [](Front& n, double v) { n.look.frame = v; });
+    if (f.kind == FrontKind::Flap) {
+        auto* lc = new QComboBox;
+        lc->addItem("Подбор по массе и высоте", QString());
+        for (const auto& h : prj.hardware)
+            if (h.category == HwCategory::Lift) lc->addItem(Q(h.name), Q(h.id));
+        lc->setCurrentIndex(std::max(0, lc->findData(Q(L.liftId))));
+        lc->setEnabled(!locked);
+        connect(lc, &QComboBox::activated, this, [apply, lc](int) {
+            const Id id = lc->currentData().toString().toStdString();
+            apply([&](Front& n) { n.look.liftId = id; });
+        });
+        ff->addRow("Подъёмник:", lc);
+    }
 }
 
 // ===================== Метод конструирования =====================
@@ -1352,6 +1427,27 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
                 mf->addRow(l);
             }
             lay_->addWidget(mb);
+        }
+    }
+
+    // фасад детали: те же свойства, что в «Нишах и фасадах»
+    if (a && (p.role == PartRole::Door || p.role == PartRole::DrawerFront || p.role == PartRole::Glass)) {
+        Front fr;
+        bool have = false;
+        for (const auto& x : a->fronts)
+            if (!p.frontId.empty() && x.id == p.frontId) { fr = x; have = true; }
+        if (!have && p.role == PartRole::DrawerFront && !p.zoneId.empty()) {   // фасад ящика без своих свойств
+            fr.id = derivedId(p.zoneId, "front.drawer");
+            fr.kind = FrontKind::Drawer;
+            fr.zones = {p.zoneId};
+            have = true;
+        }
+        if (have) {
+            auto* fs = new Section("Фасад", true);
+            auto* ff = new QFormLayout(fs->body());
+            ff->setContentsMargins(4, 0, 4, 0);
+            buildFrontEditor(*a, fr, ff);
+            lay_->addWidget(fs);
         }
     }
 

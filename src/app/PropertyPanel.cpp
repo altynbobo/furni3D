@@ -1,6 +1,9 @@
 #include "PropertyPanel.h"
 
 #include <QDialog>
+#include <map>
+#include <QInputDialog>
+#include <QTreeWidget>
 #include <QDialogButtonBox>
 #include <QSpinBox>
 #include <functional>
@@ -31,6 +34,7 @@
 
 #include "furniture/CabinetGenerator.h"
 #include "furniture/Room.h"
+#include "furniture/Layout.h"
 
 namespace f3d {
 
@@ -545,6 +549,8 @@ void PropertyPanel::buildAssembly(const Assembly& a) {
         qf->addRow(QString(label) + ":", cb);
     }
     lay_->addWidget(quick);
+    buildZones(a);
+    buildMethod(a);
 
     // Действия (как «Features → Modify» в макете)
     auto* actSec = new Section("Действия", true);
@@ -777,6 +783,368 @@ void PropertyPanel::buildAssembly(const Assembly& a) {
         nl->addWidget(lbl);
         lay_->addWidget(nbox);
     }
+}
+
+// ===================== Ниши и фасады: дерево ниш изделия и действия над выбранной нишей =====================
+// Те же команды, что в меню ниши в 3D: одна модель — разные входы.
+void PropertyPanel::setZone(const QString& asmId, const QString& zoneId) {
+    zoneAsm_ = asmId;
+    zone_ = zoneId;
+    zoneMulti_.clear();
+}
+
+void PropertyPanel::buildZones(const Assembly& a) {
+    const GeneratedAssembly* g = ctl_->generatedFor(a.id);
+    const Id aid = a.id;
+    const bool locked = a.locked;
+    std::map<Id, const ZoneBox*> boxes;
+    if (g) for (const auto& z : g->zones) boxes[z.id] = &z;
+    if (zoneAsm_ != Q(aid) || !a.root.find(zone_.toStdString())) { zoneAsm_ = Q(aid); zone_ = Q(a.root.id); }
+    const Id zid = zone_.toStdString();
+
+    auto* sec = new Section("Ниши и фасады", true);
+    auto* sl = new QVBoxLayout(sec->body());
+    sl->setContentsMargins(4, 0, 4, 0);
+    auto* tree = new QTreeWidget;
+    tree->setHeaderHidden(true);
+    tree->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    tree->setMinimumHeight(170);
+    tree->setToolTip("Щелчок — выбрать нишу (подсветится в 3D). Ctrl+щелчок — несколько ниш для общего фасада");
+    static const char* fillNames[] = {"", "ящик", "штанга"};
+    std::function<void(const Zone&, QTreeWidgetItem*, const ZoneSize*)> add = [&](const Zone& z, QTreeWidgetItem* parent, const ZoneSize* sz) {
+        const ZoneBox* b = boxes.count(z.id) ? boxes[z.id] : nullptr;
+        QString t = b ? Q(b->name) : QString("Ниша");
+        if (b) t += QString(" · %1×%2").arg(mm(b->x1 - b->x0), mm(b->z1 - b->z0));
+        if (sz) t += sz->kind == ZoneSize::Kind::Mm ? QString(" [%1 мм]").arg(mm(sz->value))
+                   : sz->kind == ZoneSize::Kind::Percent ? QString(" [%1 %]").arg(mm(sz->value)) : QString(" [ост.]");
+        if (!z.leaf()) {
+            int shelves = 0, posts = 0, virt = 0;
+            for (const auto& d : z.dividers) (d.panel ? (z.split == SplitAxis::X ? posts : shelves) : virt)++;
+            t += z.split == SplitAxis::X ? QString(" — стоек %1").arg(posts) : QString(" — полок %1").arg(shelves);
+            if (virt) t += QString(", делений без панели %1").arg(virt);
+        } else if (z.fill != ZoneFill::Empty) t += QString(" — ") + fillNames[int(z.fill)];
+        if (const Front* f = frontOf(a, z.id))
+            t += f->kind == FrontKind::Flap ? " ▭ откидной" : f->kind == FrontKind::DoorPair ? " ▭ 2 двери" : " ▭ дверь";
+        auto* it = parent ? new QTreeWidgetItem(parent, {t}) : new QTreeWidgetItem(tree, {t});
+        it->setData(0, Qt::UserRole, Q(z.id));
+        for (size_t i = 0; i < z.kids.size(); ++i) add(z.kids[i], it, &z.sizes[i]);
+        if (z.id == zid) tree->setCurrentItem(it);
+    };
+    add(a.root, nullptr, nullptr);
+    tree->expandAll();
+    connect(tree, &QTreeWidget::itemSelectionChanged, this, [this, tree, aid] {
+        QTreeWidgetItem* it = tree->currentItem();
+        if (!it) return;
+        const QString z = it->data(0, Qt::UserRole).toString();
+        QStringList multi;
+        for (auto* s : tree->selectedItems()) multi << s->data(0, Qt::UserRole).toString();
+        zoneMulti_ = multi;
+        if (z == zone_) return;
+        zone_ = z;
+        emit zoneSelected(Q(aid), z);
+        QTimer::singleShot(0, this, [this] { showObject(id_); });
+    });
+    sl->addWidget(tree);
+
+    const Zone* z = a.root.find(zid);
+    if (!z) { lay_->addWidget(sec); return; }
+    const ZoneBox* zb = boxes.count(zid) ? boxes[zid] : nullptr;
+    auto* grid = new QGridLayout;
+    grid->setContentsMargins(0, 2, 0, 0);
+    int r = 0, c = 0;
+    auto btn = [&](const QString& text, const QString& tip, std::function<void()> fn) {
+        auto* b = new QPushButton(text);
+        b->setToolTip(tip);
+        b->setEnabled(!locked);
+        b->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);   // узкая панель — кнопки сжимаются, а не обрезаются
+        b->setMinimumWidth(40);
+        connect(b, &QPushButton::clicked, this, [this, fn] { QTimer::singleShot(0, this, fn); });
+        grid->addWidget(b, r, c);
+        if (++c == 2) { c = 0; ++r; }
+    };
+    auto askInt = [this](const QString& title, const QString& label, int def, int lo, int hi, int& out) {
+        bool ok = false;
+        out = QInputDialog::getInt(this, title, label, def, lo, hi, 1, &ok);
+        return ok;
+    };
+    if (z->leaf()) {
+        btn("⫴ Стойки…", "Разделить нишу вертикальными стойками на равные части", [this, aid, zid, askInt] {
+            int n = 2;
+            if (askInt("Стойки", "На сколько частей разделить нишу по ширине:", 2, 2, 12, n)) ctl_->splitZoneCmd(aid, zid, SplitAxis::X, n);
+        });
+        btn("☰ Полки…", "Съёмные полки с равными промежутками (на полкодержателях)", [this, aid, zid, askInt] {
+            int n = 3;
+            if (askInt("Полки", "Сколько полок поставить:", 3, 1, 30, n)) ctl_->shelvesCmd(aid, zid, n, true);
+        });
+        btn("☰ Полки по шагу", "Число полок — по шагу полок метода конструирования", [this, aid, zid] { ctl_->shelvesCmd(aid, zid, 0, true); });
+        btn("▤ Жёсткая полка", "Разделить нишу жёсткой полкой на крепеже на две ниши", [this, aid, zid] {
+            if (ctl_->splitZoneCmd(aid, zid, SplitAxis::Z, 2)) {}
+        });
+        btn("▥ Ящики…", "Стопка ящиков: ниша делится по высоте без панелей", [this, aid, zid, askInt] {
+            int n = 2;
+            if (askInt("Ящики", "Сколько ящиков в нише:", 2, 1, 10, n)) ctl_->drawersCmd(aid, zid, n);
+        });
+        btn("⎯ Штанга", "Штанга для одежды в нише", [this, aid, zid] { ctl_->fillCmd(aid, zid, ZoneFill::Rod); });
+        if (z->fill != ZoneFill::Empty)
+            btn("○ Пусто", "Убрать наполнение ниши", [this, aid, zid] { ctl_->fillCmd(aid, zid, ZoneFill::Empty); });
+    } else {
+        btn("✕ Очистить нишу", "Убрать все стойки, полки и ящики внутри — ниша станет пустой", [this, aid, zid] { ctl_->clearZoneCmd(aid, zid); });
+    }
+    sl->addLayout(grid);
+
+    // фасад ниши
+    {
+        auto* ff = new QFormLayout;
+        ff->setContentsMargins(0, 4, 0, 0);
+        if (const Front* f = frontOf(a, zid)) {
+            const Front fc = *f;
+            auto* kind = new QComboBox;
+            kind->addItems({"Дверь (пара, если шире максимума)", "Пара дверей", "Откидной (подъёмный)"});
+            kind->setCurrentIndex(int(fc.kind));
+            kind->setEnabled(!locked);
+            auto* hinge = new QComboBox;
+            hinge->addItems({"Авто", "Слева", "Справа"});
+            hinge->setCurrentIndex(fc.hinge == HingeSide::Left ? 1 : fc.hinge == HingeSide::Right ? 2 : 0);
+            hinge->setEnabled(!locked && fc.kind == FrontKind::Door);
+            connect(kind, &QComboBox::activated, this, [this, aid, fc](int i) {
+                Front n = fc;
+                n.kind = FrontKind(i);
+                QTimer::singleShot(0, this, [this, aid, n] { ctl_->setFrontCmd(aid, n); });
+            });
+            connect(hinge, &QComboBox::activated, this, [this, aid, fc](int i) {
+                Front n = fc;
+                n.hinge = i == 1 ? HingeSide::Left : i == 2 ? HingeSide::Right : HingeSide::Auto;
+                QTimer::singleShot(0, this, [this, aid, n] { ctl_->setFrontCmd(aid, n); });
+            });
+            ff->addRow(QString("Фасад (ниш: %1):").arg(fc.zones.size()), kind);
+            ff->addRow("Петли:", hinge);
+            auto* rm = new QPushButton("✕ Убрать фасад");
+            rm->setEnabled(!locked);
+            connect(rm, &QPushButton::clicked, this, [this, aid, fid = fc.id] { QTimer::singleShot(0, this, [=] { ctl_->removeFrontCmd(aid, fid); }); });
+            ff->addRow(rm);
+        } else {
+            auto* row = new QHBoxLayout;
+            auto* d = new QPushButton("▭ Дверь");
+            auto* fl = new QPushButton("▭ Откидной");
+            d->setToolTip("Фасад на выбранную нишу (Ctrl+щелчок в дереве — на несколько соседних ниш сразу)");
+            for (auto* b : {d, fl}) b->setEnabled(!locked && zid != a.root.id ? true : !locked);
+            auto zonesFor = [this, zid] {
+                std::vector<Id> v;
+                for (const auto& s : zoneMulti_) v.push_back(s.toStdString());
+                if (std::find(v.begin(), v.end(), zid) == v.end()) v = {zid};
+                return v;
+            };
+            connect(d, &QPushButton::clicked, this, [=] { const auto v = zonesFor(); QTimer::singleShot(0, this, [=] { ctl_->addFrontCmd(aid, v, FrontKind::Door); }); });
+            connect(fl, &QPushButton::clicked, this, [=] { const auto v = zonesFor(); QTimer::singleShot(0, this, [=] { ctl_->addFrontCmd(aid, v, FrontKind::Flap, HingeSide::Top); }); });
+            row->addWidget(d);
+            row->addWidget(fl);
+            ff->addRow("Фасад:", row);
+        }
+        sl->addLayout(ff);
+    }
+
+    // размер ниши в родительском делении
+    int idx = -1;
+    Assembly tmp = a;
+    if (const Zone* par = tmp.root.parentOf(zid, &idx); par && idx >= 0) {
+        const ZoneSize sz = par->sizes[size_t(idx)];
+        auto* row = new QHBoxLayout;
+        auto* kind = new QComboBox;
+        kind->addItems({"остаток", "мм", "%"});
+        kind->setCurrentIndex(int(sz.kind));
+        auto* val = new QDoubleSpinBox;
+        val->setRange(0, 10000);
+        val->setDecimals(1);
+        val->setKeyboardTracking(false);
+        const double cur = zb ? (par->split == SplitAxis::X ? zb->x1 - zb->x0 : zb->z1 - zb->z0) : 0;
+        val->setValue(sz.kind == ZoneSize::Kind::Rest ? cur : sz.value);
+        val->setEnabled(!locked && sz.kind != ZoneSize::Kind::Rest);
+        kind->setEnabled(!locked);
+        val->setSuffix(sz.kind == ZoneSize::Kind::Percent ? " %" : " мм");
+        connect(kind, &QComboBox::activated, this, [this, aid, zid, cur, zbW = zb ? (zb->x1 - zb->x0) : 0.0](int i) {
+            ZoneSize n{ZoneSize::Kind(i), i == 1 ? cur : i == 2 ? 50.0 : 0.0};
+            QTimer::singleShot(0, this, [this, aid, zid, n] { ctl_->zoneSizeCmd(aid, zid, n); });
+            (void)zbW;
+        });
+        connect(val, &QDoubleSpinBox::valueChanged, this, [this, aid, zid, k = sz.kind](double v) {
+            ZoneSize n{k, v};
+            QTimer::singleShot(0, this, [this, aid, zid, n] { ctl_->zoneSizeCmd(aid, zid, n); });
+        });
+        row->addWidget(kind);
+        row->addWidget(val, 1);
+        auto* f2 = new QFormLayout;
+        f2->addRow(par->split == SplitAxis::X ? "Ширина в свету:" : "Высота в свету:", row);
+        sl->addLayout(f2);
+    }
+    // разделители выбранной ниши
+    if (!z->leaf()) {
+        auto* dl = new QFormLayout;
+        for (size_t k = 0; k < z->dividers.size(); ++k) {
+            const Divider d = z->dividers[k];
+            auto* row = new QHBoxLayout;
+            auto* panel = new QCheckBox("панель");
+            panel->setChecked(d.panel);
+            panel->setToolTip("Без панели — деление только для фасадов и ящиков (стопка ящиков)");
+            auto* adj = new QCheckBox("съёмная");
+            adj->setChecked(d.adjustable);
+            adj->setVisible(z->split == SplitAxis::Z);
+            adj->setEnabled(!locked && d.panel);
+            adj->setToolTip("Съёмная полка — на полкодержателях; иначе жёсткая на крепеже");
+            panel->setEnabled(!locked);
+            auto* rm = new QToolButton;
+            rm->setText("✕");
+            rm->setToolTip("Убрать разделитель — соседние ниши сольются (если одна из них пустая)");
+            rm->setEnabled(!locked);
+            const int kk = int(k);
+            connect(panel, &QCheckBox::toggled, this, [this, aid, zid, kk, d](bool on) {
+                Divider n = d; n.panel = on;
+                QTimer::singleShot(0, this, [=] { ctl_->dividerCmd(aid, zid, kk, n); });
+            });
+            connect(adj, &QCheckBox::toggled, this, [this, aid, zid, kk, d](bool on) {
+                Divider n = d; n.adjustable = on;
+                QTimer::singleShot(0, this, [=] { ctl_->dividerCmd(aid, zid, kk, n); });
+            });
+            connect(rm, &QToolButton::clicked, this, [this, aid, zid, kk] { QTimer::singleShot(0, this, [=] { ctl_->removeDividerCmd(aid, zid, kk); }); });
+            row->addWidget(panel);
+            row->addWidget(adj);
+            row->addStretch(1);
+            row->addWidget(rm);
+            dl->addRow(QString("%1 %2:").arg(z->split == SplitAxis::X ? "Стойка" : "Полка").arg(k + 1), row);
+        }
+        sl->addLayout(dl);
+    }
+    lay_->addWidget(sec);
+}
+
+// ===================== Метод конструирования =====================
+void PropertyPanel::buildMethod(const Assembly& a) {
+    const Project& prj = ctl_->project();
+    const Id aid = a.id;
+    auto* sec = new Section("Метод конструирования", false);
+    auto* f = new QFormLayout(sec->body());
+    f->setContentsMargins(4, 0, 4, 0);
+    auto* cb = new QComboBox;
+    for (const auto& m : prj.methods) cb->addItem(Q(m.name), Q(m.id));
+    cb->setCurrentIndex(std::max(0, cb->findData(Q(prj.methodOf(a).id))));
+    cb->setEnabled(!a.locked);
+    connect(cb, &QComboBox::activated, this, [this, cb, aid](int) {
+        const Id mid = cb->currentData().toString().toStdString();
+        QTimer::singleShot(0, this, [this, aid, mid] { ctl_->setMethodCmd(aid, mid); });
+    });
+    f->addRow("Метод:", cb);
+    const ConstructionMethod& m = prj.methodOf(a);
+    auto* info = new QLabel(QString("Крыша %1, дно %2; задняя стенка %3; %4; фасады %5, зазор %6 мм")
+                                .arg(m.top == ConstructionMethod::Mount::Over ? "на боках" : "между боками",
+                                     m.bottom == ConstructionMethod::Mount::Over ? "под боками" : "между боками",
+                                     m.back == ConstructionMethod::Back::Groove ? "в паз" : m.back == ConstructionMethod::Back::None ? "нет" : "накладная",
+                                     m.plinth == ConstructionMethod::Plinth::Legs ? "опоры" : m.plinth == ConstructionMethod::Plinth::None ? "без цоколя" : "цоколь " + mm(m.plinthHeight) + " мм",
+                                     m.fronts == ConstructionMethod::Fronts::Inset ? "вкладные" : "накладные", mm(m.doorGap)));
+    info->setWordWrap(true);
+    info->setStyleSheet("color: gray");
+    f->addRow(info);
+    auto* row = new QHBoxLayout;
+    auto* edit = new QPushButton("✎ Изменить метод…");
+    edit->setToolTip("Меняет метод для всех изделий, где он выбран");
+    auto* copy = new QPushButton("⧉ Копия");
+    copy->setToolTip("Новый метод на основе текущего — чтобы изменить только это изделие");
+    connect(edit, &QPushButton::clicked, this, [this, mid = m.id] {
+        auto lib = ctl_->project().methods;
+        for (auto& x : lib)
+            if (x.id == mid) {
+                if (!editMethodDialog(this, x, ctl_->project())) return;
+                QTimer::singleShot(0, this, [this, lib, name = x.name] { ctl_->setMethods(lib, "Метод «" + name + "» изменён"); });
+                return;
+            }
+    });
+    connect(copy, &QPushButton::clicked, this, [this, aid, m] {
+        ConstructionMethod c = m;
+        c.id = newId();
+        c.name = m.name + " (копия)";
+        if (!editMethodDialog(this, c, ctl_->project())) return;
+        auto lib = ctl_->project().methods;
+        lib.push_back(c);
+        QTimer::singleShot(0, this, [this, aid, lib, c] {
+            ctl_->setMethods(lib, "Новый метод «" + c.name + "»");
+            ctl_->setMethodCmd(aid, c.id);
+        });
+    });
+    edit->setEnabled(!a.locked);
+    copy->setEnabled(!a.locked);
+    row->addWidget(edit);
+    row->addWidget(copy);
+    f->addRow(row);
+    lay_->addWidget(sec);
+}
+
+// Диалог метода конструирования: все параметры стыков и зазоров
+bool editMethodDialog(QWidget* parent, ConstructionMethod& m, const Project& prj) {
+    QDialog dlg(parent);
+    dlg.setWindowTitle("Метод конструирования");
+    auto* f = new QFormLayout(&dlg);
+    auto* name = new QLineEdit(Q(m.name));
+    f->addRow("Название:", name);
+    auto combo = [&](QStringList items, int cur) {
+        auto* c = new QComboBox;
+        c->addItems(items);
+        c->setCurrentIndex(cur);
+        return c;
+    };
+    auto* top = combo({"между боками", "на бока"}, int(m.top));
+    auto* bottom = combo({"между боками", "под бока"}, int(m.bottom));
+    auto* back = combo({"накладная", "в паз", "нет"}, int(m.back));
+    auto* plinth = combo({"цоколь-планка", "опоры", "нет"}, int(m.plinth));
+    auto* fronts = combo({"накладные", "вкладные"}, int(m.fronts));
+    auto* split = new QCheckBox("делить по стойкам, если больше листа");
+    split->setChecked(m.backSplit);
+    f->addRow("Крыша:", top);
+    f->addRow("Дно:", bottom);
+    f->addRow("Задняя стенка:", back);
+    f->addRow("", split);
+    f->addRow("Основание:", plinth);
+    f->addRow("Фасады:", fronts);
+    std::vector<std::pair<QDoubleSpinBox*, double*>> nums;
+    auto num = [&](const QString& label, double& v, double lo, double hi, const QString& tip = {}) {
+        auto* sb = new QDoubleSpinBox;
+        sb->setRange(lo, hi);
+        sb->setDecimals(1);
+        sb->setSuffix(" мм");
+        sb->setValue(v);
+        if (!tip.isEmpty()) sb->setToolTip(tip);
+        f->addRow(label, sb);
+        nums.push_back({sb, &v});
+    };
+    num("Высота цоколя/опор:", m.plinthHeight, 0, 300);
+    num("Отступ цоколя:", m.plinthInset, 0, 200);
+    num("Задняя накладная меньше на:", m.backInset, 0, 20);
+    num("Паз задней стенки от края:", m.backGrooveOffset, 0, 50);
+    num("Глубина паза:", m.backGrooveDepth, 3, 15);
+    num("Зазор между фасадами:", m.doorGap, 0, 10);
+    num("Зазор до края корпуса:", m.edgeGap, 0, 10);
+    num("Зазор вкладного фасада:", m.insetReveal, 0, 10);
+    num("Макс. ширина двери:", m.doorMaxWidth, 200, 1200, "Шире — пара дверей (если петли «авто»)");
+    num("Отступ стоек от края:", m.dividerSetback, 0, 100, "Для вкладных фасадов — не меньше толщины фасада");
+    num("Отступ съёмных полок:", m.shelfSetback, 0, 100);
+    num("Зазор полки до стенок:", m.shelfSideGap, 0, 5);
+    num("Шаг полок:", m.shelfPitch, 150, 1000);
+    num("Высота фасада ящика:", m.drawerHeight, 80, 600);
+    num("Зазор под направляющую:", m.runnerGap, 0, 30);
+    num("Короб ниже фасада на:", m.drawerBoxReduce, 0, 200);
+    num("Мин. ниша в свету:", m.minZone, 30, 500);
+    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    f->addRow(bb);
+    QObject::connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    QObject::connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    (void)prj;
+    if (dlg.exec() != QDialog::Accepted) return false;
+    m.name = name->text().trimmed().isEmpty() ? m.name : name->text().trimmed().toStdString();
+    m.top = ConstructionMethod::Mount(top->currentIndex());
+    m.bottom = ConstructionMethod::Mount(bottom->currentIndex());
+    m.back = ConstructionMethod::Back(back->currentIndex());
+    m.plinth = ConstructionMethod::Plinth(plinth->currentIndex());
+    m.fronts = ConstructionMethod::Fronts(fronts->currentIndex());
+    m.backSplit = split->isChecked();
+    for (auto& [sb, v] : nums) *v = sb->value();
+    return true;
 }
 
 void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {

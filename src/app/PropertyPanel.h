@@ -18,12 +18,16 @@ public:
     void showObject(const QString& id);
     const QString& currentId() const { return id_; }
     void guardWheel();  // колесо мыши не меняет значения полей без фокуса
+    // выбранная ниша изделия (из 3D или дерева ниш)
+    void setZone(const QString& asmId, const QString& zoneId);
+    const QString& zone() const { return zone_; }
 
 signals:
     void selectRequested(const QString& id);
     void focusRequested(const QString& id);
     void toggleOperationsRequested();
     void drawingRequested(const QString& partId);
+    void zoneSelected(const QString& asmId, const QString& zoneId);
 
 private:
     void clear();
@@ -31,6 +35,8 @@ private:
     void buildAssembly(const Assembly& a);
     void buildPart(const Part& p, const GeneratedAssembly& g);
     void buildImported(const ImportedObject& o);
+    void buildZones(const Assembly& a);
+    void buildMethod(const Assembly& a);
     QWidget* placementEditor(const Id& id, const Placement& pl, bool locked);
 
     SceneController* ctl_;
@@ -38,6 +44,9 @@ private:
     QScrollArea* scroll_;
     QWidget* body_ = nullptr;
     QVBoxLayout* lay_ = nullptr;
+    QString zoneAsm_, zone_;
+    QStringList zoneMulti_;
 };
+bool editMethodDialog(QWidget* parent, ConstructionMethod& m, const Project& prj);
 
 }  // namespace f3d

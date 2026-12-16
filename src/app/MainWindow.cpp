@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "furniture/Layout.h"
 
 #include <Bnd_Box.hxx>
 #include "app/DrawingDialog.h"
@@ -18,6 +19,7 @@
 
 #include <QAction>
 #include <QActionGroup>
+#include <QMenu>
 #include <QApplication>
 #include <QCheckBox>
 #include <QCloseEvent>
@@ -926,6 +928,30 @@ void MainWindow::buildActions() {
         statusBar()->showMessage(on ? "Фасады открыты (O — закрыть)" : "Фасады закрыты", 2500);
     });
     connect(ctl_, &SceneController::shapesReady, this, [this] { updateFrontAnims(); });
+
+    // Режим «Ниши»: работа с нишами прямо в 3D — те же команды, что в панели свойств
+    QAction* aZones = act(vw, "Ниши (работа с нишами в 3D)", QKeySequence("N"), [] {});
+    aZones->setIcon(icon("assembly"));
+    aZones->setCheckable(true);
+    aZones->setToolTip("Ниши (N): фасады прозрачные; наведите — ниша подсветится; щелчок — выбрать (свойства → «Ниши и фасады»); "
+                       "правый щелчок — действия; V / H — стойка / полка в точке курсора");
+    tbStyle->addAction(aZones);
+    connect(aZones, &QAction::toggled, this, [this](bool on) {
+        updateZoneViews();
+        view_->setZoneMode(on);
+        if (on) view_->setFocus();
+    });
+    connect(ctl_, &SceneController::shapesReady, this, [this] { updateZoneViews(); });
+    connect(view_, &OcctView::zonePicked, this, [this](const QString& asmId, const QString& zoneId, bool) {
+        props_->setZone(asmId, zoneId);
+        view_->setSelectedZone(asmId, zoneId);
+        if (selected_ != asmId) view_->selectObject(asmId.toStdString());
+        selected_ = asmId;
+        props_->showObject(asmId);
+    });
+    connect(props_, &PropertyPanel::zoneSelected, this, [this](const QString& asmId, const QString& zoneId) { view_->setSelectedZone(asmId, zoneId); });
+    connect(view_, &OcctView::zoneMenuRequested, this, &MainWindow::zoneMenu);
+    connect(view_, &OcctView::zoneInsertRequested, this, &MainWindow::insertPanelAt);
     connect(view_, &OcctView::dimPicked, this, [this](const DimPick& a, const DimPick& b, int axis) {
         auto anc = [](const DimPick& p) {
             DimAnchor x;
@@ -2172,6 +2198,104 @@ void MainWindow::updateFrontAnims() {
         }
     }
     view_->setFrontAnims(out);
+}
+
+// Ниши всех видимых изделий для 3D (габарит в свету + переход в мир); фасады — прозрачные в режиме «Ниши»
+void MainWindow::updateZoneViews() {
+    std::vector<ZoneView> out;
+    QSet<QString> ghost;
+    const Project& prj = ctl_->project();
+    for (const auto& g : ctl_->generated()) {
+        const Assembly* a = prj.assembly(g.assemblyId);
+        if (!a || !a->visible) continue;
+        gp_Trsf tr;
+        tr.SetRotation(gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), a->placement.rotZ * M_PI / 180.0);
+        gp_Trsf mv;
+        mv.SetTranslation(gp_Vec(a->placement.x, a->placement.y, a->placement.z));
+        const gp_Trsf toWorld = mv * tr;
+        for (const auto& z : g.zones) {
+            ZoneView v;
+            v.asmId = QString::fromStdString(a->id);
+            v.zoneId = QString::fromStdString(z.id);
+            v.name = QString::fromStdString(z.name);
+            v.leaf = z.leaf;
+            v.lo[0] = z.x0; v.lo[1] = z.y0; v.lo[2] = z.z0;
+            v.hi[0] = z.x1; v.hi[1] = z.y1; v.hi[2] = z.z1;
+            if (a->mirrored) {   // ниши считаются до зеркала — отражаем по ширине, как детали
+                const double W = a->params.get("W");
+                v.lo[0] = W - z.x1; v.hi[0] = W - z.x0;
+            }
+            v.toWorld = toWorld;
+            out.push_back(v);
+        }
+        for (const auto& p : g.parts)
+            if (p.role == PartRole::Door || p.role == PartRole::DrawerFront) ghost.insert(QString::fromStdString(p.id));
+    }
+    view_->setZones(out, ghost);
+}
+
+// Меню ниши в 3D — те же команды, что в панели свойств
+void MainWindow::zoneMenu(const QString& asmIdQ, const QString& zoneIdQ, const QPoint& at, double ax, double az) {
+    const Id aid = asmIdQ.toStdString(), zid = zoneIdQ.toStdString();
+    const Assembly* a = ctl_->project().assembly(aid);
+    if (!a) return;
+    const Zone* z = a->root.find(zid);
+    if (!z) return;
+    QMenu m(this);
+    auto askInt = [this](const QString& t, const QString& l, int def, int lo, int hi, int& out) {
+        bool ok = false;
+        out = QInputDialog::getInt(this, t, l, def, lo, hi, 1, &ok);
+        return ok;
+    };
+    if (z->leaf()) {
+        m.addAction(QString("⫴ Стойка здесь (X = %1)").arg(ax, 0, 'f', 0), this, [=] { insertPanelAt(asmIdQ, zoneIdQ, true, ax, az); });
+        m.addAction(QString("▤ Полка здесь (Z = %1)").arg(az, 0, 'f', 0), this, [=] { insertPanelAt(asmIdQ, zoneIdQ, false, ax, az); });
+        m.addSeparator();
+        m.addAction("⫴ Стойки поровну…", this, [=] { int n = 2; if (askInt("Стойки", "На сколько частей разделить по ширине:", 2, 2, 12, n)) ctl_->splitZoneCmd(aid, zid, SplitAxis::X, n); });
+        m.addAction("☰ Полки поровну…", this, [=] { int n = 3; if (askInt("Полки", "Сколько полок:", 3, 1, 30, n)) ctl_->shelvesCmd(aid, zid, n, true); });
+        m.addAction("☰ Полки по шагу", this, [=] { ctl_->shelvesCmd(aid, zid, 0, true); });
+        m.addAction("▥ Ящики…", this, [=] { int n = 2; if (askInt("Ящики", "Сколько ящиков:", 2, 1, 10, n)) ctl_->drawersCmd(aid, zid, n); });
+        m.addAction("⎯ Штанга", this, [=] { ctl_->fillCmd(aid, zid, ZoneFill::Rod); });
+        if (z->fill != ZoneFill::Empty) m.addAction("○ Пусто", this, [=] { ctl_->fillCmd(aid, zid, ZoneFill::Empty); });
+    }
+    // родительское деление: очистить нишу целиком (все разделители)
+    int idx = -1;
+    Assembly tmp = *a;
+    if (const Zone* par = tmp.root.parentOf(zid, &idx)) {
+        const Id pid = par->id;
+        m.addAction("✕ Очистить родительскую нишу", this, [=] { ctl_->clearZoneCmd(aid, pid); });
+    }
+    m.addSeparator();
+    if (const Front* f = frontOf(*a, zid)) {
+        const Id fid = f->id;
+        m.addAction("✕ Убрать фасад", this, [=] { ctl_->removeFrontCmd(aid, fid); });
+    } else {
+        m.addAction("▭ Дверь на нишу", this, [=] { ctl_->addFrontCmd(aid, {zid}, FrontKind::Door); });
+        m.addAction("▭ Откидной фасад", this, [=] { ctl_->addFrontCmd(aid, {zid}, FrontKind::Flap, HingeSide::Top); });
+    }
+    m.exec(at);
+}
+
+// Панель в точке курсора: стойка (по X) или полка (по Z) делит нишу там, куда указали
+void MainWindow::insertPanelAt(const QString& asmIdQ, const QString& zoneIdQ, bool vertical, double ax, double az) {
+    const Id aid = asmIdQ.toStdString(), zid = zoneIdQ.toStdString();
+    const ZoneBox* zb = ctl_->zoneBox(aid, zid);
+    const Assembly* a = ctl_->project().assembly(aid);
+    if (!zb || !a) return;
+    double pos = vertical ? ax : az;
+    if (vertical && a->mirrored) pos = a->params.get("W") - ax;
+    double t = 16;
+    if (auto it = a->materialSlots.find("body"); it != a->materialSlots.end())
+        if (const Material* m = ctl_->project().material(it->second)) t = m->thickness;
+    const double at = (vertical ? pos - zb->x0 : pos - zb->z0) - t / 2;   // ниша до панели — в свету
+    const double minZ = ctl_->project().methodOf(*a).minZone;
+    const double span = vertical ? zb->x1 - zb->x0 : zb->z1 - zb->z0;
+    if (at < minZ || span - at - t < minZ) {
+        statusBar()->showMessage(QString("Слишком близко к краю ниши: остаток меньше %1 мм").arg(minZ, 0, 'f', 0), 4000);
+        return;
+    }
+    if (!ctl_->splitZoneCmd(aid, zid, vertical ? SplitAxis::X : SplitAxis::Z, 2, std::round(at)))
+        statusBar()->showMessage("Панель ставится в пустую нишу (без деления)", 4000);
 }
 
 }  // namespace f3d

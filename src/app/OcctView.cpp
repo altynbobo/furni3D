@@ -18,6 +18,7 @@
 #include <BRepBndLib.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
+#include <BRepBuilderAPI_Transform.hxx>
 #include <Bnd_Box.hxx>
 #include <Graphic3d_BSDF.hxx>
 #include <Graphic3d_MaterialAspect.hxx>
@@ -223,6 +224,8 @@ void OcctView::clearScene() {
     enteredFrame_.Nullify();
     grabMarker_.Nullify();
     targetMarker_.Nullify();
+    zoneHover_.Nullify();
+    zoneSel_.Nullify();
     roomHandles_.clear();
     roomPreview_.clear();
     handlesRoom_.clear();
@@ -1195,6 +1198,22 @@ void OcctView::finishGuideDrag(double shift) {
 void OcctView::mousePressEvent(QMouseEvent* e) {
     if (view_.IsNull()) return;
     const Graphic3d_Vec2i pos = pixelPos(this, e->position());
+    // Режим «Ниши»: щелчок по нише — выбор, правый — меню действий (средняя кнопка — вращение, как обычно)
+    if (zoneMode_ && (e->button() == Qt::LeftButton || e->button() == Qt::RightButton) && guideTool_ == GuideTool::None && !ruler_) {
+        double l[3];
+        const int i = zoneAt(pos, l);
+        if (i >= 0) {
+            const ZoneView& z = zones_[size_t(i)];
+            setFocus();
+            if (e->button() == Qt::LeftButton) {
+                emit zonePicked(z.asmId, z.zoneId, e->modifiers() & Qt::ControlModifier);
+            } else {
+                emit zonePicked(z.asmId, z.zoneId, false);
+                emit zoneMenuRequested(z.asmId, z.zoneId, e->globalPosition().toPoint(), l[0], l[2]);
+            }
+            return;
+        }
+    }
     // Инструмент вспомогательных линий: щелчок задаёт точку
     if (guideTool_ != GuideTool::None && e->button() == Qt::LeftButton) {
         const GuidePlane pl = currentPlane();
@@ -1434,6 +1453,12 @@ void OcctView::mouseReleaseEvent(QMouseEvent* e) {
 }
 
 void OcctView::keyPressEvent(QKeyEvent* e) {
+    // «Ниши»: V — стойка, H — полка в точке курсора (панель встаёт в нишу и упирается в её границы)
+    if (zoneMode_ && (e->key() == Qt::Key_V || e->key() == Qt::Key_H) && hoverZone_ >= 0 && hoverZone_ < int(zones_.size())) {
+        const ZoneView& z = zones_[size_t(hoverZone_)];
+        emit zoneInsertRequested(z.asmId, z.zoneId, e->key() == Qt::Key_V, hoverLocal_[0], hoverLocal_[2]);
+        return;
+    }
     if (roomDrag_ || roomCand_) {
         if (e->key() == Qt::Key_Escape) {
             roomDrag_ = roomCand_ = false;
@@ -1605,6 +1630,24 @@ void OcctView::keyPressEvent(QKeyEvent* e) {
 void OcctView::mouseMoveEvent(QMouseEvent* e) {
     if (view_.IsNull()) return;
     const Graphic3d_Vec2i pos = pixelPos(this, e->position());
+    if (zoneMode_ && !(e->buttons() & (Qt::LeftButton | Qt::MiddleButton | Qt::RightButton))) {
+        const int i = zoneAt(pos, hoverLocal_);
+        if (i != hoverZone_) {
+            hoverZone_ = i;
+            if (i >= 0) {
+                showZoneBox(zoneHover_, i, Quantity_Color(0.25, 0.75, 1.0, Quantity_TOC_sRGB), 0.8);
+                const ZoneView& z = zones_[size_t(i)];
+                emit dragInfo(QString("%1 · %2 × %3 × %4 мм · щелчок — выбрать, правый — действия, V/H — стойка/полка в точке курсора")
+                                  .arg(z.name)
+                                  .arg(z.hi[0] - z.lo[0], 0, 'f', 0).arg(z.hi[2] - z.lo[2], 0, 'f', 0).arg(z.hi[1] - z.lo[1], 0, 'f', 0));
+            } else {
+                if (!zoneHover_.IsNull()) { ctx_->Remove(zoneHover_, false); zoneHover_.Nullify(); }
+                emit dragInfo(QString());
+            }
+            view_->Invalidate();
+            update();
+        }
+    }
     if (roomCand_ && (e->buttons() & Qt::LeftButton)) {
         if (!roomDrag_) {
             const Graphic3d_Vec2i d = pos - dragPressPx_;
@@ -1935,6 +1978,104 @@ bool OcctView::nearestCharPoint(const Graphic3d_Vec2i& pos, CharPt& out) const {
         if (d < best) { best = d; out = c; found = true; }
     }
     return found;
+}
+
+// ================= режим «Ниши» =================
+
+void OcctView::setZoneMode(bool on) {
+    zoneMode_ = on;
+    hoverZone_ = -1;
+    if (!zoneHover_.IsNull()) { ctx_->Remove(zoneHover_, false); zoneHover_.Nullify(); }
+    if (!zoneSel_.IsNull()) { ctx_->Remove(zoneSel_, false); zoneSel_.Nullify(); }
+    applyGhost(on);
+    if (on) setSelectedZone(selZoneAsm_, selZone_);
+    emit dragInfo(on ? "Ниши: наведите на нишу — подсветится; щелчок — выбрать, правый — действия; N — выход" : QString());
+    view_->Invalidate();
+    update();
+}
+
+void OcctView::setZones(const std::vector<ZoneView>& z, const QSet<QString>& ghostIds) {
+    if (zoneMode_) applyGhost(false);
+    zones_ = z;
+    ghost_ = ghostIds;
+    hoverZone_ = -1;
+    if (!zoneHover_.IsNull()) { ctx_->Remove(zoneHover_, false); zoneHover_.Nullify(); }
+    if (zoneMode_) {
+        applyGhost(true);
+        setSelectedZone(selZoneAsm_, selZone_);
+    }
+}
+
+void OcctView::applyGhost(bool on) {
+    for (const auto& id : ghost_)
+        if (auto it = shapes_.find(id); it != shapes_.end()) {
+            if (on) ctx_->SetTransparency(it.value(), 0.85, false);
+            else ctx_->UnsetTransparency(it.value(), false);
+        }
+}
+
+void OcctView::setSelectedZone(const QString& asmId, const QString& zoneId) {
+    selZoneAsm_ = asmId;
+    selZone_ = zoneId;
+    if (!zoneSel_.IsNull()) { ctx_->Remove(zoneSel_, false); zoneSel_.Nullify(); }
+    if (zoneMode_)
+        for (size_t i = 0; i < zones_.size(); ++i)
+            if (zones_[i].asmId == asmId && zones_[i].zoneId == zoneId)
+                showZoneBox(zoneSel_, int(i), Quantity_Color(1.0, 0.6, 0.15, Quantity_TOC_sRGB), 0.7);
+    view_->Invalidate();
+    update();
+}
+
+void OcctView::showZoneBox(Handle(AIS_InteractiveObject)& h, int idx, const Quantity_Color& c, double transp) {
+    if (!h.IsNull()) ctx_->Remove(h, false);
+    const ZoneView& z = zones_[size_t(idx)];
+    const double e = 0.5;   // чуть меньше ниши — не мерцает на гранях деталей
+    if (z.hi[0] - z.lo[0] < 2 * e || z.hi[1] - z.lo[1] < 2 * e || z.hi[2] - z.lo[2] < 2 * e) return;
+    TopoDS_Shape box = BRepPrimAPI_MakeBox(gp_Pnt(z.lo[0] + e, z.lo[1] + e, z.lo[2] + e), gp_Pnt(z.hi[0] - e, z.hi[1] - e, z.hi[2] - e)).Shape();
+    box = BRepBuilderAPI_Transform(box, z.toWorld, true).Shape();
+    Handle(AIS_Shape) s = new AIS_Shape(box);
+    s->SetColor(c);
+    s->SetTransparency(transp);
+    s->SetDisplayMode(AIS_Shaded);
+    ctx_->Display(s, AIS_Shaded, -1, false);
+    ctx_->Deactivate(s);
+    h = s;
+}
+
+// Ниша-лист под курсором: луч из камеры в осях изделия, ближайшее пересечение с габаритом ниши
+int OcctView::zoneAt(const Graphic3d_Vec2i& pos, double local[3]) const {
+    Standard_Real X, Y, Z, Vx, Vy, Vz;
+    view_->ConvertWithProj(pos.x(), pos.y(), X, Y, Z, Vx, Vy, Vz);
+    int best = -1;
+    double bestT = 1e300;
+    for (size_t i = 0; i < zones_.size(); ++i) {
+        const ZoneView& z = zones_[i];
+        if (!z.leaf) continue;
+        const gp_Trsf inv = z.toWorld.Inverted();
+        gp_Pnt o(X, Y, Z);
+        gp_Vec d(Vx, Vy, Vz);
+        o.Transform(inv);
+        d.Transform(inv);
+        const double O[3] = {o.X(), o.Y(), o.Z()}, D[3] = {d.X(), d.Y(), d.Z()};
+        double t0 = -1e300, t1 = 1e300;
+        bool ok = true;
+        for (int k = 0; k < 3 && ok; ++k) {
+            if (std::fabs(D[k]) < 1e-12) { ok = O[k] >= z.lo[k] && O[k] <= z.hi[k]; continue; }
+            double a = (z.lo[k] - O[k]) / D[k], b = (z.hi[k] - O[k]) / D[k];
+            if (a > b) std::swap(a, b);
+            t0 = std::max(t0, a);
+            t1 = std::min(t1, b);
+            ok = t0 <= t1;
+        }
+        if (!ok) continue;
+        if (t0 < bestT) {
+            bestT = t0;
+            best = int(i);
+            // точка входа луча в нишу — «точка курсора» в осях изделия
+            for (int k = 0; k < 3; ++k) local[k] = std::clamp(O[k] + D[k] * t0, z.lo[k], z.hi[k]);
+        }
+    }
+    return best;
 }
 
 // ================= анимация фасадов =================

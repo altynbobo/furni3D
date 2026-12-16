@@ -35,6 +35,13 @@ struct DimPick {
     double x = 0, y = 0, z = 0;
 };
 struct DimView { QString id; gp_Pnt a, b; };
+// Ниша изделия в 3D: габарит в свету в осях изделия и переход в мир
+struct ZoneView {
+    QString asmId, zoneId, name;
+    bool leaf = true;
+    double lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0};   // координаты изделия
+    gp_Trsf toWorld;
+};
 // Анимация фасадов: дверь поворачивается вокруг оси петель, ящик выдвигается
 struct FrontAnim {
     QString partId;
@@ -84,6 +91,11 @@ public:
     // Позиционирование «точка к точке»: точка детали → точка другой детали того же изделия
     void setMateMode(bool on);
     bool mateMode() const { return mate_; }
+    // Режим «Ниши»: ниши подсвечиваются под курсором, щелчок — выбор, правый щелчок — меню; фасады прозрачные
+    void setZoneMode(bool on);
+    bool zoneMode() const { return zoneMode_; }
+    void setZones(const std::vector<ZoneView>& z, const QSet<QString>& ghostIds);
+    void setSelectedZone(const QString& asmId, const QString& zoneId);
     // Фасады: задать список и открыть/закрыть с анимацией (animate=false — сразу)
     void setFrontAnims(const std::vector<FrontAnim>& a);
     void setFrontsOpen(bool open, bool animate = true);
@@ -146,6 +158,10 @@ signals:
     void rulerEnded();
     void matePicked(const f3d::DimPick& a, const f3d::DimPick& b);
     void mateEnded();
+    // ниша: щелчок (add — Ctrl), меню (точка щелчка в осях изделия — для «панели здесь»)
+    void zonePicked(const QString& asmId, const QString& zoneId, bool add);
+    void zoneMenuRequested(const QString& asmId, const QString& zoneId, const QPoint& globalPos, double ax, double az);
+    void zoneInsertRequested(const QString& asmId, const QString& zoneId, bool vertical, double ax, double az);
     // Контур помещения изменён мышью (углы/стены на плане)
     void roomContourEdited(const QString& roomId, const std::vector<std::array<double, 2>>& points, const QString& what);
 
@@ -237,6 +253,16 @@ private:
     // линейка
     bool ruler_ = false;
     bool mate_ = false;
+    bool zoneMode_ = false;
+    std::vector<ZoneView> zones_;
+    QSet<QString> ghost_;
+    int hoverZone_ = -1;
+    double hoverLocal_[3] = {0, 0, 0};
+    QString selZoneAsm_, selZone_;
+    Handle(AIS_InteractiveObject) zoneHover_, zoneSel_;
+    int zoneAt(const Graphic3d_Vec2i& pos, double local[3]) const;
+    void showZoneBox(Handle(AIS_InteractiveObject)& h, int idx, const Quantity_Color& c, double transp);
+    void applyGhost(bool on);
     std::vector<FrontAnim> fronts_;
     bool frontsOpen_ = false;
     double frontsT_ = 0;

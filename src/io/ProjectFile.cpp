@@ -232,7 +232,7 @@ bool zoneFromJson(const QJsonObject& o, Zone& z, int depth) {
 
 QJsonObject methodToJson(const ConstructionMethod& m) {
     return QJsonObject{{"id", qs(m.id)}, {"name", qs(m.name)},
-                       {"top", m.top == ConstructionMethod::Mount::Over ? "over" : "between"},
+                       {"top", m.top == ConstructionMethod::Mount::Over ? "over" : m.top == ConstructionMethod::Mount::Rails ? "rails" : "between"},
                        {"bottom", m.bottom == ConstructionMethod::Mount::Over ? "under" : "between"},
                        {"back", m.back == ConstructionMethod::Back::Groove ? "groove" : m.back == ConstructionMethod::Back::None ? "none" : "overlay"},
                        {"backInset", m.backInset}, {"backGrooveOffset", m.backGrooveOffset}, {"backGrooveDepth", m.backGrooveDepth},
@@ -252,7 +252,8 @@ ConstructionMethod methodFromJson(const QJsonObject& o) {
     ConstructionMethod m;
     auto num = [&](const char* k, double& v) { if (o.contains(k)) v = o[k].toDouble(v); };
     m.id = ss(o["id"]); m.name = ss(o["name"]);
-    m.top = o["top"].toString() == "over" ? ConstructionMethod::Mount::Over : ConstructionMethod::Mount::Between;
+    m.top = o["top"].toString() == "over" ? ConstructionMethod::Mount::Over
+          : o["top"].toString() == "rails" ? ConstructionMethod::Mount::Rails : ConstructionMethod::Mount::Between;
     m.bottom = o["bottom"].toString() == "under" ? ConstructionMethod::Mount::Over : ConstructionMethod::Mount::Between;
     const QString b = o["back"].toString(), pl = o["plinth"].toString();
     m.back = b == "groove" ? ConstructionMethod::Back::Groove : b == "none" ? ConstructionMethod::Back::None : ConstructionMethod::Back::Overlay;
@@ -277,7 +278,7 @@ QJsonObject assemblyToJson(const Assembly& a) {
     for (const auto& pr : a.params.all())
         params.append(QJsonObject{{"name", qs(pr.name)}, {"formula", qs(pr.formula)}, {"unit", qs(pr.unit)},
                                   {"label", qs(pr.label)}, {"min", pr.minValue}, {"max", pr.maxValue}});
-    QJsonObject ao{{"id", qs(a.id)}, {"name", qs(a.name)}, {"type", "cabinet"},
+    QJsonObject ao{{"id", qs(a.id)}, {"name", qs(a.name)}, {"type", a.type == AssemblyType::KitchenRow ? "kitchenRow" : "cabinet"},
                    {"placement", placementToJson(a.placement)}, {"params", params},
                    {"materialSlots", mapToJson(a.materialSlots)}, {"edgeSlots", mapToJson(a.edgeSlots)},
                    {"visible", a.visible}, {"locked", a.locked}, {"mirrored", a.mirrored}};
@@ -308,6 +309,20 @@ QJsonObject assemblyToJson(const Assembly& a) {
         ao["fronts"] = fr;
     }
     if (!a.methodId.empty()) ao["method"] = qs(a.methodId);
+    if (a.module != KitchenModule::None) {
+        static const char* mods[] = {"none", "base", "baseDrawers", "sink", "oven", "dishwasher", "corner", "wall", "wallDryer",
+                                     "wallHood", "wallCorner", "tall", "fridge", "filler"};
+        ao["kitchenModule"] = mods[int(a.module)];
+        if (!a.kitchenRow.empty()) ao["kitchenRow"] = qs(a.kitchenRow);
+    }
+    if (a.type == AssemblyType::KitchenRow) {
+        QJsonArray b, w;
+        for (const auto& id : a.row.base) b.append(qs(id));
+        for (const auto& id : a.row.wall) w.append(qs(id));
+        ao["row"] = QJsonObject{{"standard", qs(a.row.standardId)}, {"base", b}, {"wall", w}, {"wallStart", a.row.wallStart},
+                                {"baseStart", a.row.baseStart}, {"length", a.row.length}, {"countertop", a.row.countertop},
+                                {"plinth", a.row.plinth}, {"wallPanel", a.row.wallPanel}, {"counterMaterial", qs(a.row.counterMaterial)}};
+    }
     if (!a.overrides.empty()) {
         QJsonObject pe;
         for (const auto& [k, e] : a.overrides) {
@@ -353,7 +368,8 @@ QJsonObject assemblyToJson(const Assembly& a) {
 Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
     Assembly a;
     a.id = ss(o["id"]); a.name = ss(o["name"]);
-    if (o["type"].toString() != "cabinet")
+    if (o["type"].toString() == "kitchenRow") a.type = AssemblyType::KitchenRow;
+    else if (o["type"].toString() != "cabinet")
         diag.add(Severity::Warning, "file.asmType", "Неизвестный тип изделия «" + ss(o["type"]) + "» — открыт как шкаф", a.id);
     a.placement = placementFromJson(o["placement"].toObject());
     for (const auto& pv : o["params"].toArray()) {
@@ -419,6 +435,22 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
     }
     pruneFronts(a);
     a.methodId = ss(o["method"]);
+    if (o.contains("kitchenModule")) {
+        static const char* mods[] = {"none", "base", "baseDrawers", "sink", "oven", "dishwasher", "corner", "wall", "wallDryer",
+                                     "wallHood", "wallCorner", "tall", "fridge", "filler"};
+        const QString km = o["kitchenModule"].toString();
+        for (int i = 0; i < 14; ++i) if (km == mods[i]) a.module = KitchenModule(i);
+        a.kitchenRow = ss(o["kitchenRow"]);
+    }
+    if (a.type == AssemblyType::KitchenRow) {
+        const QJsonObject r = o["row"].toObject();
+        a.row.standardId = ss(r["standard"]);
+        for (const auto& v : r["base"].toArray()) a.row.base.push_back(ss(v));
+        for (const auto& v : r["wall"].toArray()) a.row.wall.push_back(ss(v));
+        a.row.wallStart = r["wallStart"].toDouble(0); a.row.baseStart = r["baseStart"].toDouble(0); a.row.length = r["length"].toDouble(0);
+        a.row.countertop = r["countertop"].toBool(true); a.row.plinth = r["plinth"].toBool(true); a.row.wallPanel = r["wallPanel"].toBool(true);
+        a.row.counterMaterial = ss(r["counterMaterial"]);
+    }
     const QJsonObject pe = o["overrides"].toObject();
     for (auto it = pe.begin(); it != pe.end(); ++it) {
         const QJsonObject x = it.value().toObject();
@@ -503,6 +535,14 @@ QJsonObject projectToJson(const Project& p) {
     QJsonArray methods;
     for (const auto& m : p.methods) methods.append(methodToJson(m));
     root["methods"] = methods;
+    QJsonArray ks;
+    for (const auto& k : p.kitchenStandards)
+        ks.append(QJsonObject{{"id", qs(k.id)}, {"name", qs(k.name)}, {"counterTop", k.counterTop}, {"counterThickness", k.counterThickness},
+                              {"counterOverhang", k.counterOverhang}, {"baseDepth", k.baseDepth}, {"plinth", k.plinth},
+                              {"plinthInset", k.plinthInset}, {"wallBottom", k.wallBottom}, {"wallHeight", k.wallHeight},
+                              {"wallDepth", k.wallDepth}, {"tallHeight", k.tallHeight}, {"wallPanel", k.wallPanel},
+                              {"hoodClearance", k.hoodClearance}});
+    root["kitchenStandards"] = ks;
 
     QJsonObject rules;
     for (const auto& [k, r] : p.rules)
@@ -670,6 +710,19 @@ bool projectFromJson(QJsonObject root, Project& out, Diagnostics& diag) {
         p.hardware = defaultHardwareCatalog();  // проект до каталога фурнитуры
         diag.add(Severity::Info, "file.migrate", "Добавлен стартовый каталог фурнитуры и крепежа");
     }
+    p.kitchenStandards.clear();
+    for (const auto& v : root["kitchenStandards"].toArray()) {
+        const QJsonObject o = v.toObject();
+        KitchenStandard k;
+        auto num = [&](const char* key, double& x) { if (o.contains(key)) x = o[key].toDouble(x); };
+        k.id = ss(o["id"]); k.name = ss(o["name"]);
+        num("counterTop", k.counterTop); num("counterThickness", k.counterThickness); num("counterOverhang", k.counterOverhang);
+        num("baseDepth", k.baseDepth); num("plinth", k.plinth); num("plinthInset", k.plinthInset); num("wallBottom", k.wallBottom);
+        num("wallHeight", k.wallHeight); num("wallDepth", k.wallDepth); num("tallHeight", k.tallHeight); num("wallPanel", k.wallPanel);
+        num("hoodClearance", k.hoodClearance);
+        if (!k.id.empty()) p.kitchenStandards.push_back(k);
+    }
+    if (p.kitchenStandards.empty()) p.kitchenStandards.push_back(defaultKitchenStandard());
     p.methods.clear();
     for (const auto& v : root["methods"].toArray()) p.methods.push_back(methodFromJson(v.toObject()));
     if (p.methods.empty()) p.methods.push_back(defaultMethod());

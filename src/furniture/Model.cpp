@@ -95,6 +95,11 @@ const char* roleName(PartRole r) {
         case PartRole::DrawerBack: return "Задняя стенка ящика";
         case PartRole::DrawerBottom: return "Дно ящика";
         case PartRole::Glass: return "Стекло фасада";
+        case PartRole::Rail: return "Царга";
+        case PartRole::Countertop: return "Столешница";
+        case PartRole::WallPanel: return "Стеновая панель";
+        case PartRole::Filler: return "Доборная панель";
+        case PartRole::Appliance: return "Техника";
     }
     return "";
 }
@@ -107,6 +112,7 @@ const char* hardwareName(HardwareKind k) {
         case HardwareKind::Confirmat: return "Конфирмат";
         case HardwareKind::ShelfPin: return "Полкодержатель";
         case HardwareKind::Leg: return "Опора";
+        case HardwareKind::Appliance: return "Техника";
     }
     return "";
 }
@@ -199,7 +205,14 @@ Project makeDefaultProject() {
     Project p;
     p.info.id = newId();
     p.rules = defaultRules();
-    p.methods = {defaultMethod()};
+    ConstructionMethod km = defaultMethod();
+    km.id = "method.kitchen";
+    km.name = "Кухня: царги у нижних, опоры, накладные фасады";
+    km.top = ConstructionMethod::Mount::Rails;
+    km.plinth = ConstructionMethod::Plinth::Legs;
+    km.plinthHeight = 100;
+    p.methods = {defaultMethod(), km};
+    p.kitchenStandards = {defaultKitchenStandard()};
     p.hardware = defaultHardwareCatalog();
 
     auto mat = [&](const char* name, MaterialKind k, double t, const char* color, double rough, bool grain,
@@ -220,6 +233,19 @@ Project makeDefaultProject() {
     glass.id = newId(); glass.name = "Стекло 4 прозрачное"; glass.kind = MaterialKind::Glass; glass.thickness = 4;
     glass.color = "#d7ecec"; glass.roughness = 0.05; glass.density = 2500; glass.pricePerM2 = 1800;
     p.materials.push_back(glass);
+    Material ct;
+    ct.id = newId(); ct.name = "Столешница 38 Дуб"; ct.kind = MaterialKind::HPL; ct.thickness = 38;
+    ct.color = "#b89a74"; ct.roughness = 0.4; ct.density = 700; ct.pricePerM2 = 3500; ct.sheetLength = 4100; ct.sheetWidth = 600;
+    ct.hasGrain = true;
+    p.materials.push_back(ct);
+    Material wp;
+    wp.id = newId(); wp.name = "Стеновая панель 6"; wp.kind = MaterialKind::HPL; wp.thickness = 6;
+    wp.color = "#e8e2d6"; wp.roughness = 0.3; wp.density = 1200; wp.pricePerM2 = 1500; wp.sheetLength = 4100; wp.sheetWidth = 600;
+    p.materials.push_back(wp);
+    Material steel;
+    steel.id = newId(); steel.name = "Техника (нерж. сталь)"; steel.kind = MaterialKind::Metal; steel.thickness = 1;
+    steel.color = "#a7abb0"; steel.roughness = 0.25; steel.metallic = 0.9; steel.density = 0; steel.pricePerM2 = 0;
+    p.materials.push_back(steel);
 
     auto edge = [&](const char* name, double t, double w, double price) {
         EdgeBand e; e.id = newId(); e.name = name; e.thickness = t; e.width = w; e.pricePerM = price;
@@ -243,6 +269,47 @@ Zone* Zone::parentOf(const Id& zid, int* index) {
         if (Zone* p = kids[i].parentOf(zid, index)) return p;
     }
     return nullptr;
+}
+
+KitchenStandard defaultKitchenStandard() {
+    KitchenStandard s;
+    s.id = "kitchen.std850";
+    return s;
+}
+
+const KitchenStandard& Project::kitchenStandard(const Id& id) const {
+    static const KitchenStandard fallback = defaultKitchenStandard();
+    for (const auto& s : kitchenStandards) if (s.id == id) return s;
+    return kitchenStandards.empty() ? fallback : kitchenStandards.front();
+}
+
+const char* kitchenModuleName(KitchenModule m) {
+    switch (m) {
+        case KitchenModule::None: return "";
+        case KitchenModule::Base: return "Тумба";
+        case KitchenModule::BaseDrawers: return "Тумба с ящиками";
+        case KitchenModule::Sink: return "Тумба под мойку";
+        case KitchenModule::Oven: return "Тумба под духовку";
+        case KitchenModule::Dishwasher: return "Посудомоечная машина";
+        case KitchenModule::Corner: return "Угловая тумба";
+        case KitchenModule::Wall: return "Навесной шкаф";
+        case KitchenModule::WallDryer: return "Навесной с сушкой";
+        case KitchenModule::WallHood: return "Навесной над вытяжкой";
+        case KitchenModule::WallCorner: return "Угловой навесной";
+        case KitchenModule::Tall: return "Пенал";
+        case KitchenModule::Fridge: return "Пенал под холодильник";
+        case KitchenModule::Filler: return "Доборная панель";
+    }
+    return "";
+}
+
+KitchenLine kitchenLine(KitchenModule m) {
+    switch (m) {
+        case KitchenModule::Wall: case KitchenModule::WallDryer: case KitchenModule::WallHood: case KitchenModule::WallCorner:
+            return KitchenLine::Wall;
+        case KitchenModule::Tall: case KitchenModule::Fridge: return KitchenLine::Tall;
+        default: return KitchenLine::Base;
+    }
 }
 
 const char* drawerBoxName(int t) {

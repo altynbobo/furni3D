@@ -65,7 +65,7 @@ struct Placement {
     double rotZ = 0;             // поворот вокруг вертикали, градусы
 };
 
-enum class AssemblyType { Cabinet };
+enum class AssemblyType { Cabinet, KitchenRow };   // KitchenRow — ряд кухни: раскладывает модули, строит столешницу и цоколь
 
 // Ориентация плиты (как в Базисе): горизонтальная, фронтальная, вертикальная.
 // Локальные оси детали: u — длина, v — ширина, w — толщина.
@@ -131,7 +131,7 @@ struct Zone {
     Zone* parentOf(const Id& zid, int* index = nullptr);
 };
 
-enum class FrontKind { Door, DoorPair, Flap, Drawer };   // дверь, пара дверей, откидной, фасад ящика
+enum class FrontKind { Door, DoorPair, Flap, Drawer, Fixed };   // дверь, пара, откидной, фасад ящика, глухая панель
 enum class HingeSide { Auto, Left, Right, Top };
 
 // Вид и поведение фасада — одинаково для двери, откидного и фасада ящика; всё «по умолчанию» берётся из метода
@@ -180,7 +180,7 @@ struct Front {
 struct ConstructionMethod {
     Id id;
     std::string name = "Стандарт";
-    enum class Mount { Between, Over };            // крыша/дно между боковинами или на/под боковинами
+    enum class Mount { Between, Over, Rails };     // между боковинами, на/под боковинами, царги (крыша нижних модулей кухни)
     Mount top = Mount::Between, bottom = Mount::Between;
     enum class Back { Overlay, Groove, None };     // задняя стенка накладная, в паз, без неё
     Back back = Back::Overlay;
@@ -207,6 +207,45 @@ struct ConstructionMethod {
     std::map<std::string, Id> hardware;   // фурнитура по умолчанию: hinge, runner, handle, confirmat, dowel, shelfPin
 };
 ConstructionMethod defaultMethod();
+
+// ===================== Кухня =====================
+// Стандарт кухни (библиотека проекта): размеры, от которых строятся все модули ряда. Свои наборы — для своих кухонь.
+// Метод конструирования по-прежнему решает стыки; стандарт — только высоты, глубины и подвес.
+struct KitchenStandard {
+    Id id;
+    std::string name = "Стандарт 850";
+    double counterTop = 850;        // верх столешницы от пола
+    double counterThickness = 38;
+    double counterOverhang = 40;    // свес столешницы спереди от корпуса (над фасадом)
+    double baseDepth = 560;         // глубина корпуса нижних модулей
+    double plinth = 100;            // высота опор / цоколя
+    double plinthInset = 50;        // цоколь от переднего края корпуса
+    double wallBottom = 1400;       // низ навесных от пола
+    double wallHeight = 720;
+    double wallDepth = 300;
+    double tallHeight = 2120;       // высота пеналов (обычно = верх навесных)
+    double wallPanel = 6;           // стеновая панель между столешницей и навесными (0 — нет)
+    double hoodClearance = 650;     // от варочной до низа вытяжки / навесного
+};
+KitchenStandard defaultKitchenStandard();
+
+// Тип кухонного модуля: задаёт стартовое дерево ниш, технику и линию (нижняя, верхняя, пенал)
+enum class KitchenModule { None, Base, BaseDrawers, Sink, Oven, Dishwasher, Corner, Wall, WallDryer, WallHood, WallCorner, Tall, Fridge, Filler };
+const char* kitchenModuleName(KitchenModule m);
+enum class KitchenLine { Base, Wall, Tall };
+KitchenLine kitchenLine(KitchenModule m);
+
+// Ряд кухни (изделие типа KitchenRow): модули по порядку вдоль стены, столешница, цоколь, стеновая панель
+struct KitchenRowData {
+    Id standardId;                  // пусто — первый стандарт библиотеки
+    std::vector<Id> base;           // нижние и пеналы — слева направо
+    std::vector<Id> wall;           // навесные — слева направо
+    double wallStart = 0;           // отступ навесных от начала ряда
+    double length = 0;              // длина места у стены (0 — по модулям); остаток — доборной панелью
+    double baseStart = 0;           // отступ нижних от начала ряда (угол: место под соседний ряд)
+    bool countertop = true, plinth = true, wallPanel = true;
+    Id counterMaterial;             // пусто — «Столешница» из библиотеки
+};
 
 // Свойства конкретной детали поверх метода: материал, кромка, отверстия
 struct PartOverride {
@@ -259,6 +298,10 @@ struct Assembly {
     std::vector<CustomPart> customParts;        // свободные детали, не делящие ниш
     std::map<std::string, Id> hardwareSlots;    // замена фурнитуры метода для этого изделия (пусто — как в методе)
     std::vector<PartMate> mates;                // связи «точка к точке» (для свободных деталей)
+    // кухня: модуль — тип и ряд; ряд — состав и настройки
+    KitchenModule module = KitchenModule::None;
+    Id kitchenRow;
+    KitchenRowData row;
     const PartMate* mateOf(const std::string& roleKey) const {
         for (const auto& m : mates) if (m.part == roleKey) return &m;
         return nullptr;
@@ -375,6 +418,8 @@ struct Project {
     std::vector<ModelDim> dims;              // ручные размеры в модели
     std::vector<HardwareDef> hardware;       // каталог фурнитуры и крепежа проекта
     std::vector<ConstructionMethod> methods; // методы конструирования
+    std::vector<KitchenStandard> kitchenStandards;   // стандарты кухни
+    const KitchenStandard& kitchenStandard(const Id& id) const;
     std::vector<DrawingSheetDef> drawings;   // листы чертежей проекта
     DrawingStyle drawingStyle = defaultDrawingStyle();
 
@@ -401,7 +446,9 @@ const char* orientName(PanelOrient o);
 
 
 enum class PartRole { Side, Top, Bottom, Partition, Shelf, Divider, Back, Plinth, Door,
-                      DrawerFront, DrawerSide, DrawerBack, DrawerBottom, Glass };   // Glass — стекло рамочного фасада
+                      DrawerFront, DrawerSide, DrawerBack, DrawerBottom, Glass,   // Glass — стекло рамочного фасада
+                      Rail, Countertop, WallPanel, Filler,                        // царга, столешница, стеновая, доборная
+                      Appliance };                                                // техника — габарит, не в раскрой
 const char* roleName(PartRole r);
 
 struct Part {
@@ -429,7 +476,7 @@ struct Part {
     std::array<double, 3> extent() const;
 };
 
-enum class HardwareKind { Hinge, Runner, Handle, Confirmat, ShelfPin, Leg };
+enum class HardwareKind { Hinge, Runner, Handle, Confirmat, ShelfPin, Leg, Appliance };
 const char* hardwareName(HardwareKind k);
 
 struct HardwareItem {

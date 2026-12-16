@@ -1,6 +1,7 @@
 #include "CabinetGenerator.h"
 #include "furniture/Joints.h"
 #include "furniture/Layout.h"
+#include "furniture/Kitchen.h"
 
 #include <map>
 
@@ -102,6 +103,22 @@ struct Ctx {
             h.article = d->article;
         }
         g.hardware.push_back(h);
+    }
+    // техника: габарит (деталь роли Appliance — в 3D и проверках, не в раскрое) + строка в ведомости
+    Part& appliance(const std::string& key, const std::string& name, double x0, double y0, double z0, double w, double d, double h) {
+        Part p;
+        p.id = derivedId(a.id, "app." + key);
+        p.roleKey = "app." + key;
+        p.role = PartRole::Appliance;
+        p.name = name;
+        p.assemblyId = a.id;
+        for (const auto& m : prj.materials) if (m.kind == MaterialKind::Metal) { p.materialId = m.id; break; }
+        p.orient = PanelOrient::Horizontal;
+        p.x0 = x0; p.y0 = y0; p.z0 = z0;
+        p.length = w; p.width = d; p.thickness = h;
+        g.parts.push_back(p);
+        hwDef(HardwareKind::Appliance, "app." + key, nullptr, name, "", p.id, 1);
+        return g.parts.back();
     }
     void hwDef(HardwareKind k, const std::string& key, const HardwareDef* d, const std::string& name, const std::string& art,
                const Id& host, int qty, double len = 0) {
@@ -676,6 +693,11 @@ struct Builder {
             lift(P_(fk), L, fk);
             return;
         }
+        if (f.kind == FrontKind::Fixed) {   // глухая (фальш-) панель: без петель и ручки, крепится к корпусу
+            facadePart(fk, PartRole::Door, "Фальш-панель", L, x0, z0, fw, dh, false, f.id, f.zones.front());
+            c.hwDef(HardwareKind::Handle, "fix." + fk, nullptr, "Крепление фальш-панели (уголок)", "FIX", P_(fk).id, 2);
+            return;
+        }
         const bool pair = f.kind == FrontKind::DoorPair || (f.hinge == HingeSide::Auto && fw > M.doorMaxWidth);
         const int doors = pair ? 2 : 1;
         const double dw = pair ? (fw - gap) / 2 : fw;
@@ -725,11 +747,194 @@ struct Builder {
 };
 }  // namespace
 
+// ===================== кухня: техника в модулях и ряд =====================
+static double zoneHeight(const GeneratedAssembly& g, const Id& zid) {
+    for (const auto& z : g.zones) if (z.id == zid) return z.z1 - z.z0;
+    return 0;
+}
+
+static void kitchenExtras(const Project& prj, const Assembly& a, GeneratedAssembly& g, Ctx& c, const KitchenStandard& KS,
+                          double W, double H, double D, double t) {
+    (void)prj;
+    const double yc = (KS.baseDepth - KS.counterOverhang) / 2;   // середина столешницы по глубине (от фасада корпуса)
+    switch (a.module) {
+        case KitchenModule::Sink: {
+            const double w = std::min(480.0, W - 120), d = 430, h = 180;
+            if (w < 300) { g.diag.add(Severity::Warning, "kitchen.sink", "«" + a.name + "»: мойка в модуль уже 420 мм не помещается", a.id); break; }
+            c.appliance("sink", "Мойка врезная " + mm(w) + "×" + mm(d), (W - w) / 2, yc - d / 2, H + KS.counterThickness - h, w, d, h);
+            break;
+        }
+        case KitchenModule::Oven: {
+            if (W < 596) { g.diag.add(Severity::Error, "kitchen.oven", "«" + a.name + "»: духовке нужна ниша от 600 мм (сейчас " + mm(W) + ")", a.id); break; }
+            // корпус духовки 560 в нише, лицевая панель 595 — перед корпусом модуля
+            c.appliance("oven", "Духовой шкаф (встраиваемый) 595×595", (W - 556) / 2, 0, KS.plinth + t + 1, 556, std::min(530.0, D - 40), 585);
+            c.appliance("oven.face", "Лицевая панель духовки", (W - 595) / 2, -19, KS.plinth + t + 1, 595, 18, 595);
+            c.appliance("hob", "Варочная панель 580×510", (W - 580) / 2, yc - 255, H + KS.counterThickness, 580, 510, 6);
+            break;
+        }
+        case KitchenModule::WallHood:
+            c.appliance("hood", "Вытяжка встраиваемая", std::max(0.0, (W - 560) / 2), 10, -80, std::min(560.0, W), 280, 80);
+            break;
+        case KitchenModule::WallDryer:
+            c.hwDef(HardwareKind::Appliance, "dryer", nullptr, "Сушка для посуды " + mm(W - 2 * t) + " мм", "DRY", g.parts.front().id, 1);
+            break;
+        case KitchenModule::Fridge: {
+            const double zh = a.root.leaf() ? 0 : zoneHeight(g, a.root.kids[0].id);
+            if (zh < 1700) g.diag.add(Severity::Warning, "kitchen.fridge", "«" + a.name + "»: ниша под холодильник " + mm(zh) + " мм — обычно нужно 1780–1780+", a.id);
+            const double w = std::min(560.0, W - 2 * t - 4);
+            if (zh > 100) c.appliance("fridge", "Холодильник встраиваемый", (W - w) / 2, 4, KS.plinth + t + 2, w, std::min(545.0, D - 20), zh - 4);
+            break;
+        }
+        default: break;
+    }
+}
+
+void generateKitchenRow(const Project& prj, Assembly& a, GeneratedAssembly& g) {
+    Ctx c{prj, a, g};
+    const KitchenStandard& KS = prj.kitchenStandard(a.row.standardId);
+    auto byKind = [&](MaterialKind k, const char* name) -> Id {
+        for (const auto& m : prj.materials) if (m.name.find(name) != std::string::npos) return m.id;
+        for (const auto& m : prj.materials) if (m.kind == k) return m.id;
+        return {};
+    };
+    const Id ctMat = !a.row.counterMaterial.empty() && prj.material(a.row.counterMaterial) ? a.row.counterMaterial : byKind(MaterialKind::HPL, "Столешница");
+    const Id wpMat = byKind(MaterialKind::HPL, "Стеновая");
+    struct Mod { const Assembly* a; double x0, x1; };
+    std::vector<Mod> base, wall;
+    double x = a.row.baseStart;
+    for (const auto& id : a.row.base)
+        if (const Assembly* m = prj.assembly(id)) { const double w = m->params.get("W"); base.push_back({m, x, x + w}); x += w; }
+    double xw = a.row.wallStart;
+    for (const auto& id : a.row.wall)
+        if (const Assembly* m = prj.assembly(id)) { const double w = m->params.get("W"); wall.push_back({m, xw, xw + w}); xw += w; }
+    if (a.row.length > 0 && (x > a.row.length + 0.5 || xw > a.row.length + 0.5))
+        g.diag.add(Severity::Error, "kitchen.length", "«" + a.name + "»: модули (" + mm(std::max(x, xw)) + " мм) длиннее места у стены (" +
+                                                          mm(a.row.length) + " мм)", a.id);
+    // отрезки по модулям: участки между пеналами, каждый — не длиннее листа (делим по стыкам модулей)
+    auto pieces = [&](const std::vector<Mod>& mods, bool skipTall, double maxLen) {
+        std::vector<std::pair<double, double>> out;
+        double s0 = -1, last = -1;
+        for (const auto& m : mods) {
+            const bool tall = kitchenLine(m.a->module) == KitchenLine::Tall;
+            if (skipTall && tall) {
+                if (s0 >= 0) out.push_back({s0, last});
+                s0 = -1;
+                continue;
+            }
+            if (s0 < 0) s0 = m.x0;
+            else if (m.x1 - s0 > maxLen) { out.push_back({s0, m.x0}); s0 = m.x0; }
+            last = m.x1;
+        }
+        if (s0 >= 0) out.push_back({s0, last});
+        return out;
+    };
+    auto add = [&](const std::string& key, PartRole role, const std::string& name, const Id& mat, PanelOrient o,
+                   double x0, double y0, double z0, double len, double wid) -> Part& {
+        Part& p = c.addPart(key, role, name, "body", o, x0, y0, z0, len, wid);
+        if (const Material* m = prj.material(mat)) { p.materialId = mat; p.thickness = m->thickness; }
+        return p;
+    };
+    // столешница с вырезами под мойку и варочную
+    if (a.row.countertop) {
+        const Material* cm = prj.material(ctMat);
+        const double ct = cm ? cm->thickness : KS.counterThickness;
+        if (cm && std::fabs(ct - KS.counterThickness) > 0.5)
+            g.diag.add(Severity::Warning, "kitchen.counter", "«" + a.name + "»: столешница " + mm(ct) + " мм, а стандарт рассчитан на " +
+                                                                 mm(KS.counterThickness) + " мм — высота будет другой", a.id);
+        const double depth = KS.baseDepth + KS.counterOverhang;
+        int n = 0;
+        for (const auto& [p0, p1] : pieces(base, true, cm ? cm->sheetLength - 20 : 4000)) {
+            const std::string key = "counter." + std::to_string(++n);
+            Part& p = add(key, PartRole::Countertop, "Столешница " + std::to_string(n), ctMat, PanelOrient::Horizontal, p0, -KS.counterOverhang,
+                          KS.counterTop - ct, p1 - p0, depth);
+            p.grainAlongLength = true;
+            for (const auto& m : base) {
+                if (m.x0 < p0 - 0.5 || m.x1 > p1 + 0.5) continue;
+                const double W = m.x1 - m.x0, yc = KS.counterOverhang + (KS.baseDepth - KS.counterOverhang) / 2;
+                auto cut = [&](const char* k, double w, double d, const char* purpose) {
+                    Operation op;
+                    op.id = derivedId(p.id, std::string(k) + "." + m.a->id);
+                    op.type = OpType::Groove; op.face = PartFace::A; op.alongU = true; op.through = true;
+                    op.offset = yc; op.width = d; op.depth = ct;
+                    op.start = m.x0 - p0 + (W - w) / 2; op.end = op.start + w;
+                    op.purpose = purpose;
+                    p.ops.push_back(op);
+                };
+                if (m.a->module == KitchenModule::Sink && W >= 420) cut("sink", std::min(490.0, W - 110), 440, "вырез под мойку");
+                if (m.a->module == KitchenModule::Oven && W >= 596) cut("hob", 560, 490, "вырез под варочную панель");
+            }
+        }
+        if (n > 1) g.notes.push_back("Столешница из " + std::to_string(n) + " частей: стыки по модулям (пеналы, длина листа)");
+    }
+    // общий цоколь под нижними модулями и пеналами
+    if (a.row.plinth && KS.plinth >= 30 && !base.empty()) {
+        int n = 0;
+        const Material* bm = prj.material(a.materialSlots.count("body") ? a.materialSlots.at("body") : Id{});
+        for (const auto& [p0, p1] : pieces(base, false, bm ? bm->sheetLength - 20 : 2780))
+            c.addPart("plinth." + std::to_string(++n), PartRole::Plinth, "Цоколь кухни " + std::to_string(n), "body", PanelOrient::Frontal, p0,
+                      KS.plinthInset, 0, p1 - p0, KS.plinth - 3);
+    }
+    // стеновая панель между столешницей и навесными
+    if (a.row.wallPanel && KS.wallPanel > 0 && KS.wallBottom > KS.counterTop + 50) {
+        const Material* wm = prj.material(wpMat);
+        int n = 0;
+        for (const auto& [p0, p1] : pieces(base, true, wm ? wm->sheetLength - 20 : 4000)) {
+            Part& p = add("wallpanel." + std::to_string(++n), PartRole::WallPanel, "Стеновая панель " + std::to_string(n), wpMat, PanelOrient::Frontal,
+                          p0, KS.baseDepth - KS.wallPanel, KS.counterTop, p1 - p0, KS.wallBottom - KS.counterTop);
+            p.thickness = KS.wallPanel;
+            p.y0 = KS.baseDepth - KS.wallPanel;
+        }
+    }
+    // проверки ряда: над варочной — вытяжка или навесной не ниже допустимого
+    for (const auto& b : base) {
+        if (b.a->module != KitchenModule::Oven) continue;
+        for (const auto& w : wall) {
+            if (w.x1 <= b.x0 + 1 || w.x0 >= b.x1 - 1) continue;
+            const double hz = w.a->module == KitchenModule::WallHood ? w.a->placement.z - a.placement.z - 80 : KS.wallBottom;
+            if (hz - KS.counterTop < KS.hoodClearance - 0.5)
+                g.diag.add(Severity::Warning, "kitchen.hood",
+                           "«" + w.a->name + "» над варочной панелью «" + b.a->name + "»: " + mm(hz - KS.counterTop) + " мм от столешницы, нужно от " +
+                               mm(KS.hoodClearance) + (w.a->module == KitchenModule::WallHood ? "" : " (поставьте навесной над вытяжкой)"),
+                           w.a->id, b.a->id);
+        }
+    }
+    // посудомойка — рядом с мойкой (шланги)
+    for (size_t i = 0; i < base.size(); ++i) {
+        if (base[i].a->module != KitchenModule::Dishwasher) continue;
+        const bool near = (i > 0 && base[i - 1].a->module == KitchenModule::Sink) || (i + 1 < base.size() && base[i + 1].a->module == KitchenModule::Sink);
+        if (!near)
+            g.diag.add(Severity::Info, "kitchen.dwSink", "«" + base[i].a->name + "» не рядом с мойкой — проверьте длину шлангов", base[i].a->id);
+    }
+    g.notes.push_back("Ряд кухни: нижних/пеналов " + std::to_string(base.size()) + ", навесных " + std::to_string(wall.size()) + ", стандарт «" + KS.name + "»");
+}
+
 GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
     GeneratedAssembly g;
     g.assemblyId = a.id;
     Ctx c{prj, a, g};
-    const ConstructionMethod& M = prj.methodOf(a);
+    if (a.type == AssemblyType::KitchenRow) {   // ряд кухни: столешница, цоколь, стеновая панель
+        if (evaluateAssembly(prj, a, g.diag)) generateKitchenRow(prj, a, g);
+        return g;
+    }
+    // кухонный модуль: размеры (цоколь, крыша) — от стандарта и линии поверх метода; стыки — от метода
+    ConstructionMethod M = prj.methodOf(a);
+    const bool kitchen = a.module != KitchenModule::None;
+    const Assembly* rowA = kitchen ? prj.assembly(a.kitchenRow) : nullptr;
+    const KitchenStandard& KS = prj.kitchenStandard(rowA ? rowA->row.standardId : Id{});
+    if (kitchen) {
+        M.minZone = std::min(M.minZone, 50.0);   // узкие фальш-панели (над духовкой) — норма
+        const KitchenLine line = kitchenLine(a.module);
+        if (line == KitchenLine::Wall) {
+            M.plinth = ConstructionMethod::Plinth::None;
+            if (M.top == ConstructionMethod::Mount::Rails) M.top = ConstructionMethod::Mount::Between;
+        } else {
+            M.plinth = ConstructionMethod::Plinth::Legs;
+            M.plinthHeight = KS.plinth;
+            if (line == KitchenLine::Tall && M.top == ConstructionMethod::Mount::Rails) M.top = ConstructionMethod::Mount::Between;
+        }
+    } else if (M.top == ConstructionMethod::Mount::Rails) {
+        M.top = ConstructionMethod::Mount::Between;   // царги — только у нижних модулей кухни
+    }
 
     for (const char* slot : {"body", "back", "facade", "drawerBox", "drawerBottom"}) {
         auto it = a.materialSlots.find(slot);
@@ -746,6 +951,26 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
     double t = 16, tb = 3, tf = 19, tdb = 16, tdd = 3;
     auto res = makeResolver(prj, a);
     res("tBody", t); res("tBack", tb); res("tFacade", tf); res("tDrawerBox", tdb); res("tDrawerBottom", tdd);
+    // модули без корпуса: посудомойка (фасад на технике) и доборная панель
+    if (a.module == KitchenModule::Dishwasher || a.module == KitchenModule::Filler) {
+        const bool fill = a.module == KitchenModule::Filler;
+        const double z0 = KS.plinth;
+        const Id eFacade = c.edge("facade");
+        Part& f = c.addPart(fill ? "filler" : "front.dw", fill ? PartRole::Filler : PartRole::Door,
+                            fill ? "Доборная панель" : "Фасад посудомоечной машины", "facade", PanelOrient::Frontal,
+                            fill ? 0 : M.edgeGap, -tf, z0, fill ? W : W - 2 * M.edgeGap, H - z0 - M.edgeGap);
+        f.edges = {eFacade, eFacade, eFacade, eFacade};
+        const Id fid = f.id;   // ссылка на деталь станет недействительной после добавления техники
+        if (!fill) {
+            if (W < 448) g.diag.add(Severity::Error, "kitchen.dw", "«" + a.name + "»: посудомоечной машине нужно место от 450 мм", a.id);
+            // корпус машины — над зоной цоколя (ножки за цоколем не моделируются)
+            c.appliance("dw", "Посудомоечная машина (встраиваемая)", 2, 0, KS.plinth, W - 4, std::min(550.0, D), std::min(815.0, H - 2) - KS.plinth);
+            c.hwDef(HardwareKind::Appliance, "dw.front", nullptr, "Крепёж фасада посудомоечной машины", "DW-F", fid, 1);
+        } else if (W < 10) {
+            g.diag.add(Severity::Warning, "kitchen.filler", "«" + a.name + "»: доборная панель уже 10 мм — уберите её или подвиньте модули", a.id);
+        }
+        return g;
+    }
 
     const double plinth = M.plinth == ConstructionMethod::Plinth::None ? 0 : M.plinthHeight;
     const bool backOverlay = M.back == ConstructionMethod::Back::Overlay, backGroove = M.back == ConstructionMethod::Back::Groove;
@@ -755,7 +980,8 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
     const bool topOver = M.top == ConstructionMethod::Mount::Over, botUnder = M.bottom == ConstructionMethod::Mount::Over;
 
     // ---------- корпус ----------
-    const double sideZ0 = botUnder ? plinth + t : 0, sideZ1 = topOver ? H - t : H;
+    // на опорах корпус стоит над полом: бока от высоты опор
+    const double sideZ0 = botUnder ? plinth + t : M.plinth == ConstructionMethod::Plinth::Legs ? plinth : 0, sideZ1 = topOver ? H - t : H;
     Part& sideL = c.addPart("side.L", PartRole::Side, "Бок левый", "body", PanelOrient::Vertical, 0, 0, sideZ0, carcD, sideZ1 - sideZ0);
     sideL.edges = {eFront, Id{}, Id{}, Id{}};
     Part& sideR = c.addPart("side.R", PartRole::Side, "Бок правый", "body", PanelOrient::Vertical, W - t, 0, sideZ0, carcD, sideZ1 - sideZ0);
@@ -763,8 +989,17 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
     Part& bottom = c.addPart("bottom", PartRole::Bottom, "Дно", "body", PanelOrient::Horizontal, botUnder ? 0 : t, 0, plinth,
                              botUnder ? W : W - 2 * t, carcD);
     bottom.edges = {botUnder ? eFront : Id{}, botUnder ? eFront : Id{}, eFront, Id{}};
-    Part& top = c.addPart("top", PartRole::Top, "Крыша", "body", PanelOrient::Horizontal, topOver ? 0 : t, 0, H - t, topOver ? W : W - 2 * t, carcD);
-    top.edges = {topOver ? eFront : Id{}, topOver ? eFront : Id{}, eFront, Id{}};
+    const bool rails = M.top == ConstructionMethod::Mount::Rails;
+    if (rails) {   // нижний модуль кухни: вместо крыши — две царги (у мойки — без них: место под чашу)
+        if (a.module != KitchenModule::Sink) {
+            Part& r1 = c.addPart("rail.F", PartRole::Rail, "Царга передняя", "body", PanelOrient::Horizontal, t, 0, H - t, W - 2 * t, 100);
+            r1.edges = {Id{}, Id{}, eFront, Id{}};
+            c.addPart("rail.B", PartRole::Rail, "Царга задняя", "body", PanelOrient::Horizontal, t, carcD - 100, H - t, W - 2 * t, 100);
+        }
+    } else {
+        Part& top = c.addPart("top", PartRole::Top, "Крыша", "body", PanelOrient::Horizontal, topOver ? 0 : t, 0, H - t, topOver ? W : W - 2 * t, carcD);
+        top.edges = {topOver ? eFront : Id{}, topOver ? eFront : Id{}, eFront, Id{}};
+    }
     if (M.plinth == ConstructionMethod::Plinth::Panel && plinth >= 30) {
         c.addPart("plinth", PartRole::Plinth, "Цоколь", "body", PanelOrient::Frontal, botUnder ? 0 : t, M.plinthInset, 0, botUnder ? W : W - 2 * t, plinth);
     } else if (M.plinth == ConstructionMethod::Plinth::Panel && plinth > 0) {
@@ -832,7 +1067,7 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
             groove("side.L", PartFace::A, false, gyc);
             groove("side.R", PartFace::B, false, gyc);
             groove("bottom", PartFace::A, true, gyc);
-            groove("top", PartFace::B, true, gyc);
+            if (!rails) groove("top", PartFace::B, true, gyc);
         }
     }
 
@@ -840,7 +1075,7 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
     Builder b{prj, a, g, c, M, W, H, t, tf, tdb, tdd, 0.0, yBack, eFront, eHidden, eFacade, {}};
     ZoneGeo root{t, W - t, innerZ0, innerZ1,
                  {Bound::Carcass, t, 0, t / 2, "side.L"}, {Bound::Carcass, W - t, W, W - t / 2, "side.R"},
-                 {Bound::Carcass, innerZ0, plinth, innerZ0 - t / 2, "bottom"}, {Bound::Carcass, innerZ1, H, innerZ1 + t / 2, "top"}};
+                 {Bound::Carcass, innerZ0, plinth, innerZ0 - t / 2, "bottom"}, {Bound::Carcass, innerZ1, H, innerZ1 + t / 2, rails ? "rail.F" : "top"}};
     b.build(a.root, root, "Корпус", 0);
     if (!b.failed) {
         pruneFronts(a);
@@ -853,6 +1088,7 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
         g.diag.add(Severity::Warning, "method.inset", "Вкладные фасады: отступ стоек и жёстких полок (" + mm(M.dividerSetback) +
                                                        " мм) меньше толщины фасада " + mm(tf) + " мм — фасады упрутся", a.id);
 
+    if (kitchen) kitchenExtras(prj, a, g, c, KS, W, H, D, t);
     if (a.mirrored) {
         mirrorGenerated(g, W);
         g.notes.push_back("Зеркальное исполнение: ниши, петли и ящики отражены по ширине");
@@ -987,6 +1223,7 @@ void mirrorGenerated(GeneratedAssembly& g, double W) {
 std::vector<GeneratedAssembly> regenerateAll(Project& prj) {
     std::vector<GeneratedAssembly> out;
     out.reserve(prj.assemblies.size());
+    layoutKitchens(prj);   // положение и размеры модулей кухни — по рядам и стандарту
     for (auto& a : prj.assemblies) out.push_back(generateCabinet(prj, a));
     return out;
 }

@@ -160,7 +160,7 @@ int main() {
         CHECK(!dg.hasErrors());
         CHECK(zoneIds(back.assemblies[0].root) == zoneIds(prj.assemblies[0].root));
         CHECK(back.assemblies[0].fronts.size() == prj.assemblies[0].fronts.size());
-        CHECK(back.methods.size() == 1);
+        CHECK(back.methods.size() == 2);   // стандарт и «Кухня»
         auto g2 = regenerateAll(back)[0];
         CHECK(g2.parts.size() == g.parts.size());
     }

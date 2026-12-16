@@ -12,6 +12,7 @@ std::vector<SpecRow> buildSpecification(const Project& prj, const std::vector<Ge
     for (const auto& g : gen) {
         const Assembly* a = prj.assembly(g.assemblyId);
         for (const auto& p : g.parts) {
+            if (p.role == PartRole::Appliance) continue;   // техника — в ведомости фурнитуры, не в деталях
             SpecRow r;
             r.partId = p.id;
             r.assembly = a ? a->name : "";

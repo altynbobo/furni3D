@@ -1,5 +1,6 @@
 #include "Checks.h"
 
+#include <map>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -239,6 +240,7 @@ Diagnostics runChecks(const Project& prj, const std::vector<GeneratedAssembly>& 
         }
 
         for (const auto& p : g.parts) {
+            if (p.role == PartRole::Appliance) continue;   // техника — не из плиты
             if (opt.operations) checkOperations(prj, p, d);
             if (opt.machine) {
                 const Material* m = prj.material(p.materialId);
@@ -248,7 +250,8 @@ Diagnostics runChecks(const Project& prj, const std::vector<GeneratedAssembly>& 
                     d.add(Severity::Error, "machine.minSize",
                           p.name + ": заготовка " + mm(cs.length) + "×" + mm(cs.width) + " мм меньше минимума " + mm(minSize) + " мм", p.id);
                 if (m) {
-                    const double trim = rule(prj, "cut.trim", 10);
+                    // столешница и стеновая панель — готовые заготовки по ширине: без обрезки краёв листа
+                    const double trim = p.role == PartRole::Countertop || p.role == PartRole::WallPanel ? 0 : rule(prj, "cut.trim", 10);
                     const double SL = m->sheetLength - 2 * trim, SW = m->sheetWidth - 2 * trim;
                     const bool fits = (cs.length <= SL && cs.width <= SW) ||
                                       (!(m->hasGrain) && cs.length <= SW && cs.width <= SL);
@@ -307,12 +310,41 @@ Diagnostics runChecks(const Project& prj, const std::vector<GeneratedAssembly>& 
 
     // ---- пересечения сборок и внешних объектов ----
     if (opt.geometry) {
+        std::map<Id, const GeneratedAssembly*> genOf;
+        for (const auto& g : gen) genOf[g.assemblyId] = &g;
+        // изделия одной кухни (ряд и его модули) стоят вплотную и через столешницу — сравниваем детали, а не габариты
+        auto family = [](const Assembly* x, const Assembly* y) {
+            return (x->type == AssemblyType::KitchenRow && y->kitchenRow == x->id) || (y->type == AssemblyType::KitchenRow && x->kitchenRow == y->id) ||
+                   (!x->kitchenRow.empty() && x->kitchenRow == y->kitchenRow);
+        };
+        auto partsClash = [&](const Assembly* x, const Assembly* y) {
+            const GeneratedAssembly* gx = genOf.count(x->id) ? genOf[x->id] : nullptr;
+            const GeneratedAssembly* gy = genOf.count(y->id) ? genOf[y->id] : nullptr;
+            if (!gx || !gy) return;
+            for (const auto& p : gx->parts) {
+                const Box3 bp = toWorld(x->placement, partBox(p));
+                for (const auto& q : gy->parts) {
+                    const Box3 bq = toWorld(y->placement, partBox(q));
+                    if (!bp.intersects(bq, 0.5)) continue;
+                    const Box3 ov = bp.intersection(bq);
+                    bool inCut = false;   // мойка/варочная в вырезе столешницы
+                    for (const auto& [host, hp] : {std::pair<const Part*, const Assembly*>{&p, x}, {&q, y}})
+                        for (const auto& op : host->ops)
+                            if (op.type == OpType::Groove && toWorld(hp->placement, operationBox(*host, op)).contains(ov, 0.5)) inCut = true;
+                    if (inCut) continue;
+                    d.add(Severity::Error, "geom.overlap",
+                          "Пересечение «" + p.name + "» («" + x->name + "») и «" + q.name + "» («" + y->name + "»)", p.id, q.id);
+                }
+            }
+        };
         for (size_t i = 0; i < asmBoxes.size(); ++i) {
-            for (size_t j = i + 1; j < asmBoxes.size(); ++j)
-                if (asmBoxes[i].second.intersects(asmBoxes[j].second, 0.5))
-                    d.add(Severity::Error, "geom.asmOverlap",
-                          "Изделия «" + asmBoxes[i].first->name + "» и «" + asmBoxes[j].first->name + "» пересекаются",
-                          asmBoxes[i].first->id, asmBoxes[j].first->id);
+            for (size_t j = i + 1; j < asmBoxes.size(); ++j) {
+                if (!asmBoxes[i].second.intersects(asmBoxes[j].second, 0.5)) continue;
+                if (family(asmBoxes[i].first, asmBoxes[j].first)) { partsClash(asmBoxes[i].first, asmBoxes[j].first); continue; }
+                d.add(Severity::Error, "geom.asmOverlap",
+                      "Изделия «" + asmBoxes[i].first->name + "» и «" + asmBoxes[j].first->name + "» пересекаются",
+                      asmBoxes[i].first->id, asmBoxes[j].first->id);
+            }
             for (const auto& e : external)
                 if (asmBoxes[i].second.intersects(e.worldBox, 0.5))
                     d.add(Severity::Warning, "geom.external",

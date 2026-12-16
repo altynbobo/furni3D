@@ -35,6 +35,8 @@ struct CutSize { double length = 0, width = 0; };
 CutSize cutSize(const Project& prj, const Part& p);
 
 // Свойства деталей (материал, кромка) и свободные детали — поверх метода (вызывается генератором)
+// Ряд кухни: столешница с вырезами, общий цоколь, стеновая панель, проверки ряда
+void generateKitchenRow(const Project& prj, Assembly& a, GeneratedAssembly& g);
 void applyOverrides(const Project& prj, const Assembly& a, GeneratedAssembly& g);
 // Связи «точка к точке»: деталь ставится к цели со смещением (после ручных правок, до крепежа)
 void applyMates(const Assembly& a, GeneratedAssembly& g);

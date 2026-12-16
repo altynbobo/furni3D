@@ -2,6 +2,7 @@
 // Шкаф — параметры и формулы, материалы, кромки, размещение; деталь —
 // размеры, заготовка, кромка, операции; импорт — размещение.
 #pragma once
+#include <algorithm>
 #include <QWidget>
 
 #include "SceneController.h"
@@ -19,7 +20,8 @@ public:
     const QString& currentId() const { return id_; }
     void guardWheel();  // колесо мыши не меняет значения полей без фокуса
     // выбранная ниша изделия (из 3D или дерева ниш)
-    void setZone(const QString& asmId, const QString& zoneId);
+    void setZone(const QString& asmId, const QString& zoneId, bool add = false);   // add — добавить к выбору (общий фасад)
+    int zoneCount() const { return std::max<int>(1, int(zoneMulti_.size())); }
     const QString& zone() const { return zone_; }
 
 signals:

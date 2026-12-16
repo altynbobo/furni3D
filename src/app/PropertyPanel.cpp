@@ -787,10 +787,15 @@ void PropertyPanel::buildAssembly(const Assembly& a) {
 
 // ===================== Ниши и фасады: дерево ниш изделия и действия над выбранной нишей =====================
 // Те же команды, что в меню ниши в 3D: одна модель — разные входы.
-void PropertyPanel::setZone(const QString& asmId, const QString& zoneId) {
+void PropertyPanel::setZone(const QString& asmId, const QString& zoneId, bool add) {
+    if (add && zoneAsm_ == asmId && !zone_.isEmpty()) {
+        if (zoneMulti_.isEmpty()) zoneMulti_ << zone_;
+        if (!zoneMulti_.contains(zoneId)) zoneMulti_ << zoneId;
+    } else {
+        zoneMulti_.clear();
+    }
     zoneAsm_ = asmId;
     zone_ = zoneId;
-    zoneMulti_.clear();
 }
 
 void PropertyPanel::buildZones(const Assembly& a) {
@@ -829,6 +834,7 @@ void PropertyPanel::buildZones(const Assembly& a) {
         it->setData(0, Qt::UserRole, Q(z.id));
         for (size_t i = 0; i < z.kids.size(); ++i) add(z.kids[i], it, &z.sizes[i]);
         if (z.id == zid) tree->setCurrentItem(it);
+        if (zoneMulti_.contains(Q(z.id))) it->setSelected(true);
     };
     add(a.root, nullptr, nullptr);
     tree->expandAll();

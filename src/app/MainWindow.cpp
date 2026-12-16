@@ -942,8 +942,9 @@ void MainWindow::buildActions() {
         if (on) view_->setFocus();
     });
     connect(ctl_, &SceneController::shapesReady, this, [this] { updateZoneViews(); });
-    connect(view_, &OcctView::zonePicked, this, [this](const QString& asmId, const QString& zoneId, bool) {
-        props_->setZone(asmId, zoneId);
+    connect(view_, &OcctView::zonePicked, this, [this](const QString& asmId, const QString& zoneId, bool add) {
+        props_->setZone(asmId, zoneId, add);
+        if (add) statusBar()->showMessage(QString("Выбрано ниш: %1 — «▭ Дверь» в свойствах повесит один фасад на все").arg(props_->zoneCount()), 4000);
         view_->setSelectedZone(asmId, zoneId);
         if (selected_ != asmId) view_->selectObject(asmId.toStdString());
         selected_ = asmId;

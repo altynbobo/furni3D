@@ -71,7 +71,14 @@ const std::vector<HwParamInfo>& hwParamSchema(HwCategory c) {
           {"holeFront", "Первое отверстие от переднего края", 37, "мм"},
           {"holeBack", "Последнее отверстие от конца направляющей", 37, "мм"},
           {"fullExtension", "Полное выдвижение (1 — да)", 1, ""},
-          {"maxLoad", "Нагрузка", 30, "кг"}}},
+          {"maxLoad", "Нагрузка", 30, "кг"},
+          {"holeHeight", "Ось отверстий от низа короба (−1 — середина короба)", -1, "мм"},
+          {"bottomRecess", "Скрытого монтажа: дно выше низа боковин", 13, "мм"},
+          {"sideHeight", "Металлобокс: высота боковины", 86, "мм"},
+          {"bottomDeductW", "Металлобокс: дно уже ниши в свету на", 75, "мм"},
+          {"bottomDeductL", "Металлобокс: дно короче направляющей на", 24, "мм"},
+          {"backDeductW", "Металлобокс: задняя стенка уже ниши на", 87, "мм"},
+          {"backHeight", "Металлобокс: высота задней стенки", 68, "мм"}}},
         {HwCategory::Lift,
          {{"type", "Тип: 0 газлифт, 1 подъёмный механизм", 0, ""},
           {"force", "Усилие", 80, "Н"},
@@ -158,6 +165,13 @@ std::vector<HardwareDef> defaultHardwareCatalog() {
         {{"type", 0}, {"sideGap", 13}}, "250,300,350,400,450,500,550,600,650");
     add("generic.runner.roller", HwCategory::Runner, "Типовая", "", "Направляющие роликовые (пара)",
         {{"type", 3}, {"sideGap", 13}, {"fullExtension", 0}, {"maxLoad", 20}}, "250,300,350,400,450,500,550,600");
+    add("generic.runner.hidden", HwCategory::Runner, "Типовая", "", "Направляющие скрытого монтажа с доводчиком (пара)",
+        {{"type", 1}, {"sideGap", 5}, {"maxLoad", 30}, {"holeHeight", 9}, {"bottomRecess", 13}}, "250,300,350,400,450,500,550");
+    for (int h : {86, 118, 150, 186})
+        add("generic.runner.metabox." + std::to_string(h), HwCategory::Runner, "Типовая", "",
+            "Метабокс H" + std::to_string(h) + " (комплект боковин с направляющими)",
+            {{"type", 2}, {"sideGap", 13}, {"maxLoad", 25}, {"holeHeight", 37}, {"sideHeight", h}, {"backHeight", h - 18}},
+            "270,300,350,400,450,500");
     for (int f : {50, 80, 100, 120, 150})
         add(f == 80 ? "generic.lift.gas" : "generic.lift.gas." + std::to_string(f), HwCategory::Lift, "Типовая", "",
             "Газлифт " + std::to_string(f) + " Н", {{"force", f}, {"minHeight", 200}, {"maxHeight", 600}});
@@ -174,19 +188,23 @@ std::vector<HardwareDef> defaultHardwareCatalog() {
     add("blum.hinge.cliptop", HwCategory::Hinge, "Blum", "CLIP top BLUMOTION", "Blum CLIP top BLUMOTION 110° накладная",
         {{"cupDepth", 13}, {"cupOffset", 21.5}});
     add("blum.runner.tandem", HwCategory::Runner, "Blum", "TANDEM", "Blum TANDEM скрытого монтажа (пара)",
-        {{"type", 1}, {"sideGap", 5}}, "270,300,350,400,450,500,550,600");
+        {{"type", 1}, {"sideGap", 5}, {"holeHeight", 9}}, "270,300,350,400,450,500,550,600");
     add("blum.runner.movento", HwCategory::Runner, "Blum", "MOVENTO", "Blum MOVENTO скрытого монтажа (пара)",
-        {{"type", 1}, {"sideGap", 5}, {"maxLoad", 40}}, "270,300,350,400,450,500,550,600");
+        {{"type", 1}, {"sideGap", 5}, {"maxLoad", 40}, {"holeHeight", 9}}, "270,300,350,400,450,500,550,600");
+    add("blum.runner.tandembox", HwCategory::Runner, "Blum", "TANDEMBOX antaro", "Blum TANDEMBOX antaro N (комплект)",
+        {{"type", 2}, {"sideGap", 0}, {"maxLoad", 30}, {"holeHeight", 37}, {"sideHeight", 83}, {"bottomDeductW", 75},
+         {"bottomDeductL", 24}, {"backDeductW", 87}, {"backHeight", 68}}, "270,300,350,400,450,500,550,600");
     add("blum.lift.aventos", HwCategory::Lift, "Blum", "AVENTOS", "Blum AVENTOS подъёмный механизм", {{"type", 1}});
     add("hettich.hinge.sensys", HwCategory::Hinge, "Hettich", "Sensys", "Hettich Sensys 110° накладная", {{"cupDepth", 13.5}});
     add("hettich.runner.quadro", HwCategory::Runner, "Hettich", "Quadro", "Hettich Quadro скрытого монтажа (пара)",
-        {{"type", 1}, {"sideGap", 5}}, "250,300,350,400,450,500,550,600");
+        {{"type", 1}, {"sideGap", 5}, {"holeHeight", 9}}, "250,300,350,400,450,500,550,600");
     add("hettich.runner.atira", HwCategory::Runner, "Hettich", "InnoTech Atira", "Hettich InnoTech Atira (металлобокс)",
-        {{"type", 2}, {"sideGap", 0}}, "270,300,350,400,450,500,550");
+        {{"type", 2}, {"sideGap", 0}, {"holeHeight", 37}, {"sideHeight", 70}, {"backHeight", 70}}, "270,300,350,400,450,500,550");
     add("boyard.hinge.overlay", HwCategory::Hinge, "Boyard", "", "Boyard петля накладная 110° с доводчиком", {});
     add("boyard.runner.ball", HwCategory::Runner, "Boyard", "", "Boyard направляющие шариковые (пара)",
         {{"type", 0}, {"sideGap", 13}}, "250,300,350,400,450,500,550,600");
-    add("boyard.runner.metabox", HwCategory::Runner, "Boyard", "", "Boyard метабокс", {{"type", 2}, {"sideGap", 0}},
+    add("boyard.runner.metabox", HwCategory::Runner, "Boyard", "", "Boyard метабокс H86",
+        {{"type", 2}, {"sideGap", 13}, {"holeHeight", 37}, {"sideHeight", 86}, {"backHeight", 68}},
         "270,300,350,400,450,500");
     return v;
 }

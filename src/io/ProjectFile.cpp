@@ -299,7 +299,11 @@ QJsonObject assemblyToJson(const Assembly& a) {
                            {"handle", qs(L.handleId)}, {"orient", ors[int(L.orient)]}, {"handleEdge", L.handleEdge},
                            {"handleHeight", L.handleHeight}, {"style", sts[int(L.style)]}, {"material", qs(L.materialId)},
                            {"frame", L.frame}, {"glass", qs(L.glassId)}, {"lift", qs(L.liftId)}};
-            fr.append(QJsonObject{{"id", qs(f.id)}, {"kind", kinds[int(f.kind)]}, {"hinge", hinges[int(f.hinge)]}, {"zones", zs}, {"look", lo}});
+            QJsonObject fo{{"id", qs(f.id)}, {"kind", kinds[int(f.kind)]}, {"hinge", hinges[int(f.hinge)]}, {"zones", zs}, {"look", lo}};
+            if (f.kind == FrontKind::Drawer)
+                fo["drawer"] = QJsonObject{{"runner", qs(f.drawer.runnerId)}, {"length", f.drawer.length},
+                                           {"boxHeight", f.drawer.boxHeight}, {"load", f.drawer.load}};
+            fr.append(fo);
         }
         ao["fronts"] = fr;
     }
@@ -385,6 +389,13 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
         f.kind = k == "doorPair" ? FrontKind::DoorPair : k == "flap" ? FrontKind::Flap : k == "drawer" ? FrontKind::Drawer : FrontKind::Door;
         f.hinge = h == "left" ? HingeSide::Left : h == "right" ? HingeSide::Right : h == "top" ? HingeSide::Top : HingeSide::Auto;
         for (const auto& z : x["zones"].toArray()) f.zones.push_back(ss(z));
+        if (x.contains("drawer")) {
+            const QJsonObject d = x["drawer"].toObject();
+            f.drawer.runnerId = ss(d["runner"]);
+            f.drawer.length = d["length"].toDouble(-1);
+            f.drawer.boxHeight = d["boxHeight"].toDouble(-1);
+            f.drawer.load = d["load"].toDouble(-1);
+        }
         if (x.contains("look")) {
             const QJsonObject lo = x["look"].toObject();
             FrontLook& L = f.look;

@@ -245,6 +245,14 @@ Zone* Zone::parentOf(const Id& zid, int* index) {
     return nullptr;
 }
 
+const char* drawerBoxName(int t) {
+    switch (t) {
+        case 1: return "короб ЛДСП на направляющих скрытого монтажа";
+        case 2: return "металлобокс: боковины из комплекта, дно и задняя стенка из плиты";
+        default: return "короб ЛДСП, дно в паз";
+    }
+}
+
 const char* frontStyleName(FrontLook::Style s) {
     switch (s) {
         case FrontLook::Style::Flat: return "гладкий";

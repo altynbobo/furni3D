@@ -494,71 +494,132 @@ struct Builder {
         }
         const double y0 = inner ? P_("dfront." + dk).y0 + P_("dfront." + dk).thickness : yFront;
 
-        const HardwareDef* rdef = c.def("runner");
+        const DrawerSpec spec = fRec ? fRec->drawer : DrawerSpec{};
+        const HardwareDef* rdef = spec.runnerId.empty() ? c.def("runner") : prj.hardwareDef(spec.runnerId);
+        const int rtype = rdef ? int(rdef->p("type")) : 0;
         std::vector<double> lens = rdef ? rdef->lengthList() : std::vector<double>{};
         if (lens.empty()) for (double L = 250; L <= 650; L += 50) lens.push_back(L);
         const double clearance = rdef ? rdef->p("minClearance") : 10.0;
         const double depthAvail = yBack - (inner ? yFront + 2 + tf : yFront);
         double runner = 0;
-        for (double L : lens) if (L <= depthAvail - clearance) runner = L;
+        if (spec.length > 0) {
+            for (double L : lens) if (L <= spec.length + 1e-6) runner = L;   // заданная длина — ближайшая из ряда (не длиннее)
+            if (runner == 0) runner = lens.front();
+            if (std::fabs(runner - spec.length) > 1e-6)
+                g.diag.add(Severity::Info, "drawer.length", "«" + a.name + "», " + zname + ": направляющих " + mm(spec.length) +
+                                                               " мм нет в ряду — взята " + mm(runner) + " мм", a.id);
+            if (runner > depthAvail - clearance) {
+                g.diag.add(Severity::Error, "drawer.depth", "«" + a.name + "», " + zname + ": направляющая " + mm(runner) + " мм не помещается в глубину " +
+                                                               mm(depthAvail) + " мм (нужен запас " + mm(clearance) + " мм)", a.id);
+                return;
+            }
+        } else {
+            for (double L : lens) if (L <= depthAvail - clearance) runner = L;
+        }
         if (runner == 0) {
             g.diag.add(Severity::Error, "rule.runner", "«" + a.name + "», " + zname + ": глубина " + mm(depthAvail) +
                                                            " мм мала для направляющих (мин. " + mm(lens.front() + clearance) + ")", a.id);
             return;
         }
-        const double rg = rdef ? rdef->p("sideGap") : M.runnerGap;
-        const double bw = r.R.face - r.L.face - 2 * rg;
-        double boxH = fh - M.drawerBoxReduce;
-        double bz = std::max(r.z0 + 3, fz0 + (fh - boxH) / 2);
-        if (bz + boxH > r.z1 - 3) boxH = r.z1 - 3 - bz;
+        if (spec.load > 0 && rdef && spec.load > rdef->p("maxLoad") + 1e-6)
+            g.diag.add(Severity::Warning, "drawer.load", "«" + a.name + "», " + zname + ": нагрузка " + mm(spec.load) + " кг больше допустимой для «" +
+                                                            rdef->name + "» (" + mm(rdef->p("maxLoad")) + " кг)", a.id);
+        const double innerW = r.R.face - r.L.face;
+        const double y0b = y0;
+        double boxH, bz;
+        if (rtype == 2) {
+            boxH = rdef->p("sideHeight");
+            bz = std::max(r.z0 + 3, fz0 + 15);
+        } else {
+            boxH = spec.boxHeight > 0 ? spec.boxHeight : fh - M.drawerBoxReduce;
+            bz = std::max(r.z0 + 3, fz0 + (fh - boxH) / 2);
+            if (spec.boxHeight <= 0 && bz + boxH > r.z1 - 3) boxH = r.z1 - 3 - bz;
+        }
+        if (bz + boxH > r.z1 - 3 + 1e-6) {
+            g.diag.add(Severity::Error, "drawer.height", "«" + a.name + "», " + zname + ": короб " + mm(boxH) + " мм не помещается в нишу высотой " +
+                                                             mm(r.z1 - r.z0) + " мм", a.id);
+            return;
+        }
+        const double rg = rtype == 2 ? 0 : rdef ? rdef->p("sideGap") : M.runnerGap;
+        const double bw = innerW - 2 * rg;
         if (boxH < 50 || bw < 100) {
             g.diag.add(Severity::Error, "drawer.size", "«" + a.name + "», " + zname + ": ниша мала для ящика (короб " + mm(bw) + "×" + mm(boxH) + ")", a.id);
             return;
         }
         const double bx = r.L.face + rg;
-        const double go = M.drawerGrooveOffset, gw = M.drawerGrooveWidth, gd = M.drawerGrooveDepth;
-        Part& s1 = c.addPart("dside.L." + dk, PartRole::DrawerSide, "Бок левый " + dn, "drawerBox", PanelOrient::Vertical, bx, y0, bz, runner, boxH);
-        s1.edges = {eHidden, eHidden, Id{}, eHidden};
-        Part& s2 = c.addPart("dside.R." + dk, PartRole::DrawerSide, "Бок правый " + dn, "drawerBox", PanelOrient::Vertical, bx + bw - tdb, y0, bz,
-                             runner, boxH);
-        s2.edges = {eHidden, eHidden, Id{}, eHidden};
-        for (auto [key, face] : {std::pair<std::string, PartFace>{"dside.L." + dk, PartFace::A}, std::pair<std::string, PartFace>{"dside.R." + dk, PartFace::B}}) {
-            Operation op;
-            Part& sp = P_(key);
-            op.id = derivedId(sp.id, "groove.bottom");
-            op.type = OpType::Groove; op.face = face; op.alongU = true;
-            op.offset = go + gw / 2; op.width = gw; op.depth = gd; op.start = 0; op.end = runner;
-            op.purpose = "паз под дно";
-            sp.ops.push_back(op);
+        std::vector<std::string> keys = {"dfront."};
+        if (rtype == 2) {
+            // металлобокс: боковины — в комплекте; из плиты дно (на полках боковин) и задняя стенка (на дне)
+            const double tb = tdb;
+            const double dW = innerW - rdef->p("bottomDeductW"), dL = runner - rdef->p("bottomDeductL");
+            const double kW = innerW - rdef->p("backDeductW"), kH = rdef->p("backHeight");
+            if (dW < 100 || kW < 100) {
+                g.diag.add(Severity::Error, "drawer.size", "«" + a.name + "», " + zname + ": ниша узка для металлобокса", a.id);
+                return;
+            }
+            Part& bt = c.addPart("dbottom." + dk, PartRole::DrawerBottom, "Дно " + dn, "drawerBox", PanelOrient::Horizontal,
+                                 r.L.face + (innerW - dW) / 2, y0b, bz + 7, dW, dL);
+            bt.edges = {Id{}, Id{}, eHidden, Id{}};
+            Part& bk = c.addPart("dback." + dk, PartRole::DrawerBack, "Задняя стенка " + dn, "drawerBox", PanelOrient::Frontal,
+                                 r.L.face + (innerW - kW) / 2, y0b + dL - tb, bz + 7 + bt.thickness, kW, kH);
+            bk.edges = {Id{}, Id{}, Id{}, eHidden};
+            keys.insert(keys.end(), {"dbottom.", "dback."});
+            c.hwDef(HardwareKind::Runner, "runner." + dk, rdef, "Металлобокс", "MBOX", P_("dbottom." + dk).id, 1, runner);
+            c.hwDef(HardwareKind::Runner, "front." + dk, nullptr, "Крепление фасада к металлобоксу (пара)", "MBOX-F", P_("dbottom." + dk).id, 1);
+        } else {
+            const bool hidden = rtype == 1;
+            const double go = hidden ? rdef->p("bottomRecess") : M.drawerGrooveOffset;
+            const double gw = M.drawerGrooveWidth, gd = M.drawerGrooveDepth;
+            Part& s1 = c.addPart("dside.L." + dk, PartRole::DrawerSide, "Бок левый " + dn, "drawerBox", PanelOrient::Vertical, bx, y0b, bz, runner, boxH);
+            s1.edges = {eHidden, eHidden, Id{}, eHidden};
+            Part& s2 = c.addPart("dside.R." + dk, PartRole::DrawerSide, "Бок правый " + dn, "drawerBox", PanelOrient::Vertical, bx + bw - tdb, y0b, bz,
+                                 runner, boxH);
+            s2.edges = {eHidden, eHidden, Id{}, eHidden};
+            for (auto [key, face] : {std::pair<std::string, PartFace>{"dside.L." + dk, PartFace::A}, std::pair<std::string, PartFace>{"dside.R." + dk, PartFace::B}}) {
+                Operation op;
+                Part& sp = P_(key);
+                op.id = derivedId(sp.id, "groove.bottom");
+                op.type = OpType::Groove; op.face = face; op.alongU = true;
+                op.offset = go + gw / 2; op.width = gw; op.depth = gd; op.start = 0; op.end = runner;
+                op.purpose = "паз под дно";
+                sp.ops.push_back(op);
+            }
+            const double pz = bz + go + gw;
+            Part& f2 = c.addPart("dfrontin." + dk, PartRole::DrawerBack, "Лоб " + dn, "drawerBox", PanelOrient::Frontal, bx + tdb, y0b, pz,
+                                 bw - 2 * tdb, boxH - go - gw);
+            f2.edges = {Id{}, Id{}, Id{}, eHidden};
+            Part& bk = c.addPart("dback." + dk, PartRole::DrawerBack, "Задняя стенка " + dn, "drawerBox", PanelOrient::Frontal, bx + tdb,
+                                 y0b + runner - tdb, pz, bw - 2 * tdb, boxH - go - gw);
+            bk.edges = {Id{}, Id{}, Id{}, eHidden};
+            c.addPart("dbottom." + dk, PartRole::DrawerBottom, "Дно " + dn, "drawerBottom", PanelOrient::Horizontal, bx + tdb - (gd - 1), y0b,
+                      bz + go + (gw - tdd) / 2, bw - 2 * tdb + 2 * (gd - 1), runner);
+            keys.insert(keys.end(), {"dside.L.", "dside.R.", "dfrontin.", "dback.", "dbottom."});
+            if (hidden) {   // крючки направляющих скрытого монтажа — в задней стенке у низа
+                Part& b2 = P_("dback." + dk);
+                c.hole(b2, "hook.1", PartFace::B, 10, 6, 6, 10, false, "крючок направляющей");
+                c.hole(b2, "hook.2", PartFace::B, b2.length - 10, 6, 6, 10, false, "крючок направляющей");
+                c.hwDef(HardwareKind::Runner, "lock." + dk, nullptr, "Замки направляющих скрытого монтажа (пара)", "LOCK", P_("dside.L." + dk).id, 1);
+            }
+            c.hwDef(HardwareKind::Runner, "runner." + dk, rdef, "Направляющие шариковые (пара)", "BB-" + mm(runner), P_("dside.L." + dk).id, 1, runner);
         }
-        const double pz = bz + go + gw;
-        Part& f2 = c.addPart("dfrontin." + dk, PartRole::DrawerBack, "Лоб " + dn, "drawerBox", PanelOrient::Frontal, bx + tdb, y0, pz, bw - 2 * tdb,
-                             boxH - go - gw);
-        f2.edges = {Id{}, Id{}, Id{}, eHidden};
-        Part& bk = c.addPart("dback." + dk, PartRole::DrawerBack, "Задняя стенка " + dn, "drawerBox", PanelOrient::Frontal, bx + tdb,
-                             y0 + runner - tdb, pz, bw - 2 * tdb, boxH - go - gw);
-        bk.edges = {Id{}, Id{}, Id{}, eHidden};
-        c.addPart("dbottom." + dk, PartRole::DrawerBottom, "Дно " + dn, "drawerBottom", PanelOrient::Horizontal, bx + tdb - (gd - 1), y0,
-                  bz + go + (gw - tdd) / 2, bw - 2 * tdb + 2 * (gd - 1), runner);
-        for (const char* k : {"dfront.", "dside.L.", "dside.R.", "dfrontin.", "dback.", "dbottom."}) P_(k + dk).zoneId = z.id;
-        c.hw(HardwareKind::Runner, "runner." + dk, "Направляющие шариковые " + mm(runner) + " мм (пара)", "BB-" + mm(runner),
-             P_("dside.L." + dk).id, 1, runner, "runner");
-        // отверстия крепления направляющих на стенках ниши — по оси ящика
+        for (const auto& k : keys) P_(k + dk).zoneId = z.id;
+        // отверстия крепления направляющих на стенках ниши
         const double rhD = rdef ? rdef->p("holeDiameter") : 5, rhDepth = rdef ? rdef->p("holeDepth") : 12;
         const double rhF = rdef ? rdef->p("holeFront") : 37, rhB = rdef ? rdef->p("holeBack") : 37;
-        const double rz = bz + boxH / 2;
+        const double hh = rdef ? rdef->p("holeHeight") : -1;
+        const double rz = bz + (hh >= 0 ? hh : boxH / 2);
         for (int side = 0; side < 2; ++side) {
             const Bound& b = side == 0 ? r.L : r.R;
             if (!has(b.key)) continue;
             Part& w = P_(b.key);
             const PartFace face = side == 0 ? PartFace::A : PartFace::B;
             for (auto [pos, idx] : {std::pair<double, int>{rhF, 0}, std::pair<double, int>{runner - rhB, 1}}) {
-                const double uw = (y0 - w.y0) + pos + (side == 1 ? (idx == 0 ? 32 : -32) : 0);
+                const double uw = (y0b - w.y0) + pos + (side == 1 ? (idx == 0 ? 32 : -32) : 0);
                 const double u = c.freeU(w, face, uw, rz - w.z0, rhD, rhDepth, 8, w.length - 8);
                 c.hole(w, "runner." + dk + "." + std::to_string(idx), face, u, rz - w.z0, rhD, rhDepth, false, "направляющая");
             }
         }
-        g.notes.push_back(zname + ": ящик, направляющие " + mm(runner) + " мм");
+        g.notes.push_back(zname + ": ящик — " + drawerBoxName(rtype) + ", направляющие " + mm(runner) + " мм");
     }
 
     void rod(const Zone& z, const ZoneGeo& r, const std::string& zname) {

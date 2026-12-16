@@ -2166,7 +2166,7 @@ void MainWindow::updateFrontAnims() {
         // ящики: ключ ящика → длина направляющей
         std::map<std::string, double> runner;
         for (const auto& p : g.parts)
-            if (p.roleKey.rfind("dside.L.", 0) == 0) runner[p.roleKey.substr(8)] = p.length;
+            if (p.roleKey.rfind("dbottom.", 0) == 0) runner[p.roleKey.substr(8)] = p.width;   // дно — по длине направляющей
         for (const auto& p : g.parts) {
             const auto e = p.extent();
             bool flap = false;

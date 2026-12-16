@@ -1045,6 +1045,41 @@ void PropertyPanel::buildFrontEditor(const Assembly& a, const Front& f, QFormLay
             combo("Петли:", {"Авто", "Слева", "Справа"}, f.hinge == HingeSide::Left ? 1 : f.hinge == HingeSide::Right ? 2 : 0,
                   [](Front& n, int i) { n.hinge = i == 1 ? HingeSide::Left : i == 2 ? HingeSide::Right : HingeSide::Auto; });
     }
+    if (f.kind == FrontKind::Drawer) {
+        // ящик: направляющие (они же задают тип короба), длина, высота короба, нагрузка
+        auto* rc = new QComboBox;
+        rc->addItem("Как в изделии", QString());
+        for (const auto& h : prj.hardware)
+            if (h.category == HwCategory::Runner) rc->addItem(Q(h.name), Q(h.id));
+        rc->setCurrentIndex(std::max(0, rc->findData(Q(f.drawer.runnerId))));
+        rc->setEnabled(!locked);
+        connect(rc, &QComboBox::activated, this, [apply, rc](int) {
+            const Id id = rc->currentData().toString().toStdString();
+            apply([&](Front& n) { n.drawer.runnerId = id; });
+        });
+        ff->addRow("Направляющие:", rc);
+        const Id rid = f.drawer.runnerId.empty() ? prj.hardwareSlot(a, "runner") : f.drawer.runnerId;
+        const HardwareDef* rd = prj.hardwareDef(rid);
+        const int rtype = rd ? int(rd->p("type")) : 0;
+        auto* info = new QLabel(QString("Короб: %1").arg(drawerBoxName(rtype)));
+        info->setWordWrap(true);
+        info->setStyleSheet("color: gray");
+        ff->addRow(info);
+        num("Длина направляющих:", f.drawer.length, 199.9, 900, "наибольшая", [](Front& n, double v) { n.drawer.length = v; });
+        if (rtype != 2)
+            num("Высота короба:", f.drawer.boxHeight, 39.9, 600, "по фасаду", [](Front& n, double v) { n.drawer.boxHeight = v; });
+        auto* ld = new QDoubleSpinBox;
+        ld->setRange(0, 200);
+        ld->setDecimals(0);
+        ld->setSuffix(" кг");
+        ld->setSpecialValueText("не задана");
+        ld->setValue(f.drawer.load < 0 ? 0 : f.drawer.load);
+        ld->setKeyboardTracking(false);
+        ld->setEnabled(!locked);
+        ld->setToolTip(rd ? QString("Допустимо для «%1»: %2 кг").arg(Q(rd->name)).arg(rd->p("maxLoad")) : QString());
+        connect(ld, &QDoubleSpinBox::valueChanged, this, [apply](double v) { apply([&](Front& n) { n.drawer.load = v <= 0 ? -1 : v; }); });
+        ff->addRow("Нагрузка:", ld);
+    }
     combo("Наложение:", {"По методу", "Накладной (на всю стенку)", "Полунакладной (на пол-стойки)", "Вкладной (в проёме)"}, int(L.overlay),
           [](Front& n, int i) { n.look.overlay = FrontLook::Overlay(i); });
     num("Зазор между фасадами:", L.gap, -0.1, 20, "по методу", [](Front& n, double v) { n.look.gap = v; });

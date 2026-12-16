@@ -40,7 +40,9 @@ bool joinable(const Part& p) {
 std::vector<double> positions(double len, double edgeOffset, double pitch) {
     std::vector<double> out;
     if (len <= 2 * edgeOffset) { out.push_back(len / 2); return out; }
-    const double span = len - 2 * edgeOffset;
+    double span = len - 2 * edgeOffset;
+    // короткая деталь (лоб ящика ~100 мм): два крепежа впритык друг к другу бессмысленны — ставим на четвертях
+    if (span < 32) return {len / 4, len - len / 4};
     const int n = std::max(2, int(std::ceil(span / pitch - 1e-9)) + 1);
     for (int i = 0; i < n; ++i) out.push_back(edgeOffset + span * i / (n - 1));
     return out;
@@ -113,7 +115,7 @@ bool clashes(const Part& p, PartFace face, double p1, double p2, double d, doubl
     for (const auto& o : p.ops) {
         if (o.type != OpType::Hole) continue;
         const Seg t = holeSeg(p, o.face, o.p1, o.p2, o.through ? p.thickness : o.depth);
-        if (segDist(s, t) < (o.diameter + d) / 2 + 0.5) return true;
+        if (segDist(s, t) < (o.diameter + d) / 2 + 2.5) return true;   // как в проверке: стенка между отверстиями не меньше 2 мм
     }
     return false;
 }

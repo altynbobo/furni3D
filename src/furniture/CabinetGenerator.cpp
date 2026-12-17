@@ -165,6 +165,395 @@ bool evaluateAssembly(const Project& prj, Assembly& a, Diagnostics& diag) {
     return a.params.evaluate(makeResolver(prj, a), diag, a.id);
 }
 
+// ===================== Компоненты: свои панели, растяжение, фурнитура по слотам =====================
+// Растяжение по привязкам к габариту (как «правило по умолчанию» Базиса): у края (ближе четверти габарита) —
+// держится за этот край, в середине — пропорционально. Отрезок вдоль длины/ширины детали тянется, по толщине — едет.
+static void stretchAxis(double& lo, double& ext, double S0, double S, bool fixedExtent) {
+    if (S0 <= 0 || std::fabs(S - S0) < 1e-9) return;
+    auto map = [&](double v) {
+        if (v <= 0.25 * S0) return v;                    // у нижнего/левого/переднего края
+        if (v >= 0.75 * S0) return S - (S0 - v);         // у дальнего края
+        return v * S / S0;                               // в середине — пропорционально
+    };
+    if (fixedExtent) {
+        const double c = lo + ext / 2;
+        const double dLo = lo, dHi = S0 - (lo + ext);
+        if (dLo <= dHi && dLo <= 0.25 * S0) return;                       // прижата к ближнему краю
+        if (dHi < dLo && dHi <= 0.25 * S0) { lo += S - S0; return; }      // к дальнему
+        lo = c * S / S0 - ext / 2;
+        return;
+    }
+    const double a = map(lo), b = map(lo + ext);
+    lo = a;
+    ext = std::max(1.0, b - a);
+}
+
+// ось изделия (0 X, 1 Y, 2 Z), вдоль которой идёт длина (u) / ширина (v) / толщина (w) детали данной ориентации
+static int axisOf(PanelOrient o, int uvw) {
+    static const int map[3][3] = {{0, 1, 2}, {0, 2, 1}, {1, 2, 0}};   // Horizontal, Frontal, Vertical
+    return map[int(o)][uvw];
+}
+
+static PartRole defaultRole(const Assembly& body, const CustomPart& c, bool hostFreeform) {
+    if (c.roleSet) return c.role;
+    if (!hostFreeform)   // своя деталь обычного шкафа — как раньше
+        return c.orient == PanelOrient::Horizontal ? PartRole::Divider : c.orient == PanelOrient::Vertical ? PartRole::Partition : PartRole::Back;
+    switch (body.mount) {
+        case ComponentMount::DrawerBox:
+            return c.orient == PanelOrient::Vertical ? PartRole::DrawerSide : c.orient == PanelOrient::Frontal ? PartRole::DrawerBack : PartRole::DrawerBottom;
+        case ComponentMount::Front:
+            return PartRole::Door;
+        case ComponentMount::Niche:
+            return c.orient == PanelOrient::Horizontal ? PartRole::Shelf : c.orient == PanelOrient::Vertical ? PartRole::Partition : PartRole::Back;
+        default:
+            return c.orient == PanelOrient::Horizontal ? PartRole::Shelf : c.orient == PanelOrient::Vertical ? PartRole::Side : PartRole::Back;
+    }
+}
+
+static const char* materialSlotOf(PartRole r) {
+    switch (r) {
+        case PartRole::DrawerBottom: return "drawerBottom";
+        case PartRole::DrawerSide: case PartRole::DrawerBack: return "drawerBox";
+        case PartRole::Back: return "back";
+        case PartRole::Door: case PartRole::DrawerFront: case PartRole::Filler: return "facade";
+        default: return "body";
+    }
+}
+
+static HardwareKind kindOf(HwCategory c) {
+    switch (c) {
+        case HwCategory::Hinge: case HwCategory::Lift: return HardwareKind::Hinge;
+        case HwCategory::Runner: return HardwareKind::Runner;
+        case HwCategory::Handle: return HardwareKind::Handle;
+        case HwCategory::Confirmat: case HwCategory::Dowel: case HwCategory::Cam: return HardwareKind::Confirmat;
+        case HwCategory::ShelfPin: return HardwareKind::ShelfPin;
+        case HwCategory::Leg: return HardwareKind::Leg;
+        default: return HardwareKind::Confirmat;
+    }
+}
+
+// Позиция каталога для слота: выбранная при вставке → по умолчанию в модели → первая подходящая
+const HardwareDef* slotDef(const Project& prj, const HardwareSlot& s, const std::map<std::string, Id>& choice) {
+    auto ok = [&](const HardwareDef* d) { return d && d->category == s.category && (s.type < 0 || int(d->p("type")) == s.type); };
+    if (auto it = choice.find(s.key); it != choice.end())
+        if (const HardwareDef* d = prj.hardwareDef(it->second); ok(d)) return d;
+    if (const HardwareDef* d = prj.hardwareDef(s.defaultId); ok(d)) return d;
+    for (const auto& d : prj.hardware) if (ok(&d)) return &d;
+    return nullptr;
+}
+
+// Имена в формулах компонента: W, H, D (габарит вставки), свои параметры, «слот.параметр» выбранной фурнитуры,
+// внешние переменные (короб ящика: runner, nicheW, frontH), rule.*, tBody…
+static Expression::Resolver componentResolver(const Project& prj, const Assembly& body, const std::map<std::string, Id>& choice,
+                                              const Expression::Resolver& extra) {
+    const auto base = makeResolver(prj, body);
+    return [&prj, &body, &choice, extra, base](const std::string& n, double& out) -> bool {
+        if (extra && extra(n, out)) return true;
+        if (const Parameter* pr = body.params.find(n)) { out = pr->value; return true; }
+        if (const auto dot = n.find('.'); dot != std::string::npos && n.rfind("rule.", 0) != 0) {
+            const std::string key = n.substr(0, dot), param = n.substr(dot + 1);
+            for (const auto& s : body.hwSlots)
+                if (s.key == key) {
+                    const HardwareDef* d = slotDef(prj, s, choice);
+                    if (!d) return false;
+                    out = d->p(param);
+                    return true;
+                }
+        }
+        return base(n, out);
+    };
+}
+
+// Своя панель → деталь: материал (панель → слот по роли), формулы, растяжение по габариту.
+// hostSlots — материалы изделия, в которое вставлен компонент (у свободного изделия — свои).
+static Part makeCustomPart(const Project& prj, const Assembly& body, const std::map<std::string, Id>& hostSlots, const CustomPart& c,
+                           const Expression::Resolver& R, Diagnostics& diag) {
+    Part p;
+    p.id = c.id;
+    p.roleKey = "custom." + c.id;
+    p.role = defaultRole(body, c, body.freeform);
+    p.name = c.name;
+    p.assemblyId = body.id;
+    p.motion = c.motion;
+    Id mid = c.materialId;
+    auto slot = [&](const char* k) -> Id {
+        if (auto it = hostSlots.find(k); it != hostSlots.end() && prj.material(it->second)) return it->second;
+        if (auto it = body.materialSlots.find(k); it != body.materialSlots.end() && prj.material(it->second)) return it->second;
+        return {};
+    };
+    if (mid.empty() && body.freeform) mid = slot(materialSlotOf(p.role));
+    if (mid.empty()) mid = slot("body");
+    p.materialId = mid;
+    const Material* m = prj.material(mid);
+    p.thickness = m ? m->thickness : 16;
+    if (m && m->kind == MaterialKind::Glass && !c.roleSet) p.role = PartRole::Glass;
+    p.orient = c.orient;
+    p.grainAlongLength = !(c.orient == PanelOrient::Vertical || (c.orient == PanelOrient::Frontal && p.role == PartRole::Door));
+    p.x0 = c.x0; p.y0 = c.y0; p.z0 = c.z0;
+    p.length = c.length; p.width = c.width;
+    p.edges = c.edges;
+    p.custom = p.edited = true;
+    p.ruleEdges = c.edgesAuto;
+    // растяжение: панели без формул следуют за габаритом, в котором нарисованы
+    const auto& d0 = body.design;
+    if (body.freeform && d0[0] > 0 && d0[1] > 0 && d0[2] > 0) {
+        double S[3];
+        if (!R("W", S[0]) || !R("D", S[1]) || !R("H", S[2])) { S[0] = d0[0]; S[1] = d0[1]; S[2] = d0[2]; }
+        double* pos[3] = {&p.x0, &p.y0, &p.z0};
+        double* ext[2] = {&p.length, &p.width};
+        for (int uvw = 0; uvw < 3; ++uvw) {
+            const int ax = axisOf(c.orient, uvw);
+            const bool posF = !c.formula[size_t(2 + ax)].empty();
+            const bool sizeF = uvw < 2 && !c.formula[size_t(uvw)].empty();
+            if (posF && (sizeF || uvw == 2)) continue;
+            double lo = *pos[ax], e = uvw < 2 ? *ext[uvw] : p.thickness;
+            const double S0 = ax == 0 ? d0[0] : ax == 1 ? d0[1] : d0[2];
+            stretchAxis(lo, e, S0, S[ax], uvw == 2 || sizeF);
+            if (!posF) *pos[ax] = lo;
+            if (uvw < 2 && !sizeF) *ext[uvw] = e;
+        }
+    }
+    if (c.hasFormula()) {
+        const double T = p.thickness;
+        const Expression::Resolver RT = [&](const std::string& n, double& out) -> bool {
+            if (n == "T") { out = T; return true; }
+            return R(n, out);
+        };
+        double* slotv[5] = {&p.length, &p.width, &p.x0, &p.y0, &p.z0};
+        static const char* what[5] = {"длина", "ширина", "X", "Y", "Z"};
+        for (int i = 0; i < 5; ++i) {
+            if (c.formula[size_t(i)].empty()) continue;
+            try {
+                const double v = Expression::parse(c.formula[size_t(i)]).evaluate(RT);
+                if (i < 2 && v < 1) throw ExprError("размер меньше 1 мм");
+                *slotv[i] = v;
+            } catch (const std::exception& ex) {
+                diag.add(Severity::Error, "custom.formula", "«" + c.name + "»: формула (" + what[i] + ") «" + c.formula[size_t(i)] + "» — " + ex.what(), c.id);
+            }
+        }
+    }
+    return p;
+}
+
+// Касания сохраняются: детали, стоявшие в модели вплотную (грань к грани, с перекрытием по двум другим осям),
+// остаются вплотную после растяжения. Подстраивается та, что тянется по этой оси (длина/ширина без формулы);
+// если не тянется ни одна — дальняя (верхняя, правая, задняя) едет за ближней. Формулы положения не трогаются.
+static void keepContacts(const Assembly& body, std::vector<Part>& parts, size_t first) {
+    const auto& d0 = body.design;
+    if (!body.freeform || d0[0] <= 0 || d0[1] <= 0 || d0[2] <= 0) return;
+    const size_t n = body.customParts.size();
+    if (parts.size() < first + n) return;
+    struct Box { double lo[3], hi[3]; };
+    auto designBox = [&](size_t i) {
+        const CustomPart& c = body.customParts[i];
+        const double ext[3] = {c.length, c.width, parts[first + i].thickness};
+        Box b{{c.x0, c.y0, c.z0}, {c.x0, c.y0, c.z0}};
+        for (int uvw = 0; uvw < 3; ++uvw) b.hi[axisOf(c.orient, uvw)] += ext[uvw];
+        return b;
+    };
+    std::vector<Box> D(n);
+    for (size_t i = 0; i < n; ++i) D[i] = designBox(i);
+    // ось → какой размер детали (0 длина, 1 ширина, 2 толщина)
+    auto uvwOf = [](PanelOrient o, int ax) { for (int k = 0; k < 3; ++k) if (axisOf(o, k) == ax) return k; return 2; };
+    auto lo = [&](Part& p, int ax) -> double& { return ax == 0 ? p.x0 : ax == 1 ? p.y0 : p.z0; };
+    auto extRef = [&](Part& p, int k) -> double& { return k == 0 ? p.length : p.width; };
+    for (int pass = 0; pass < 4; ++pass) {
+        bool changed = false;
+        for (size_t i = 0; i < n; ++i)
+            for (size_t j = 0; j < n; ++j) {
+                if (i == j) continue;
+                for (int ax = 0; ax < 3; ++ax) {
+                    if (std::fabs(D[i].hi[ax] - D[j].lo[ax]) > 0.01) continue;
+                    bool overlap = true;
+                    for (int o = 0; o < 3; ++o)
+                        if (o != ax && std::min(D[i].hi[o], D[j].hi[o]) - std::max(D[i].lo[o], D[j].lo[o]) < 0.5) overlap = false;
+                    if (!overlap) continue;
+                    const CustomPart &ci = body.customParts[i], &cj = body.customParts[j];
+                    Part &A = parts[first + i], &B = parts[first + j];
+                    const int ka = uvwOf(ci.orient, ax), kb = uvwOf(cj.orient, ax);
+                    // край, заданный формулой, главнее касания: формула могла задать зазор намеренно
+                    if ((ka < 2 && !ci.formula[size_t(ka)].empty()) || (ka == 2 && !ci.formula[size_t(2 + ax)].empty())) continue;
+                    const bool aStretch = ka < 2;
+                    const bool bStretch = kb < 2 && cj.formula[size_t(kb)].empty();
+                    const bool bPosFree = cj.formula[size_t(2 + ax)].empty();
+                    const bool aPosFree = ci.formula[size_t(2 + ax)].empty();
+                    const bool bAtFar = D[j].hi[ax] >= d0[size_t(ax == 0 ? 0 : ax == 1 ? 1 : 2)] - 0.01;   // прижата к дальнему краю габарита
+                    const bool aAtNear = D[i].lo[ax] <= 0.01;
+                    const double aHi = lo(A, ax) + (ka < 2 ? extRef(A, ka) : A.thickness);
+                    const double gap = lo(B, ax) - aHi;
+                    if (std::fabs(gap) < 1e-6) continue;
+                    if (bStretch && bPosFree) {            // B тянется: подводим её ближний край
+                        const double e = extRef(B, kb) + gap;
+                        if (e < 1) continue;
+                        extRef(B, kb) = e;
+                        lo(B, ax) = aHi;
+                    } else if (aStretch) {                 // A тянется: подводим её дальний край
+                        const double e = extRef(A, ka) + gap;
+                        if (e < 1) continue;
+                        extRef(A, ka) = e;
+                    } else if (bPosFree && !bAtFar) {      // обе жёсткие: B едет за A
+                        lo(B, ax) = aHi;
+                    } else if (aPosFree && !aAtNear) {     // B держится за дальний край — A едет к ней
+                        lo(A, ax) += gap;
+                    } else {
+                        continue;
+                    }
+                    changed = true;
+                }
+            }
+        if (!changed) break;
+    }
+}
+
+// Ручные отверстия и пазы своих панелей при растяжении: паз во всю длину тянется, отверстие у дальнего края едет за ним
+static void stretchManualOps(const Assembly& body, GeneratedAssembly& g) {
+    for (auto& p : g.parts) {
+        auto it = body.overrides.find(p.roleKey);
+        if (it == body.overrides.end() || it->second.opsAdded.empty() || p.roleKey.rfind("custom.", 0) != 0) continue;
+        const std::string cid = p.roleKey.substr(7);
+        const CustomPart* c = nullptr;
+        for (const auto& x : body.customParts) if (x.id == cid) c = &x;
+        if (!c) continue;
+        const double dl = p.length - c->length, dw = p.width - c->width;
+        if (std::fabs(dl) < 1e-9 && std::fabs(dw) < 1e-9) continue;
+        for (auto& o : p.ops) {
+            bool manual = false;
+            for (const auto& m : it->second.opsAdded) manual |= m.id == o.id;
+            if (!manual) continue;
+            if (o.type == OpType::Hole) {
+                if (o.p1 > c->length / 2) o.p1 += dl;
+                if (o.p2 > c->width / 2) o.p2 += dw;
+            } else {
+                const double L0 = o.alongU ? c->length : c->width, dL = o.alongU ? dl : dw, dO = o.alongU ? dw : dl;
+                const double O0 = o.alongU ? c->width : c->length;
+                if (o.offset > O0 / 2) o.offset += dO;
+                if (o.end >= L0 - 0.5) o.end += dL;
+                else if (o.end > L0 / 2) o.end += dL;
+                if (o.start > L0 / 2) o.start += dL;
+            }
+        }
+    }
+}
+
+// Фурнитура по слотам компонента: количество по формуле, позиция — выбранная при вставке
+static void slotHardware(const Project& prj, const Assembly& body, const std::map<std::string, Id>& choice, const Expression::Resolver& R,
+                         const Id& hostAsm, const std::string& keyPrefix, const std::map<Id, Id>& partIds, GeneratedAssembly& g) {
+    for (const auto& s : body.hwSlots) {
+        const HardwareDef* d = slotDef(prj, s, choice);
+        int qty = 1;
+        try { qty = int(std::lround(Expression::parse(s.quantity).evaluate(R))); }
+        catch (const std::exception& ex) {
+            g.diag.add(Severity::Error, "component.hwQty", "«" + body.name + "», «" + s.name + "»: количество «" + s.quantity + "» — " + ex.what(), hostAsm);
+            continue;
+        }
+        if (qty <= 0) continue;
+        if (!d) g.diag.add(Severity::Warning, "component.hw", "«" + body.name + "»: в каталоге нет позиции для «" + s.name + "» (" +
+                                                               hwCategoryName(s.category) + ")", hostAsm);
+        HardwareItem h;
+        h.id = derivedId(hostAsm, "hw." + keyPrefix + s.key);
+        h.kind = kindOf(s.category);
+        h.name = d ? d->name : s.name;
+        h.article = d ? d->article : "";
+        if (d) { h.defId = d->id; h.price = d->price; }
+        if (auto it = partIds.find(s.host); it != partIds.end()) h.hostPartId = it->second;
+        h.quantity = qty;
+        g.hardware.push_back(h);
+    }
+}
+
+// Связи «точка к точке» внутри набора деталей (по roleKey)
+void applyMates(const Assembly& a, GeneratedAssembly& g);
+
+struct Instance {
+    const ComponentDef* def = nullptr;
+    std::array<double, 3> size{0, 0, 0};      // W, D, H вставки
+    std::array<double, 3> origin{0, 0, 0};    // мин. угол в координатах изделия
+    std::string key;                          // префикс roleKey деталей
+    Id zoneId, frontId;
+    const std::map<std::string, Id>* choice = nullptr;
+    Expression::Resolver extra;               // внешние переменные (короб ящика)
+};
+
+// Вставка компонента в изделие: детали в координатах изделия с id от изделия и места вставки
+static std::vector<Part> instantiate(const Project& prj, const Assembly& host, const Instance& in, GeneratedAssembly& g) {
+    std::vector<Part> out;
+    if (!in.def) return out;
+    Assembly b = in.def->body;
+    b.id = host.id;
+    const std::map<std::string, Id> noChoice;
+    const auto& choice = in.choice ? *in.choice : noChoice;
+    auto setP = [&](const char* n, double v) {
+        if (Parameter* p = b.params.find(n)) { char s[32]; std::snprintf(s, sizeof s, "%.9g", v); p->formula = s; }
+    };
+    setP("W", in.size[0]); setP("D", in.size[1]); setP("H", in.size[2]);
+    for (const auto& [k, v] : host.materialSlots) b.materialSlots[k] = v;   // материалы — как у изделия
+    Diagnostics pd;
+    if (!b.params.evaluate(componentResolver(prj, b, choice, in.extra), pd, host.id)) {
+        for (const auto& x : pd.items) g.diag.add(x.severity, x.code, "Компонент «" + b.name + "»: " + x.message, host.id);
+        return out;
+    }
+    const Expression::Resolver R = componentResolver(prj, b, choice, in.extra);
+    GeneratedAssembly tmp;
+    tmp.assemblyId = host.id;
+    for (const auto& c : b.customParts) tmp.parts.push_back(makeCustomPart(prj, b, host.materialSlots, c, R, tmp.diag));
+    keepContacts(b, tmp.parts, 0);
+    applyMates(b, tmp);
+    // свойства и ручные операции своих панелей, заданные в модели компонента
+    for (auto& p : tmp.parts)
+        if (auto it = b.overrides.find(p.roleKey); it != b.overrides.end()) {
+            if (!it->second.materialId.empty())
+                if (const Material* m = prj.material(it->second.materialId)) { p.materialId = it->second.materialId; p.thickness = m->thickness; }
+            if (it->second.edgesSet) { p.edges = it->second.edges; p.ruleEdges = false; }
+        }
+    applyManualOps(b, tmp);
+    stretchManualOps(b, tmp);
+    for (const auto& x : tmp.diag.items) g.diag.add(x.severity, x.code, "Компонент «" + b.name + "»: " + x.message, host.id);
+    std::map<Id, Id> ids;
+    for (auto& p : tmp.parts) {
+        const Id local = p.id;
+        p.roleKey = in.key + "." + local;
+        p.id = derivedId(host.id, p.roleKey);
+        ids[local] = p.id;
+        p.assemblyId = host.id;
+        p.x0 += in.origin[0]; p.y0 += in.origin[1]; p.z0 += in.origin[2];
+        p.zoneId = in.zoneId;
+        p.frontId = in.frontId;
+        p.componentId = in.def->id;
+        p.groupKey = in.key;
+        p.custom = p.edited = false;
+        p.keepEdges = !p.ruleEdges;
+        for (auto& op : p.ops) op.id = derivedId(p.id, op.id);
+        out.push_back(p);
+    }
+    slotHardware(prj, b, choice, R, host.id, in.key + ".", ids, g);
+    return out;
+}
+
+// Свободное изделие (компонент «в помещение» или «в ряд кухни»): только свои панели, связи, фурнитура по слотам
+static void generateFreeform(const Project& prj, Assembly& a, GeneratedAssembly& g) {
+    if (!a.params.evaluate(componentResolver(prj, a, a.hwChoice, {}), g.diag, a.id) || g.diag.hasErrors()) {
+        g.notes.push_back("Пересчёт остановлен: исправьте ошибки параметров. Детали не изменены.");
+        return;
+    }
+    const Expression::Resolver R = componentResolver(prj, a, a.hwChoice, {});
+    std::map<Id, Id> ids;
+    for (const auto& c : a.customParts) {
+        g.parts.push_back(makeCustomPart(prj, a, a.materialSlots, c, R, g.diag));
+        g.parts.back().assemblyId = a.id;
+        ids[c.id] = c.id;
+    }
+    keepContacts(a, g.parts, 0);
+    applyMates(a, g);
+    slotHardware(prj, a, a.hwChoice, R, a.id, "", ids, g);
+    // габарит — как ниша-лист: виден в режиме «Ниши» и задаёт пределы модели
+    ZoneBox zb;
+    zb.id = a.root.id; zb.name = "Габарит"; zb.leaf = true;
+    zb.x0 = 0; zb.x1 = a.params.get("W"); zb.y0 = 0; zb.y1 = a.params.get("D"); zb.z0 = 0; zb.z1 = a.params.get("H");
+    g.zones.push_back(zb);
+    g.notes.push_back(std::string("Свободная модель (") + componentMountName(a.mount) + "): панелей " + std::to_string(a.customParts.size()) +
+                      ", фурнитуры по слотам " + std::to_string(a.hwSlots.size()));
+}
+
 // ---------- граница ниши ----------
 // Carcass — деталь корпуса (бок, дно, крыша): face — её внутренняя грань, outer — наружный край изделия.
 // Panel — разделитель с панелью: face — грань со стороны ниши, center — ось панели.
@@ -189,6 +578,8 @@ struct Builder {
     double W, H, t, tf, tdb, tdd, yFront, yBack;
     Id eFront, eHidden, eFacade;
     std::map<Id, ZoneGeo> geo;
+    struct PendingFront { std::string key; const ComponentDef* def; std::map<std::string, Id> choice; };
+    std::vector<PendingFront> pendingFronts;
     int nPart = 0, nShelf = 0, nDiv = 0, nDrawer = 0, nRod = 0;
     bool failed = false;
 
@@ -235,6 +626,24 @@ struct Builder {
         Id mat;
         double th;
         frontMaterial(L, mat, th);
+        const ComponentDef* fd = L.componentId.empty() ? nullptr : prj.component(L.componentId);
+        if (!L.componentId.empty() && !fd)
+            g.diag.add(Severity::Warning, "component.missing", "«" + a.name + "», «" + name + "»: свой фасад не найден в проекте — фасад гладкий", a.id);
+        if (fd) {
+            // свой фасад: сначала «носитель» во весь проём (на нём размечаются петли и ручка), после всех фасадов
+            // носитель заменяется деталями компонента, а отверстия переходят в ту деталь, где оказались (expandFronts)
+            const double fdep = fd->body.design[1] > 0 ? fd->body.design[1] : th;
+            const double y = inner ? yFront + 2 : insetFront(L) ? yFront : yFront - fdep;
+            Part& p = c.addPart(key, role, name, "facade", PanelOrient::Frontal, x0, y, z0, len, wid);
+            p.materialId = mat;
+            p.thickness = fdep;
+            p.edges = {eFacade, eFacade, eFacade, eFacade};
+            p.frontId = frontId;
+            p.zoneId = zoneId;
+            p.componentId = fd->id;
+            pendingFronts.push_back({key, fd, L.hwChoice});
+            return p;
+        }
         const double y = inner ? yFront + 2 : insetFront(L) ? yFront : yFront - th;
         Part& p = c.addPart(key, role, name, "facade", PanelOrient::Frontal, x0, y, z0, len, wid);
         p.materialId = mat;
@@ -308,6 +717,7 @@ struct Builder {
         if (z.leaf()) {
             if (z.fill == ZoneFill::Drawer) drawer(z, r, name);
             if (z.fill == ZoneFill::Rod) rod(z, r, name);
+            if (z.fill == ZoneFill::Component) nicheComponent(z, r, name);
             return;
         }
         const int n = int(z.kids.size());
@@ -567,7 +977,37 @@ struct Builder {
         }
         const double bx = r.L.face + rg;
         std::vector<std::string> keys = {"dfront."};
-        if (rtype == 2) {
+        const ComponentDef* boxDef = spec.componentId.empty() ? nullptr : prj.component(spec.componentId);
+        if (!spec.componentId.empty() && !boxDef)
+            g.diag.add(Severity::Warning, "component.missing", "«" + a.name + "», " + zname + ": конструкция короба не найдена — короб встроенный", a.id);
+        if (boxDef) {
+            // свой короб: габарит — по нише и направляющим (W — между направляющими, D — длина направляющей, H — высота короба);
+            // в формулах — runner (длина), runner.* (параметры направляющих), nicheW, frontH
+            const double runLen = runner, nW = innerW, fH = fh;
+            const HardwareDef* rd = rdef;
+            Instance in;
+            in.def = boxDef;
+            in.size = {bw, runner, boxH};
+            in.origin = {bx, y0b, bz};
+            in.key = "dbox." + dk;
+            in.zoneId = z.id;
+            in.choice = &spec.hwChoice;
+            in.extra = [runLen, nW, fH, rd](const std::string& n, double& out) -> bool {
+                if (n == "runner") { out = runLen; return true; }
+                if (n == "nicheW") { out = nW; return true; }
+                if (n == "frontH") { out = fH; return true; }
+                if (n.rfind("runner.", 0) == 0 && rd) { out = rd->p(n.substr(7)); return true; }
+                return false;
+            };
+            auto parts = instantiate(prj, a, in, g);
+            if (parts.empty()) {
+                g.diag.add(Severity::Error, "drawer.component", "«" + a.name + "», " + zname + ": короб «" + boxDef->body.name + "» не построен", a.id);
+                return;
+            }
+            const Id host = parts.front().id;
+            for (auto& p : parts) g.parts.push_back(p);
+            c.hwDef(HardwareKind::Runner, "runner." + dk, rdef, "Направляющие (пара)", "RUN-" + mm(runner), host, 1, runner);
+        } else if (rtype == 2) {
             // металлобокс: боковины — в комплекте; из плиты дно (на полках боковин) и задняя стенка (на дне)
             const double tb = tdb;
             const double dW = innerW - rdef->p("bottomDeductW"), dL = runner - rdef->p("bottomDeductL");
@@ -622,6 +1062,9 @@ struct Builder {
             c.hwDef(HardwareKind::Runner, "runner." + dk, rdef, "Направляющие шариковые (пара)", "BB-" + mm(runner), P_("dside.L." + dk).id, 1, runner);
         }
         for (const auto& k : keys) P_(k + dk).zoneId = z.id;
+        if (boxDef) {   // фасад ящика едет вместе с коробом — детали короба с той же нишей
+            for (auto& p : g.parts) if (p.componentId == boxDef->id && p.zoneId == z.id) p.motion = PartMotion::Slide;
+        }
         // отверстия крепления направляющих на стенках ниши
         const double rhD = rdef ? rdef->p("holeDiameter") : 5, rhDepth = rdef ? rdef->p("holeDepth") : 12;
         const double rhF = rdef ? rdef->p("holeFront") : 37, rhB = rdef ? rdef->p("holeBack") : 37;
@@ -638,7 +1081,91 @@ struct Builder {
                 c.hole(w, "runner." + dk + "." + std::to_string(idx), face, u, rz - w.z0, rhD, rhDepth, false, "направляющая");
             }
         }
-        g.notes.push_back(zname + ": ящик — " + drawerBoxName(rtype) + ", направляющие " + mm(runner) + " мм");
+        g.notes.push_back(zname + ": ящик — " + (boxDef ? "«" + boxDef->body.name + "»" : std::string(drawerBoxName(rtype))) +
+                          ", направляющие " + mm(runner) + " мм");
+    }
+
+    // Свои фасады: носитель → детали компонента. Главная (наибольшая лицевая) деталь наследует id и ключ носителя,
+    // отверстия носителя (чашки петель, ручка) переходят в деталь, в которую попадают.
+    void expandFronts() {
+        for (const auto& pf : pendingFronts) {
+            size_t ci = g.parts.size();
+            for (size_t i = 0; i < g.parts.size(); ++i) if (g.parts[i].roleKey == pf.key) ci = i;
+            if (ci == g.parts.size()) continue;
+            const Part carrier = g.parts[ci];
+            Instance in;
+            in.def = pf.def;
+            in.size = {carrier.length, carrier.thickness, carrier.width};
+            in.origin = {carrier.x0, carrier.y0, carrier.z0};
+            in.key = pf.key;
+            in.zoneId = carrier.zoneId;
+            in.frontId = carrier.frontId;
+            in.choice = &pf.choice;
+            auto parts = instantiate(prj, a, in, g);
+            if (parts.empty()) {
+                g.diag.add(Severity::Warning, "front.component", "«" + a.name + "», «" + carrier.name + "»: свой фасад «" + pf.def->body.name +
+                                                                   "» не построен — оставлен гладкий", a.id);
+                g.parts[ci].componentId.clear();
+                continue;
+            }
+            size_t main = 0;
+            double best = -1;
+            for (size_t i = 0; i < parts.size(); ++i) {
+                Part& p = parts[i];
+                const bool face = p.role == PartRole::Door || p.role == PartRole::DrawerFront;
+                if (face) p.role = carrier.role;
+                if (face && !p.keepEdges) { p.edges = carrier.edges; p.keepEdges = true; }
+                p.motion = carrier.motion;
+                const double area = p.length * p.width + (face ? 1e12 : 0);
+                if (area > best) { best = area; main = i; }
+            }
+            for (size_t i = 0; i < parts.size(); ++i)
+                if (i == main) { parts[i].roleKey = carrier.roleKey; parts[i].id = carrier.id; parts[i].name = carrier.name; }
+                else parts[i].name = carrier.name + ": " + parts[i].name;
+            int lost = 0;
+            for (const auto& op : carrier.ops) {
+                const double wx = carrier.x0 + (op.type == OpType::Hole ? op.p1 : 0), wz = carrier.z0 + (op.type == OpType::Hole ? op.p2 : 0);
+                Part* host = nullptr;
+                for (auto& p : parts) {
+                    if (p.orient != PanelOrient::Frontal || op.type != OpType::Hole) continue;
+                    const double r = op.diameter / 2;
+                    if (wx - r < p.x0 - 1e-6 || wx + r > p.x0 + p.length + 1e-6 || wz - r < p.z0 - 1e-6 || wz + r > p.z0 + p.width + 1e-6) continue;
+                    if (!host || p.thickness > host->thickness) host = &p;
+                }
+                if (!host) { ++lost; continue; }
+                Operation o = op;
+                o.p1 = wx - host->x0; o.p2 = wz - host->z0;
+                if (o.depth > host->thickness - 2 && !o.through) o.depth = std::max(1.0, host->thickness - 2);
+                host->ops.push_back(o);
+            }
+            if (lost)
+                g.diag.add(Severity::Warning, "front.componentOps", "«" + a.name + "», «" + carrier.name + "»: " + std::to_string(lost) +
+                                                                      " отв. (петли/ручка) не попали ни в одну деталь своего фасада — проверьте модель", a.id);
+            g.parts.erase(g.parts.begin() + long(ci));
+            for (auto& p : parts) g.parts.push_back(p);
+        }
+        pendingFronts.clear();
+    }
+
+    // компонент «в нишу»: габарит — ниша в свету (ширина × глубина × высота)
+    void nicheComponent(const Zone& z, const ZoneGeo& r, const std::string& zname) {
+        const ComponentDef* d = prj.component(z.componentId);
+        if (!d) {
+            g.diag.add(Severity::Error, "component.missing", "«" + a.name + "», " + zname + ": компонент наполнения не найден в проекте", a.id);
+            return;
+        }
+        if (d->body.mount != ComponentMount::Niche)
+            g.diag.add(Severity::Warning, "component.mount", "«" + a.name + "», " + zname + ": «" + d->body.name + "» сделан для места «" +
+                                                              componentMountName(d->body.mount) + "», а стоит в нише", a.id);
+        Instance in;
+        in.def = d;
+        in.size = {r.x1 - r.x0, yBack - yFront, r.z1 - r.z0};
+        in.origin = {r.x0, yFront, r.z0};
+        in.key = "cmp." + z.id;
+        in.zoneId = z.id;
+        in.choice = &z.hwChoice;
+        for (auto& p : instantiate(prj, a, in, g)) g.parts.push_back(p);
+        g.notes.push_back(zname + ": компонент «" + d->body.name + "»");
     }
 
     void rod(const Zone& z, const ZoneGeo& r, const std::string& zname) {
@@ -915,6 +1442,18 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
     GeneratedAssembly g;
     g.assemblyId = a.id;
     Ctx c{prj, a, g};
+    if (a.freeform) {   // компонент «в помещение» / «в ряд»: только свои панели
+        if (a.root.id.empty()) a.root.id = newId();
+        generateFreeform(prj, a, g);
+        if (!g.diag.hasErrors()) {
+            applyEdgeRules(prj, a, g);
+            applyOverrides(prj, a, g);   // материал и кромка поверх модели (свои панели уже построены)
+            applyJoints(prj, a, g);
+            applyManualOps(a, g);
+            stretchManualOps(a, g);
+        }
+        return g;
+    }
     if (a.type == AssemblyType::KitchenRow) {   // ряд кухни: столешница, цоколь, стеновая панель
         if (evaluateAssembly(prj, a, g.diag)) generateKitchenRow(prj, a, g);
         applyEdgeRules(prj, a, g);
@@ -1088,6 +1627,7 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
         pruneFronts(a);
         for (const auto& f : a.fronts) b.front(f);
     }
+    b.expandFronts();
     g.notes.push_back("Метод: " + M.name + "; ниш-листьев " +
                       std::to_string(std::count_if(g.zones.begin(), g.zones.end(), [](const ZoneBox& z) { return z.leaf; })) +
                       ", стоек " + std::to_string(b.nPart) + ", полок " + std::to_string(b.nShelf + b.nDiv) + ", ящиков " + std::to_string(b.nDrawer));
@@ -1151,7 +1691,7 @@ void applyEdgeRules(const Project& prj, const Assembly& a, GeneratedAssembly& g)
     double depth = 0;
     for (const auto& p : g.parts) if (p.role != PartRole::Appliance) depth = std::max(depth, partBox(p).hi[1]);
     for (auto& p : g.parts) {
-        if (p.custom) continue;
+        if ((p.custom && !p.ruleEdges) || p.keepEdges) continue;
         switch (p.role) {
             case PartRole::Back: case PartRole::DrawerBottom: case PartRole::Glass: case PartRole::Appliance:
             case PartRole::Countertop: case PartRole::WallPanel:
@@ -1188,49 +1728,13 @@ void applyOverrides(const Project& prj, const Assembly& a, GeneratedAssembly& g)
     for (const auto& [key, e] : a.overrides)
         if (!e.empty() && !used.count(key) && key.rfind("custom.", 0) != 0)
             g.diag.add(Severity::Info, "edit.orphan", "Свойства детали «" + key + "» не применены: такой детали больше нет в изделии", a.id);
+    if (a.freeform) return;   // у свободной модели свои панели строит generateFreeform
+    const Expression::Resolver R = componentResolver(prj, a, a.hwChoice, {});
     for (const auto& c : a.customParts) {
-        Part p;
-        p.id = c.id;
-        p.roleKey = "custom." + c.id;
-        p.role = c.orient == PanelOrient::Horizontal ? PartRole::Divider : c.orient == PanelOrient::Vertical ? PartRole::Partition : PartRole::Back;
-        p.name = c.name;
+        Part p = makeCustomPart(prj, a, a.materialSlots, c, R, g.diag);
         p.assemblyId = a.id;
-        Id mid = c.materialId;
-        if (mid.empty()) if (auto it = a.materialSlots.find("body"); it != a.materialSlots.end()) mid = it->second;
-        p.materialId = mid;
-        const Material* m = prj.material(mid);
-        p.thickness = m ? m->thickness : 16;
-        p.orient = c.orient;
-        p.grainAlongLength = c.orient != PanelOrient::Vertical;
-        p.x0 = c.x0; p.y0 = c.y0; p.z0 = c.z0;
-        p.length = c.length; p.width = c.width;
-        p.edges = c.edges;
-        p.custom = p.edited = true;
         if (auto it = a.overrides.find(p.roleKey); it != a.overrides.end() && !it->second.materialId.empty())
             if (const Material* mm2 = prj.material(it->second.materialId)) { p.materialId = it->second.materialId; p.thickness = mm2->thickness; }
-        // формулы панели: W, H, D изделия, T — толщина этой детали, rule.*, tBody…
-        if (c.hasFormula()) {
-            const double T = p.thickness;
-            const auto base = makeResolver(prj, a);
-            const Expression::Resolver R = [&](const std::string& n, double& out) -> bool {
-                if (n == "T") { out = T; return true; }
-                if (const Parameter* pr = a.params.find(n)) { out = pr->value; return true; }
-                return base(n, out);
-            };
-            double* slot[5] = {&p.length, &p.width, &p.x0, &p.y0, &p.z0};
-            static const char* what[5] = {"длина", "ширина", "X", "Y", "Z"};
-            for (int i = 0; i < 5; ++i) {
-                if (c.formula[size_t(i)].empty()) continue;
-                try {
-                    const double v = Expression::parse(c.formula[size_t(i)]).evaluate(R);
-                    if (i < 2 && v < 1) throw ExprError("размер меньше 1 мм");
-                    *slot[i] = v;
-                } catch (const std::exception& ex) {
-                    g.diag.add(Severity::Error, "custom.formula",
-                               "«" + c.name + "»: формула (" + what[i] + ") «" + c.formula[size_t(i)] + "» — " + ex.what(), c.id);
-                }
-            }
-        }
         g.parts.push_back(p);
     }
 }

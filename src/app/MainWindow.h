@@ -43,9 +43,14 @@ private:
     void hideSelection();
     // библиотека модулей
     QString modulesDir();
+    QString zoneSelAsm_, zoneSelId_;   // ниша, выбранная в панели/режиме «Ниши» — место для компонента
     void currentRow(Id& rowId, Id& after) const;
     void insertModuleFile(const QString& path, double width);
-    void moduleLibraryDialog();
+    // библиотека компонентов: mountFilter < 0 — все; asmId/target — куда ставить (ниша, фасад); пусто — по выбору
+    void moduleLibraryDialog(int mountFilter = -1, const QString& asmId = {}, const QString& target = {});
+    void newComponentDialog();
+    // компонент проекта → на место: ниша (target — ниша), короб ящика / фасад (target — фасад, ниша ящика или деталь)
+    bool placeComponent(const Id& defId, ComponentMount mount, const QString& asmId, const QString& target);
     void saveToModuleLibrary(const QString& asmId);
     void emptyModuleDialog();
     void isolateSelection();                                // кромка в 3D (если включена)

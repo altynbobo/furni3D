@@ -79,6 +79,37 @@ enum class AssemblyType { Cabinet, KitchenRow };   // KitchenRow — ряд ку
 // Локальные оси детали: u — длина, v — ширина, w — толщина.
 enum class PanelOrient { Horizontal, Frontal, Vertical };
 
+enum class PartRole { Side, Top, Bottom, Partition, Shelf, Divider, Back, Plinth, Door,
+                      DrawerFront, DrawerSide, DrawerBack, DrawerBottom, Glass,   // Glass — стекло рамочного фасада
+                      Rail, Countertop, WallPanel, Filler,                        // царга, столешница, стеновая, доборная
+                      Appliance };                                                // техника — габарит, не в раскрой
+const char* roleName(PartRole r);
+
+// Компонент (как объект библиотеки Базиса): любая модель из панелей, которую цех собирает сам и хранит в библиотеке.
+// Место установки решает, куда компонент встаёт и от чего берёт габарит W×H×D:
+//   Room — изделие в помещении; Row — модуль в ряду кухни; Niche — наполнение ниши (полки, штанга, перегородки);
+//   DrawerBox — короб ящика (габарит — по нише и направляющим, их выбирают при вставке); Front — фасад (габарит — проём).
+enum class ComponentMount { Room, Row, Niche, DrawerBox, Front };
+const char* componentMountName(ComponentMount m);   // «В помещение», «В ряд кухни» …
+const char* componentMountKey(ComponentMount m);
+ComponentMount componentMountFromKey(const std::string& k);
+
+// Движение своей панели в анимации: выдвигается (ящик), открывается на петлях, откидывается
+enum class PartMotion { None, Slide, HingeLeft, HingeRight, FlapUp, FlapDown };
+const char* partMotionName(PartMotion m);
+
+// Фурнитура компонента «по схеме»: в модели задано назначение (категория, при необходимости тип), а конкретную
+// позицию каталога выбирают при вставке. Параметры выбранной позиции доступны в формулах: «key.param» (runner.sideGap).
+struct HardwareSlot {
+    std::string key;               // латиница: runner, hinge, pin …
+    std::string name;              // «Направляющие», «Полкодержатели»
+    HwCategory category = HwCategory::Other;
+    int type = -1;                 // фильтр по параметру type позиции (−1 — любой)
+    std::string quantity = "1";    // формула количества
+    Id defaultId;                  // позиция по умолчанию (пусто — первая подходящая в каталоге)
+    Id host;                       // своя панель, на которую ставится (пусто — без привязки)
+};
+
 // Грани детали: A — лицевая пласть (w = T), B — тыльная (w = 0), торцы по u/v.
 enum class PartFace { A, B, UMin, UMax, VMin, VMax };
 const char* faceName(PartFace f);
@@ -118,7 +149,7 @@ struct ZoneSize {
 };
 
 enum class SplitAxis { None, X, Z };      // X — стойки (вертикальные), Z — полки (горизонтальные)
-enum class ZoneFill { Empty, Drawer, Rod };
+enum class ZoneFill { Empty, Drawer, Rod, Component };   // Component — компонент библиотеки (место «в нишу»)
 
 // Разделитель между соседними нишами
 struct Divider {
@@ -133,6 +164,8 @@ struct Zone {
     std::vector<ZoneSize> sizes;       // размер каждой дочерней ниши
     std::vector<Divider> dividers;     // kids.size() − 1
     ZoneFill fill = ZoneFill::Empty;   // для листа
+    Id componentId;                    // fill = Component: определение компонента проекта
+    std::map<std::string, Id> hwChoice;   // выбранная при вставке фурнитура компонента (ключ слота → позиция каталога)
     bool leaf() const { return split == SplitAxis::None || kids.empty(); }
     Zone* find(const Id& zid);
     const Zone* find(const Id& zid) const;
@@ -160,6 +193,8 @@ struct FrontLook {
     double frame = 70;                                  // ширина рамки / отступ фрезеровки
     Id glassId;                                         // стекло рамочного фасада (пусто — первое стекло библиотеки)
     Id liftId;                                          // откидной: подъёмник (пусто — подбор по массе и высоте)
+    Id componentId;                                     // свой фасад из библиотеки (место «фасад»); пусто — по виду style
+    std::map<std::string, Id> hwChoice;
 };
 const char* frontStyleName(FrontLook::Style s);
 
@@ -171,6 +206,8 @@ struct DrawerSpec {
     double length = -1;      // длина направляющих (< 0 — самая длинная, что помещается)
     double boxHeight = -1;   // высота короба ЛДСП (< 0 — по фасаду); у металлобокса — высота боковины из каталога
     double load = -1;        // ожидаемая нагрузка, кг (< 0 — не задана)
+    Id componentId;          // своя конструкция короба из библиотеки (место «короб ящика»); пусто — встроенная по направляющим
+    std::map<std::string, Id> hwChoice;
 };
 const char* drawerBoxName(int runnerType);
 
@@ -284,6 +321,10 @@ struct CustomPart {
     // Формулы (как в Базисе): длина, ширина, X, Y, Z от параметров изделия W, H, D, толщины T и правил rule.*;
     // пусто — число выше. Модуль из таких панелей пересчитывается при другой ширине/высоте/глубине.
     std::array<std::string, 5> formula;
+    PartRole role = PartRole::Divider;  // назначение (спецификация, кромка, проверки); roleSet = false — по ориентации
+    bool roleSet = false;
+    bool edgesAuto = false;             // кромка по правилам метода (классы торцов), а не заданная вручную
+    PartMotion motion = PartMotion::None;
     bool hasFormula() const {
         for (const auto& f : formula) if (!f.empty()) return true;
         return false;
@@ -325,6 +366,14 @@ struct Assembly {
     Id kitchenRow;
     double moduleH = 0, moduleD = 0;            // своя высота/глубина модуля в ряду (0 — по стандарту кухни)
     KitchenRowData row;
+    // свободная модель (компонент): без корпуса и ниш — только свои панели, связи и фурнитура по слотам.
+    // design — габарит, в котором панели нарисованы: при другом W×H×D панели без формул растягиваются по привязкам.
+    bool freeform = false;
+    ComponentMount mount = ComponentMount::Room;
+    std::array<double, 3> design{0, 0, 0};
+    std::vector<HardwareSlot> hwSlots;
+    std::map<std::string, Id> hwChoice;
+    Id editsComponent;                          // временное изделие-редактор определения компонента проекта
     const PartMate* mateOf(const std::string& roleKey) const {
         for (const auto& m : mates) if (m.part == roleKey) return &m;
         return nullptr;
@@ -427,6 +476,14 @@ struct ModelDim {
     int axis = -1;                   // −1 — расстояние по прямой; 0/1/2 — только по X/Y/Z
 };
 
+// Определение компонента в проекте (ниша, короб ящика, фасад): тело — свободная модель. Все вставки ссылаются
+// на одно определение: исправили — обновились все. libFile — файл библиотеки, из которого взят (для обновления).
+struct ComponentDef {
+    Id id;
+    std::string libFile, group, description;
+    Assembly body;
+};
+
 struct Project {
     ProjectInfo info;
     std::vector<Material> materials;
@@ -444,6 +501,9 @@ struct Project {
     std::vector<KitchenStandard> kitchenStandards;   // стандарты кухни
     const KitchenStandard& kitchenStandard(const Id& id) const;
     std::vector<DrawingSheetDef> drawings;   // листы чертежей проекта
+    std::vector<ComponentDef> components;    // компоненты, вставленные в ниши, ящики, фасады
+    const ComponentDef* component(const Id& id) const;
+    ComponentDef* component(const Id& id);
     DrawingStyle drawingStyle = defaultDrawingStyle();
 
     const Material* material(const Id& id) const;
@@ -463,17 +523,15 @@ struct Project {
 Project makeDefaultProject();
 // Шкаф по умолчанию — контрольное изделие ТЗ: 1800 × 2400 × 600, 3 двери.
 Assembly makeDefaultCabinet(const Project& prj, const std::string& name = "Шкаф");
+// Пустая свободная модель (компонент): габарит W×H×D, материалы по умолчанию, без корпуса и ниш.
+// design = габарит: панели, нарисованные в нём, растягиваются по привязкам к краям при другом размере.
+Assembly makeComponentBody(const Project& prj, ComponentMount mount, double W, double H, double D, const std::string& name);
 
 // ---------- производная модель ----------
 
 const char* orientName(PanelOrient o);
 
 
-enum class PartRole { Side, Top, Bottom, Partition, Shelf, Divider, Back, Plinth, Door,
-                      DrawerFront, DrawerSide, DrawerBack, DrawerBottom, Glass,   // Glass — стекло рамочного фасада
-                      Rail, Countertop, WallPanel, Filler,                        // царга, столешница, стеновая, доборная
-                      Appliance };                                                // техника — габарит, не в раскрой
-const char* roleName(PartRole r);
 
 struct Part {
     Id id;            // стабильный: derivedId(assemblyId, roleKey)
@@ -491,6 +549,11 @@ struct Part {
     std::vector<Operation> ops;
     bool edited = false;   // есть свойства поверх метода (PartOverride)
     bool custom = false;   // свободная деталь (CustomPart)
+    bool ruleEdges = false;   // своя деталь с кромкой по правилам метода (edgesAuto)
+    bool keepEdges = false;   // деталь компонента с кромкой, заданной в модели, — правила её не трогают
+    Id componentId;           // деталь вставленного компонента (определение проекта)
+    std::string groupKey;     // детали одного фасада/короба из компонента — общий ключ (анимация, выбор)
+    PartMotion motion = PartMotion::None;
     // место в дереве ниш: разделитель (zoneId — делимая ниша, divider — номер) или содержимое ниши / фасад
     Id zoneId;
     int divider = -1;

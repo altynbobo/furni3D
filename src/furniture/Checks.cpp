@@ -268,6 +268,8 @@ Diagnostics runChecks(const Project& prj, const std::vector<GeneratedAssembly>& 
                 for (size_t j = i + 1; j < n; ++j) {
                     auto isF = [](PartRole r) { return r == PartRole::Door || r == PartRole::DrawerFront; };
                     if (!isF(g.parts[i].role) || !isF(g.parts[j].role)) continue;
+                    // детали одного своего фасада (рамка, филёнка) — одно целое: зазор между ними не нужен
+                    if (!g.parts[i].groupKey.empty() && g.parts[i].groupKey == g.parts[j].groupKey) continue;
                     const Box3 &a = boxes[i], &b = boxes[j];
                     const bool overlapZ = a.lo[2] < b.hi[2] && b.lo[2] < a.hi[2];
                     const bool overlapX = a.lo[0] < b.hi[0] && b.lo[0] < a.hi[0];

@@ -1,4 +1,5 @@
 #include "Model.h"
+#include <cstdio>
 #include "Layout.h"
 
 #include <cmath>
@@ -77,6 +78,45 @@ const char* faceName(PartFace f) {
         case PartFace::VMax: return "торец V+";
     }
     return "";
+}
+
+const char* componentMountName(ComponentMount m) {
+    switch (m) {
+        case ComponentMount::Room: return "Изделие в помещение";
+        case ComponentMount::Row: return "Модуль в ряд кухни";
+        case ComponentMount::Niche: return "Наполнение ниши";
+        case ComponentMount::DrawerBox: return "Короб ящика";
+        case ComponentMount::Front: return "Фасад";
+    }
+    return "";
+}
+const char* componentMountKey(ComponentMount m) {
+    static const char* k[] = {"room", "row", "niche", "drawerBox", "front"};
+    return k[int(m)];
+}
+ComponentMount componentMountFromKey(const std::string& k) {
+    for (int i = 0; i < 5; ++i) if (k == componentMountKey(ComponentMount(i))) return ComponentMount(i);
+    return ComponentMount::Room;
+}
+const char* partMotionName(PartMotion m) {
+    switch (m) {
+        case PartMotion::None: return "Неподвижная";
+        case PartMotion::Slide: return "Выдвигается";
+        case PartMotion::HingeLeft: return "На петлях слева";
+        case PartMotion::HingeRight: return "На петлях справа";
+        case PartMotion::FlapUp: return "Откидывается вверх";
+        case PartMotion::FlapDown: return "Откидывается вниз";
+    }
+    return "";
+}
+
+const ComponentDef* Project::component(const Id& id) const {
+    for (const auto& c : components) if (c.id == id) return &c;
+    return nullptr;
+}
+ComponentDef* Project::component(const Id& id) {
+    for (auto& c : components) if (c.id == id) return &c;
+    return nullptr;
 }
 
 const char* roleName(PartRole r) {
@@ -390,6 +430,28 @@ Id Project::hardwareSlot(const Assembly& a, const std::string& slot) const {
     const auto& m = methodOf(a);
     if (auto it = m.hardware.find(slot); it != m.hardware.end()) return it->second;
     return {};
+}
+
+Assembly makeComponentBody(const Project& prj, ComponentMount mount, double W, double H, double D, const std::string& name) {
+    Assembly a = makeDefaultCabinet(prj, name);
+    a.root = Zone{};
+    a.root.id = newId();
+    a.fronts.clear();
+    a.freeform = true;
+    a.mount = mount;
+    auto set = [&](const char* n, double v, double mn, double mx) {
+        Parameter* p = a.params.find(n);
+        char b[32];
+        std::snprintf(b, sizeof b, "%g", v);
+        p->formula = b;
+        p->minValue = mn;
+        p->maxValue = mx;
+    };
+    set("W", W, 10, 6000);
+    set("H", H, 1, 3000);
+    set("D", D, 1, 1200);
+    a.design = {W, D, H};
+    return a;
 }
 
 Assembly makeDefaultCabinet(const Project& prj, const std::string& name) {

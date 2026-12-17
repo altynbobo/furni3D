@@ -1,4 +1,5 @@
 #include "PropertyPanel.h"
+#include "io/Templates.h"
 
 #include <QDialog>
 #include <QMenu>
@@ -489,7 +490,9 @@ QWidget* PropertyPanel::placementEditor(const Id& id, const Placement& pl, bool 
 
 void PropertyPanel::buildAssembly(const Assembly& a) {
     const Project& prj = ctl_->project();
-    lay_->addWidget(title(Q(a.name), "Шкаф · ID " + Q(a.id).left(8) + (a.locked ? " · заблокирован" : "")));
+    const QString kind = a.freeform ? QString("Компонент · ") + componentMountName(a.mount) : a.module != KitchenModule::None ? QString("Модуль кухни")
+                                                                                                                             : QString("Шкаф");
+    lay_->addWidget(title(Q(a.name), kind + " · ID " + Q(a.id).left(8) + (a.locked ? " · заблокирован" : "")));
 
     // Выбор
     auto* selSec = new Section("Выбор", true);
@@ -505,6 +508,7 @@ void PropertyPanel::buildAssembly(const Assembly& a) {
     });
     selL->addWidget(nameEdit);
     lay_->addWidget(selSec);
+    if (a.freeform) buildComponentSection(a);
 
     // Параметры: габариты числом и основной материал (формулы — в разделе ниже)
     auto* quick = new Section("Параметры", true);
@@ -554,7 +558,7 @@ void PropertyPanel::buildAssembly(const Assembly& a) {
         buildKitchenRow(a);
     } else {
         if (a.module != KitchenModule::None) buildKitchenModule(a);
-        if (a.module != KitchenModule::Dishwasher && a.module != KitchenModule::Filler) {
+        if (!a.freeform && a.module != KitchenModule::Dishwasher && a.module != KitchenModule::Filler) {   // у свободной модели нет ниш и метода
             buildZones(a);
             buildMethod(a);
         }
@@ -618,9 +622,10 @@ void PropertyPanel::buildAssembly(const Assembly& a) {
             const double W = as->params.get("W"), H = as->params.get("H"), D = as->params.get("D");
             auto* L = sp(std::max(100.0, W / 3), "Длина (u):");
             auto* Wd = sp(std::max(100.0, D - 20), "Ширина (v):");
-            auto* X = sp(16, "X (от левого края изделия):");
+            auto* X = sp(as->freeform ? 0 : 16, "X (от левого края изделия):");
             auto* Y = sp(0, "Y (от переда):");
-            auto* Z = sp(H / 2, "Z (от пола):");
+            auto* Z = sp(as->freeform ? 0 : H / 2, "Z (от пола):");
+            if (as->freeform) { L->setValue(W); Wd->setValue(D); }   // своя модель: панель во весь габарит — дальше двигайте и режьте
             L->setMinimum(1);
             Wd->setMinimum(1);
             auto* mat = new QComboBox;
@@ -902,12 +907,36 @@ void PropertyPanel::buildZones(const Assembly& a) {
             if (askInt("Ящики", "Сколько ящиков в нише:", 2, 1, 10, n)) ctl_->drawersCmd(aid, zid, n);
         });
         btn("⎯ Штанга", "Штанга для одежды в нише", [this, aid, zid] { ctl_->fillCmd(aid, zid, ZoneFill::Rod); });
+        btn("◫ Компонент…", "Своё наполнение ниши из библиотеки: полки, стойки, корзины — модель растянется по нише",
+            [this, aid, zid] { emit libraryPickRequested(int(ComponentMount::Niche), Q(aid), Q(zid)); });
         if (z->fill != ZoneFill::Empty)
             btn("○ Пусто", "Убрать наполнение ниши", [this, aid, zid] { ctl_->fillCmd(aid, zid, ZoneFill::Empty); });
     } else {
         btn("✕ Очистить нишу", "Убрать все стойки, полки и ящики внутри — ниша станет пустой", [this, aid, zid] { ctl_->clearZoneCmd(aid, zid); });
     }
     sl->addLayout(grid);
+    if (z->leaf() && z->fill == ZoneFill::Component) {
+        auto* cf = new QFormLayout;
+        auto* cc = componentCombo(ComponentMount::Niche, z->componentId, "— пусто —", locked);
+        connect(cc, &QComboBox::activated, this, [this, aid, zid, cc](int) {
+            const QString v = cc->currentData().toString();
+            if (v == "@lib") { emit libraryPickRequested(int(ComponentMount::Niche), Q(aid), Q(zid)); return; }
+            QTimer::singleShot(0, this, [=] { ctl_->setZoneComponent(aid, zid, v.toStdString()); });
+        });
+        cf->addRow("Компонент:", cc);
+        if (const ComponentDef* d = ctl_->project().component(z->componentId)) {
+            hwChoiceRows(d->body, z->hwChoice, cf, locked, [this, aid, zid](std::map<std::string, Id> ch) {
+                QTimer::singleShot(0, this, [=] { ctl_->setZoneHwChoice(aid, zid, ch); });
+            });
+            auto* eb = new QPushButton("✎ Редактировать компонент");
+            const Id did = d->id;
+            connect(eb, &QPushButton::clicked, this, [this, did] {
+                QTimer::singleShot(0, this, [this, did] { const Id ed = ctl_->editComponent(did); if (!ed.empty()) emit selectRequested(Q(ed)); });
+            });
+            cf->addRow(eb);
+        }
+        sl->addLayout(cf);
+    }
 
     // фасад ниши
     {
@@ -1069,6 +1098,20 @@ void PropertyPanel::buildFrontEditor(const Assembly& a, const Front& f, QFormLay
             apply([&](Front& n) { n.drawer.runnerId = id; });
         });
         ff->addRow("Направляющие:", rc);
+        {   // своя конструкция короба из библиотеки (направляющие — выше, выбираются здесь же, при вставке)
+            auto* bc = componentCombo(ComponentMount::DrawerBox, f.drawer.componentId, "Встроенная (по направляющим)", locked);
+            const QString fz = f.zones.empty() ? QString() : Q(f.zones.front());
+            connect(bc, &QComboBox::activated, this, [this, apply, bc, aid, fid = f.id](int) {
+                const QString v = bc->currentData().toString();
+                if (v == "@lib") { emit libraryPickRequested(int(ComponentMount::DrawerBox), Q(aid), Q(fid)); return; }
+                apply([&](Front& n) { n.drawer.componentId = v.toStdString(); n.drawer.hwChoice.clear(); });
+            });
+            ff->addRow("Конструкция короба:", bc);
+            if (const ComponentDef* d = prj.component(f.drawer.componentId))
+                hwChoiceRows(d->body, f.drawer.hwChoice, ff, locked, [apply](std::map<std::string, Id> ch) {
+                    apply([&](Front& n) { n.drawer.hwChoice = ch; });
+                });
+        }
         const Id rid = f.drawer.runnerId.empty() ? prj.hardwareSlot(a, "runner") : f.drawer.runnerId;
         const HardwareDef* rd = prj.hardwareDef(rid);
         const int rtype = rd ? int(rd->p("type")) : 0;
@@ -1113,7 +1156,19 @@ void PropertyPanel::buildFrontEditor(const Assembly& a, const Front& f, QFormLay
         num("От края до оси:", L.handleEdge, -0.1, 500, "по каталогу", [](Front& n, double v) { n.look.handleEdge = v; });
         num("Высота оси от низа:", L.handleHeight, -0.1, 2500, "авто", [](Front& n, double v) { n.look.handleHeight = v; });
     }
-    combo("Вид:", {"Гладкий", "Фрезерованный", "Рамка со стеклом", "Стекло"}, int(L.style), [](Front& n, int i) { n.look.style = FrontLook::Style(i); });
+    {   // свой фасад из библиотеки — вместо вида
+        auto* fc = componentCombo(ComponentMount::Front, L.componentId, "По виду (встроенный)", locked);
+        connect(fc, &QComboBox::activated, this, [this, apply, fc, aid, fid = f.id](int) {
+            const QString v = fc->currentData().toString();
+            if (v == "@lib") { emit libraryPickRequested(int(ComponentMount::Front), Q(aid), Q(fid)); return; }
+            apply([&](Front& n) { n.look.componentId = v.toStdString(); n.look.hwChoice.clear(); });
+        });
+        ff->addRow("Конструкция фасада:", fc);
+        if (const ComponentDef* d = prj.component(L.componentId))
+            hwChoiceRows(d->body, L.hwChoice, ff, locked, [apply](std::map<std::string, Id> ch) { apply([&](Front& n) { n.look.hwChoice = ch; }); });
+    }
+    if (L.componentId.empty())
+        combo("Вид:", {"Гладкий", "Фрезерованный", "Рамка со стеклом", "Стекло"}, int(L.style), [](Front& n, int i) { n.look.style = FrontLook::Style(i); });
     {
         auto* mc = new QComboBox;
         mc->addItem(L.style == FrontLook::Style::Glass ? "Стекло библиотеки" : "Как в изделии (фасады)", QString());
@@ -1499,6 +1554,27 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
         lay_->addWidget(badge);
     }
 
+    if (const ComponentDef* cd = p.componentId.empty() ? nullptr : prj.component(p.componentId)) {
+        auto* cb = new QWidget;
+        auto* cl = new QVBoxLayout(cb);
+        cl->setContentsMargins(0, 0, 0, 0);
+        auto* lbl = new QLabel("◫ Деталь компонента «" + Q(cd->body.name) + "» (" + componentMountName(cd->body.mount) +
+                               "). Форма и размеры — в модели компонента: правка меняет все его вставки.");
+        lbl->setWordWrap(true);
+        lbl->setStyleSheet("color: #3fb6e0");
+        cl->addWidget(lbl);
+        auto* eb = new QPushButton("✎ Редактировать компонент");
+        const Id did = cd->id;
+        connect(eb, &QPushButton::clicked, this, [this, did] {
+            QTimer::singleShot(0, this, [this, did] {
+                const Id ed = ctl_->editComponent(did);
+                if (!ed.empty()) emit selectRequested(Q(ed));
+            });
+        });
+        cl->addWidget(eb);
+        lay_->addWidget(cb);
+    }
+
     auto* box = new Section("Деталь", true);
     auto* f = new QFormLayout(box->body());
     const Material* m = prj.material(p.materialId);
@@ -1597,11 +1673,55 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
                 });
             });
         }
-        auto* fh = new QLabel("Размеры и положение — числом или формулой от W, H, D изделия и T (толщина детали): "
-                              "модуль из таких панелей пересчитывается при другой ширине.");
+        auto* fh = new QLabel(a && a->freeform
+                                  ? "Без формулы панель следует за габаритом: у края — держится за край, в середине — пропорционально; "
+                                    "стоявшие вплотную остаются вплотную. Формула (W, H, D, T, свои параметры, runner.*) — точнее."
+                                  : "Размеры и положение — числом или формулой от W, H, D изделия и T (толщина детали): "
+                                    "модуль из таких панелей пересчитывается при другой ширине.");
         fh->setWordWrap(true);
         fh->setStyleSheet("color: gray");
         f->addRow(fh);
+        // назначение, движение, кромка — для спецификации, правил кромки, проверок и анимации
+        const Id aid = a->id;
+        const CustomPart cur = *cp;
+        auto* role = new QComboBox;
+        role->addItem(QString("Авто: ") + roleName(p.role), -1);
+        for (PartRole r : {PartRole::Side, PartRole::Top, PartRole::Bottom, PartRole::Partition, PartRole::Shelf, PartRole::Divider, PartRole::Back,
+                           PartRole::Plinth, PartRole::Door, PartRole::DrawerFront, PartRole::DrawerSide, PartRole::DrawerBack, PartRole::DrawerBottom,
+                           PartRole::Glass, PartRole::Rail, PartRole::Filler})
+            role->addItem(roleName(r), int(r));
+        role->setCurrentIndex(cp->roleSet ? std::max(0, role->findData(int(cp->role))) : 0);
+        role->setEnabled(!locked);
+        role->setToolTip("Назначение детали: материал по умолчанию (дно ящика — ХДФ, фасад — МДФ), класс кромки, полкодержатели, проверки");
+        connect(role, &QComboBox::activated, this, [=](int) {
+            CustomPart c = cur;
+            const int v = role->currentData().toInt();
+            c.roleSet = v >= 0;
+            if (v >= 0) c.role = PartRole(v);
+            QTimer::singleShot(0, this, [=] { ctl_->setCustomPart(aid, c, "«" + c.name + "»: назначение"); });
+        });
+        f->addRow("Назначение:", role);
+        auto* mot = new QComboBox;
+        for (int i = 0; i < 6; ++i) mot->addItem(partMotionName(PartMotion(i)));
+        mot->setCurrentIndex(int(cp->motion));
+        mot->setEnabled(!locked);
+        mot->setToolTip("Как деталь двигается в анимации фасадов (O): дверь на петлях, откидная, выдвижная");
+        connect(mot, &QComboBox::activated, this, [=](int i) {
+            CustomPart c = cur;
+            c.motion = PartMotion(i);
+            QTimer::singleShot(0, this, [=] { ctl_->setCustomPart(aid, c, "«" + c.name + "»: движение"); });
+        });
+        f->addRow("Движение:", mot);
+        auto* ea = new QCheckBox("Кромка по правилам метода");
+        ea->setChecked(cp->edgesAuto);
+        ea->setEnabled(!locked);
+        ea->setToolTip("Передний торец, видимый, скрытый — по правилам кромления; снимите галочку, чтобы задать кромку по торцам вручную");
+        connect(ea, &QCheckBox::toggled, this, [=](bool on) {
+            CustomPart c = cur;
+            c.edgesAuto = on;
+            QTimer::singleShot(0, this, [=] { ctl_->setCustomPart(aid, c, "«" + c.name + "»: кромка " + (on ? "по правилам" : "вручную")); });
+        });
+        f->addRow(ea);
     }
     if (!cp) {
         const QString pid = Q(p.id);
@@ -1931,6 +2051,171 @@ void PropertyPanel::buildImported(const ImportedObject& o) {
     w->setLayout(f);
     lay_->addWidget(w);
     lay_->addWidget(placementEditor(o.id, o.placement, o.locked));
+}
+
+// ===================== Компоненты =====================
+QComboBox* PropertyPanel::componentCombo(ComponentMount mount, const Id& current, const QString& builtinText, bool locked) {
+    const Project& prj = ctl_->project();
+    auto* c = new QComboBox;
+    c->addItem(builtinText, QString());
+    for (const auto& d : prj.components)
+        if (d.body.mount == mount) c->addItem("◫ " + Q(d.body.name), Q(d.id));
+    c->addItem("Из библиотеки…", QString("@lib"));
+    c->setCurrentIndex(std::max(0, c->findData(Q(current))));
+    c->setEnabled(!locked);
+    c->setToolTip("Своя модель из библиотеки: растянется по месту; фурнитура — выбирается здесь же");
+    return c;
+}
+
+void PropertyPanel::hwChoiceRows(const Assembly& body, const std::map<std::string, Id>& choice, QFormLayout* f, bool locked,
+                                 std::function<void(std::map<std::string, Id>)> apply) {
+    const Project& prj = ctl_->project();
+    for (const auto& s : body.hwSlots) {
+        auto* c = new QComboBox;
+        c->addItem("По умолчанию в модели", QString());
+        for (const auto& h : prj.hardware)
+            if (h.category == s.category && (s.type < 0 || int(h.p("type")) == s.type)) c->addItem(Q(h.name), Q(h.id));
+        auto it = choice.find(s.key);
+        c->setCurrentIndex(it == choice.end() ? 0 : std::max(0, c->findData(Q(it->second))));
+        c->setEnabled(!locked);
+        c->setToolTip(QString("Слот «%1» (%2), количество: %3").arg(Q(s.key), hwCategoryName(s.category), Q(s.quantity)));
+        const std::string key = s.key;
+        const auto cur = choice;
+        connect(c, &QComboBox::activated, this, [c, key, cur, apply](int) {
+            auto ch = cur;
+            const std::string v = c->currentData().toString().toStdString();
+            if (v.empty()) ch.erase(key);
+            else ch[key] = v;
+            apply(ch);
+        });
+        f->addRow(Q(s.name) + ":", c);
+    }
+}
+
+// Свободная модель: место установки, основа растяжения, фурнитура по слотам, применение компонента
+void PropertyPanel::buildComponentSection(const Assembly& a) {
+    const Project& prj = ctl_->project();
+    const Id aid = a.id;
+    auto* sec = new Section("Компонент", true);
+    auto* f = new QFormLayout(sec->body());
+    f->setContentsMargins(4, 0, 4, 0);
+    f->addRow("Место установки:", new QLabel(componentMountName(a.mount)));
+    f->addRow("Основа растяжения:", new QLabel(QString("%1 × %2 × %3 мм (Ш × В × Г)").arg(a.design[0], 0, 'f', 0).arg(a.design[2], 0, 'f', 0)
+                                                    .arg(a.design[1], 0, 'f', 0)));
+    const bool other = std::fabs(a.params.get("W") - a.design[0]) > 0.01 || std::fabs(a.params.get("D") - a.design[1]) > 0.01 ||
+                       std::fabs(a.params.get("H") - a.design[2]) > 0.01;
+    if (other) {
+        auto* b = new QPushButton("Сделать текущий размер основой");
+        b->setToolTip("Панели запомнят положение как сейчас; растяжение дальше — от этого размера");
+        b->setEnabled(!a.locked);
+        connect(b, &QPushButton::clicked, this, [this, aid] { QTimer::singleShot(0, this, [=] { ctl_->setDesignToCurrent(aid); }); });
+        f->addRow(b);
+    }
+    auto* hint = new QLabel(a.mount == ComponentMount::DrawerBox
+                                ? "Габарит: W — между направляющими, D — длина направляющей, H — высота короба. В формулах: runner, runner.sideGap, "
+                                  "runner.bottomDeductW…, nicheW, frontH. Направляющие выбираются при вставке."
+                            : a.mount == ComponentMount::Front ? "Габарит: W × H — проём фасада, D — толщина модели. Петли и ручка размечаются сами: "
+                                                                 "отверстия попадут в ту деталь, где окажутся."
+                            : a.mount == ComponentMount::Niche ? "Габарит — ниша в свету (ширина × высота × глубина)."
+                                                               : "Добавляйте панели: Свойства → «+ Своя деталь», затем двигайте мышью, Tab — расстояние.");
+    hint->setWordWrap(true);
+    hint->setStyleSheet("color: gray");
+    f->addRow(hint);
+    // фурнитура по слотам: назначение и количество в модели, позиция — при вставке
+    for (size_t i = 0; i < a.hwSlots.size(); ++i) {
+        const HardwareSlot& s = a.hwSlots[i];
+        auto* row = new QWidget;
+        auto* hl = new QHBoxLayout(row);
+        hl->setContentsMargins(0, 0, 0, 0);
+        hl->addWidget(new QLabel(QString("%1 · %2 · %3 шт").arg(Q(s.name), hwCategoryName(s.category), Q(s.quantity))), 1);
+        auto* rm = new QPushButton("✕");
+        rm->setFixedWidth(28);
+        rm->setEnabled(!a.locked);
+        connect(rm, &QPushButton::clicked, this, [this, aid, i] {
+            const Assembly* cur = ctl_->project().assembly(aid);
+            if (!cur) return;
+            auto v = cur->hwSlots;
+            v.erase(v.begin() + long(i));
+            const auto ch = cur->hwChoice;
+            QTimer::singleShot(0, this, [=] { ctl_->setFreeformSlots(aid, v, ch); });
+        });
+        hl->addWidget(rm);
+        f->addRow("Фурнитура:", row);
+    }
+    hwChoiceRows(a, a.hwChoice, f, a.locked, [this, aid](std::map<std::string, Id> ch) {
+        const Assembly* cur = ctl_->project().assembly(aid);
+        if (!cur) return;
+        const auto v = cur->hwSlots;
+        QTimer::singleShot(0, this, [=] { ctl_->setFreeformSlots(aid, v, ch); });
+    });
+    auto* add = new QPushButton("+ Фурнитура по схеме…");
+    add->setToolTip("Назначение (категория каталога) и количество формулой; конкретную позицию выбирают при вставке");
+    add->setEnabled(!a.locked);
+    connect(add, &QPushButton::clicked, this, [this, aid] {
+        const Assembly* cur = ctl_->project().assembly(aid);
+        if (!cur) return;
+        QDialog dlg(this);
+        dlg.setWindowTitle("Фурнитура компонента");
+        auto* fl = new QFormLayout(&dlg);
+        auto* name = new QLineEdit;
+        name->setPlaceholderText("Полкодержатели");
+        auto* cat = new QComboBox;
+        for (HwCategory c : allHwCategories()) cat->addItem(hwCategoryName(c), int(c));
+        auto* qty = new QLineEdit("1");
+        qty->setToolTip("Число или формула: 4, 2*ceil(W/600), if(H > 1500, 3, 2)");
+        auto* host = new QComboBox;
+        host->addItem("— без привязки —", QString());
+        for (const auto& c : cur->customParts) host->addItem(Q(c.name), Q(c.id));
+        fl->addRow("Название:", name);
+        fl->addRow("Категория:", cat);
+        fl->addRow("Количество:", qty);
+        fl->addRow("Деталь:", host);
+        auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        fl->addRow(bb);
+        connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+        connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+        if (dlg.exec() != QDialog::Accepted) return;
+        HardwareSlot s;
+        s.category = HwCategory(cat->currentData().toInt());
+        s.name = name->text().trimmed().isEmpty() ? hwCategoryName(s.category) : name->text().trimmed().toStdString();
+        s.quantity = qty->text().trimmed().isEmpty() ? "1" : qty->text().trimmed().toStdString();
+        s.host = host->currentData().toString().toStdString();
+        // ключ — латиница категории и номер: в формулах «ключ.параметр»
+        std::string key = hwCategoryKey(s.category);
+        int n = 1;
+        auto taken = [&](const std::string& k) { for (const auto& x : cur->hwSlots) if (x.key == k) return true; return false; };
+        while (taken(key)) key = std::string(hwCategoryKey(s.category)) + std::to_string(++n);
+        s.key = key;
+        auto v = cur->hwSlots;
+        v.push_back(s);
+        const auto ch = cur->hwChoice;
+        QTimer::singleShot(0, this, [=] { ctl_->setFreeformSlots(aid, v, ch); });
+    });
+    f->addRow(add);
+    if (!a.editsComponent.empty()) {
+        const ComponentDef* d = prj.component(a.editsComponent);
+        int uses = 0;
+        for (const auto& x : prj.assemblies) uses += int(usedComponents(x).count(a.editsComponent));
+        auto* info = new QLabel(QString("Редактор компонента «%1». Вставок в проекте: %2 — «Применить» обновит их все.")
+                                    .arg(d ? Q(d->body.name) : QString("?")).arg(uses));
+        info->setWordWrap(true);
+        info->setStyleSheet("color: #e0a040; font-weight: bold");
+        f->addRow(info);
+        auto* ok = new QPushButton("✓ Применить компонент");
+        auto* cancel = new QPushButton("Отменить");
+        connect(ok, &QPushButton::clicked, this, [this, aid] { QTimer::singleShot(0, this, [=] { ctl_->applyComponentEdit(aid); }); });
+        connect(cancel, &QPushButton::clicked, this, [this, aid] { QTimer::singleShot(0, this, [=] { ctl_->cancelComponentEdit(aid); }); });
+        auto* row = new QWidget;
+        auto* hl = new QHBoxLayout(row);
+        hl->setContentsMargins(0, 0, 0, 0);
+        hl->addWidget(ok);
+        hl->addWidget(cancel);
+        f->addRow(row);
+    }
+    auto* save = new QPushButton("Сохранить в библиотеку…");
+    connect(save, &QPushButton::clicked, this, [this, aid] { emit saveToLibraryRequested(Q(aid)); });
+    f->addRow(save);
+    lay_->addWidget(sec);
 }
 
 }  // namespace f3d

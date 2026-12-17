@@ -1,5 +1,6 @@
 #include "SceneController.h"
 #include "io/ModuleLibrary.h"
+#include "io/Templates.h"
 #include "furniture/Layout.h"
 #include "furniture/Kitchen.h"
 
@@ -422,6 +423,182 @@ Id SceneController::addEmptyModule(int line, double width, const std::string& na
     prj_.assemblies.push_back(std::move(m));
     commit("Добавлен пустой модуль «" + nm + "»", true);
     return id;
+}
+
+// ===================== Компоненты =====================
+void SceneController::rebaseFreeform(Assembly& a) {
+    if (!a.freeform) return;
+    const double W = a.params.get("W"), H = a.params.get("H"), D = a.params.get("D");
+    if (std::fabs(W - a.design[0]) < 0.01 && std::fabs(D - a.design[1]) < 0.01 && std::fabs(H - a.design[2]) < 0.01) return;
+    const GeneratedAssembly* g = generatedFor(a.id);
+    if (!g) return;
+    for (auto& c : a.customParts)
+        for (const auto& p : g->parts) {
+            if (p.id != c.id) continue;
+            double* dst[5] = {&c.length, &c.width, &c.x0, &c.y0, &c.z0};
+            const double v[5] = {p.length, p.width, p.x0, p.y0, p.z0};
+            for (int i = 0; i < 5; ++i) if (c.formula[size_t(i)].empty()) *dst[i] = v[i];
+            if (auto it = a.overrides.find(p.roleKey); it != a.overrides.end())   // ручные отверстия — как сейчас стоят
+                for (auto& o : it->second.opsAdded)
+                    for (const auto& q : p.ops) if (q.id == o.id) o = q;
+        }
+    a.design = {W, D, H};
+}
+
+Id SceneController::newComponent(ComponentMount mount, double W, double H, double D, const std::string& name, int line, const Id& rowId,
+                                 const Id& after) {
+    Assembly b = makeComponentBody(prj_, mount, W, H, D, name.empty() ? std::string("Свой компонент") : name);
+    if (mount == ComponentMount::Row) {
+        b.module = line == 1 ? KitchenModule::Wall : line == 2 ? KitchenModule::Tall : KitchenModule::Base;
+        if (Assembly* row = prj_.assembly(rowId); row && row->type == AssemblyType::KitchenRow) {
+            if (lockedMsg(this, row->locked, row->name)) return {};
+            auto& v = kitchenLine(b.module) == KitchenLine::Wall ? row->row.wall : row->row.base;
+            int at = -1;
+            if (auto it = std::find(v.begin(), v.end(), after); !after.empty() && it != v.end()) at = int(it - v.begin()) + 1;
+            addToRow(*row, b, at);
+        } else {
+            b.placement.x = freeX(prj_);
+        }
+    } else {
+        b.placement.x = freeX(prj_);
+    }
+    if (mount == ComponentMount::Niche || mount == ComponentMount::DrawerBox || mount == ComponentMount::Front) {
+        ComponentDef d;
+        d.id = newId();
+        d.body = b;
+        d.group = mountGroup(mount, KitchenModule::None).toStdString();
+        prj_.components.push_back(d);
+        b.editsComponent = d.id;
+        b.name = "✎ " + b.name;
+    }
+    const Id id = b.id;
+    const std::string nm = b.name;
+    prj_.assemblies.push_back(std::move(b));
+    commit("Новый компонент «" + nm + "» (" + componentMountName(mount) + ")", true);
+    return id;
+}
+
+Id SceneController::editComponent(const Id& defId) {
+    const ComponentDef* d = prj_.component(defId);
+    if (!d) return {};
+    for (const auto& a : prj_.assemblies) if (a.editsComponent == defId) return a.id;   // уже открыт
+    Assembly b = d->body;
+    b.id = newId();
+    b.freeform = true;
+    b.editsComponent = defId;
+    b.name = "✎ " + d->body.name;
+    b.kitchenRow.clear();
+    b.placement = Placement{};
+    b.placement.x = freeX(prj_);
+    auto set = [&](const char* n, double v) {
+        if (Parameter* p = b.params.find(n); p && v > 0) { char s[32]; std::snprintf(s, sizeof s, "%g", v); p->formula = s; }
+    };
+    set("W", d->body.design[0]); set("D", d->body.design[1]); set("H", d->body.design[2]);
+    const Id id = b.id;
+    prj_.assemblies.push_back(std::move(b));
+    commit("Редактирование компонента «" + d->body.name + "»", true);
+    return id;
+}
+
+bool SceneController::applyComponentEdit(const Id& editorAsmId) {
+    Assembly* a = prj_.assembly(editorAsmId);
+    if (!a || a->editsComponent.empty()) return false;
+    ComponentDef* d = prj_.component(a->editsComponent);
+    if (!d) return false;
+    rebaseFreeform(*a);   // редактор мог быть другого размера — основа = как видно сейчас
+    Assembly body = *a;
+    body.id = d->body.id.empty() ? newId() : d->body.id;
+    body.editsComponent.clear();
+    body.placement = Placement{};
+    body.visible = true;
+    body.locked = false;
+    body.hiddenParts.clear();
+    if (body.name.rfind("✎ ", 0) == 0) body.name = body.name.substr(std::string("✎ ").size());
+    body.design = {body.params.get("W"), body.params.get("D"), body.params.get("H")};
+    d->body = body;
+    const std::string nm = body.name;
+    prj_.assemblies.erase(std::remove_if(prj_.assemblies.begin(), prj_.assemblies.end(), [&](const Assembly& x) { return x.id == editorAsmId; }),
+                          prj_.assemblies.end());
+    int uses = 0;
+    for (const auto& x : prj_.assemblies) uses += int(usedComponents(x).count(d->id));
+    commit("Компонент «" + nm + "» применён" + (uses ? " (изделий с ним: " + std::to_string(uses) + ")" : std::string()), true);
+    return true;
+}
+
+bool SceneController::cancelComponentEdit(const Id& editorAsmId) {
+    Assembly* a = prj_.assembly(editorAsmId);
+    if (!a || a->editsComponent.empty()) return false;
+    const Id def = a->editsComponent;
+    const std::string nm = a->name;
+    prj_.assemblies.erase(std::remove_if(prj_.assemblies.begin(), prj_.assemblies.end(), [&](const Assembly& x) { return x.id == editorAsmId; }),
+                          prj_.assemblies.end());
+    // новый компонент без панелей и без вставок — убираем и определение
+    if (const ComponentDef* d = prj_.component(def); d && d->body.customParts.empty()) {
+        bool used = false;
+        for (const auto& x : prj_.assemblies) used |= usedComponents(x).count(def) > 0;
+        if (!used) prj_.components.erase(std::remove_if(prj_.components.begin(), prj_.components.end(), [&](const ComponentDef& c) { return c.id == def; }),
+                                         prj_.components.end());
+    }
+    commit("Редактирование «" + nm + "» отменено", true);
+    return true;
+}
+
+Id SceneController::importLibraryComponent(const AssemblyTemplate& t, const std::string& path) {
+    const size_t before = prj_.components.size();
+    std::vector<std::string> notes;
+    const Id id = importComponent(prj_, t, path, &notes);
+    if (id.empty()) return {};
+    if (prj_.components.size() != before) commit("Компонент «" + prj_.component(id)->body.name + "» взят из библиотеки", true);
+    return id;
+}
+
+bool SceneController::setZoneComponent(const Id& asmId, const Id& zoneId, const Id& defId) {
+    const ComponentDef* d = defId.empty() ? nullptr : prj_.component(defId);
+    return editAssembly(asmId, [&](Assembly& a) {
+        Zone* z = a.root.find(zoneId);
+        if (!z || !z->leaf()) return false;
+        z->fill = d ? ZoneFill::Component : ZoneFill::Empty;
+        z->componentId = d ? defId : Id{};
+        z->hwChoice.clear();
+        return true;
+    }, d ? "в нише компонент «" + d->body.name + "»" : std::string("ниша пустая"));
+}
+
+bool SceneController::setZoneHwChoice(const Id& asmId, const Id& zoneId, const std::map<std::string, Id>& choice) {
+    return editAssembly(asmId, [&](Assembly& a) {
+        Zone* z = a.root.find(zoneId);
+        if (!z) return false;
+        z->hwChoice = choice;
+        return true;
+    }, "фурнитура компонента в нише");
+}
+
+bool SceneController::setFreeformSlots(const Id& asmId, const std::vector<HardwareSlot>& hwSlots, const std::map<std::string, Id>& choice) {
+    return editAssembly(asmId, [&](Assembly& a) {
+        if (!a.freeform) return false;
+        a.hwSlots = hwSlots;
+        a.hwChoice = choice;
+        return true;
+    }, "фурнитура компонента");
+}
+
+bool SceneController::setDesignToCurrent(const Id& asmId) {
+    Assembly* a = prj_.assembly(asmId);
+    if (!a || !a->freeform || lockedMsg(this, a->locked, a->name)) return false;
+    rebaseFreeform(*a);
+    a->design = {a->params.get("W"), a->params.get("D"), a->params.get("H")};
+    commit("«" + a->name + "»: текущий размер — основа растяжения", true);
+    return true;
+}
+
+void SceneController::setComponentSource(const Id& defId, const std::string& libFile, const std::string& group) {
+    if (ComponentDef* d = prj_.component(defId)) { d->libFile = libFile; d->group = group; }
+}
+
+int SceneController::updateComponentsFromLibrary(std::vector<std::string>* notes) {
+    const int n = f3d::updateComponentsFromLibrary(prj_, notes);
+    if (n > 0) commit("Компоненты обновлены из библиотеки: " + std::to_string(n), true);
+    return n;
 }
 
 bool SceneController::moveKitchenModule(const Id& moduleId, int delta) {
@@ -850,6 +1027,7 @@ bool SceneController::movePart(const Id& partId, double dx, double dy, double dz
     char buf[128];
     std::snprintf(buf, sizeof buf, " сдвинута на %.0f; %.0f; %.0f мм", dx, dy, dz);
     if (p->custom) {
+        rebaseFreeform(*a);
         if (a->mateOf(p->roleKey)) {
             for (auto& m : a->mates)
                 if (m.part == p->roleKey) { m.off[0] += dx; m.off[1] += dy; m.off[2] += dz; break; }
@@ -1002,6 +1180,7 @@ bool SceneController::setPartGeometry(const Id& partId, double length, double wi
     if (q.custom) {
         Assembly* a = prj_.assembly(q.assemblyId);
         if (!a || lockedMsg(this, a->locked, a->name)) return false;
+        rebaseFreeform(*a);
         // поле, изменённое числом, теряет формулу; остальные формулы остаются
         const double nv[5] = {std::max(1.0, length), std::max(1.0, width), x0, y0, z0};
         const double ov[5] = {q.length, q.width, q.x0, q.y0, q.z0};
@@ -1129,6 +1308,8 @@ Id SceneController::addCustomPart(const Id& asmId, const CustomPart& c0) {
     if (!a || lockedMsg(this, a->locked, a->name)) return {};
     CustomPart c = c0;
     if (c.id.empty()) c.id = newId();
+    rebaseFreeform(*a);
+    if (a->freeform) c.edgesAuto = true;   // в своей модели кромка по умолчанию — по правилам (передний, видимый, скрытый)
     a->customParts.push_back(c);
     commit("«" + a->name + "»: добавлена деталь «" + c.name + "»", true);
     return c.id;

@@ -7,6 +7,7 @@
 #include <QJsonDocument>
 #include <QSaveFile>
 #include <algorithm>
+#include <iterator>
 #include <set>
 
 namespace f3d {
@@ -160,6 +161,19 @@ QString checksum(QJsonObject root) {
 }  // namespace
 
 
+// ---- компоненты: роли деталей, выбор фурнитуры ----
+static const char* const kRoleKeys[] = {"side", "top", "bottom", "partition", "shelf", "divider", "back", "plinth", "door",
+                                        "drawerFront", "drawerSide", "drawerBack", "drawerBottom", "glass", "rail", "countertop",
+                                        "wallPanel", "filler", "appliance"};
+static PartRole roleFromKey(const QString& k) {
+    for (int i = 0; i < int(std::size(kRoleKeys)); ++i) if (k == kRoleKeys[i]) return PartRole(i);
+    return PartRole::Divider;
+}
+static const char* const kMotionKeys[] = {"none", "slide", "hingeLeft", "hingeRight", "flapUp", "flapDown"};
+static void putChoice(QJsonObject& o, const std::map<std::string, Id>& m) {
+    if (!m.empty()) o["hwChoice"] = mapToJson(m);
+}
+
 // ---- операции (ручные отверстия) ----
 QJsonObject opToJson(const Operation& o) {
     static const char* faces[] = {"A", "B", "UMin", "UMax", "VMin", "VMax"};
@@ -187,9 +201,11 @@ Operation opFromJson(const QJsonObject& j) {
 
 QJsonObject zoneToJson(const Zone& z) {
     QJsonObject o{{"id", qs(z.id)}};
-    static const char* fills[] = {"empty", "drawer", "rod"};
+    static const char* fills[] = {"empty", "drawer", "rod", "component"};
     if (z.leaf()) {
         if (z.fill != ZoneFill::Empty) o["fill"] = fills[int(z.fill)];
+        if (z.fill == ZoneFill::Component) o["component"] = qs(z.componentId);
+        putChoice(o, z.hwChoice);
         return o;
     }
     o["split"] = z.split == SplitAxis::X ? "x" : "z";
@@ -207,7 +223,9 @@ bool zoneFromJson(const QJsonObject& o, Zone& z, int depth) {
     z.id = ss(o["id"]);
     if (z.id.empty()) return false;
     const QString f = o["fill"].toString();
-    z.fill = f == "drawer" ? ZoneFill::Drawer : f == "rod" ? ZoneFill::Rod : ZoneFill::Empty;
+    z.fill = f == "drawer" ? ZoneFill::Drawer : f == "rod" ? ZoneFill::Rod : f == "component" ? ZoneFill::Component : ZoneFill::Empty;
+    z.componentId = ss(o["component"]);
+    z.hwChoice = mapFromJson(o["hwChoice"].toObject());
     const QString sp = o["split"].toString();
     if (sp.isEmpty()) return true;
     z.split = sp == "x" ? SplitAxis::X : SplitAxis::Z;
@@ -306,10 +324,16 @@ QJsonObject assemblyToJson(const Assembly& a) {
                            {"handle", qs(L.handleId)}, {"orient", ors[int(L.orient)]}, {"handleEdge", L.handleEdge},
                            {"handleHeight", L.handleHeight}, {"style", sts[int(L.style)]}, {"material", qs(L.materialId)},
                            {"frame", L.frame}, {"glass", qs(L.glassId)}, {"lift", qs(L.liftId)}};
+            if (!L.componentId.empty()) lo["component"] = qs(L.componentId);
+            putChoice(lo, L.hwChoice);
             QJsonObject fo{{"id", qs(f.id)}, {"kind", kinds[int(f.kind)]}, {"hinge", hinges[int(f.hinge)]}, {"zones", zs}, {"look", lo}};
-            if (f.kind == FrontKind::Drawer)
-                fo["drawer"] = QJsonObject{{"runner", qs(f.drawer.runnerId)}, {"length", f.drawer.length},
-                                           {"boxHeight", f.drawer.boxHeight}, {"load", f.drawer.load}};
+            if (f.kind == FrontKind::Drawer) {
+                QJsonObject d{{"runner", qs(f.drawer.runnerId)}, {"length", f.drawer.length},
+                              {"boxHeight", f.drawer.boxHeight}, {"load", f.drawer.load}};
+                if (!f.drawer.componentId.empty()) d["component"] = qs(f.drawer.componentId);
+                putChoice(d, f.drawer.hwChoice);
+                fo["drawer"] = d;
+            }
             fr.append(fo);
         }
         ao["fronts"] = fr;
@@ -365,6 +389,9 @@ QJsonObject assemblyToJson(const Assembly& a) {
                 for (const auto& s : c.formula) f.append(qs(s));
                 x["formulas"] = f;   // длина, ширина, X, Y, Z
             }
+            if (c.roleSet) x["role"] = kRoleKeys[int(c.role)];
+            if (c.edgesAuto) x["edgesAuto"] = true;
+            if (c.motion != PartMotion::None) x["motion"] = kMotionKeys[int(c.motion)];
             cp.append(x);
         }
         ao["customParts"] = cp;
@@ -377,6 +404,16 @@ QJsonObject assemblyToJson(const Assembly& a) {
                                   {"partPoint", arr(m.pf)}, {"targetPoint", arr(m.tf)}, {"offset", arr(m.off)}});
         ao["mates"] = ms;
     }
+    if (a.freeform) {
+        QJsonArray hs;
+        for (const auto& h : a.hwSlots)
+            hs.append(QJsonObject{{"key", qs(h.key)}, {"name", qs(h.name)}, {"category", hwCategoryKey(h.category)}, {"type", h.type},
+                                  {"quantity", qs(h.quantity)}, {"default", qs(h.defaultId)}, {"host", qs(h.host)}});
+        ao["freeform"] = QJsonObject{{"mount", componentMountKey(a.mount)}, {"design", QJsonArray{a.design[0], a.design[1], a.design[2]}},
+                                     {"hardware", hs}};
+        putChoice(ao, a.hwChoice);
+    }
+    if (!a.editsComponent.empty()) ao["editsComponent"] = qs(a.editsComponent);
     return ao;
 }
 
@@ -427,6 +464,8 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
             f.drawer.length = d["length"].toDouble(-1);
             f.drawer.boxHeight = d["boxHeight"].toDouble(-1);
             f.drawer.load = d["load"].toDouble(-1);
+            f.drawer.componentId = ss(d["component"]);
+            f.drawer.hwChoice = mapFromJson(d["hwChoice"].toObject());
         }
         if (x.contains("look")) {
             const QJsonObject lo = x["look"].toObject();
@@ -445,6 +484,8 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
             L.handleEdge = lo["handleEdge"].toDouble(-1); L.handleHeight = lo["handleHeight"].toDouble(-1);
             L.frame = lo["frame"].toDouble(70);
             L.handleId = ss(lo["handle"]); L.materialId = ss(lo["material"]); L.glassId = ss(lo["glass"]); L.liftId = ss(lo["lift"]);
+            L.componentId = ss(lo["component"]);
+            L.hwChoice = mapFromJson(lo["hwChoice"].toObject());
         }
         if (f.id.empty() || f.zones.empty()) { diag.add(Severity::Warning, "file.front", "Повреждённый фасад пропущен", a.id); continue; }
         a.fronts.push_back(f);
@@ -493,6 +534,9 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
         c.edges = edgesFrom(x["edges"].toArray());
         const QJsonArray fs = x["formulas"].toArray();
         for (int i = 0; i < 5 && i < fs.size(); ++i) c.formula[size_t(i)] = ss(fs[i]);
+        if (x.contains("role")) { c.roleSet = true; c.role = roleFromKey(x["role"].toString()); }
+        c.edgesAuto = x["edgesAuto"].toBool(false);
+        for (int i = 0; i < 6; ++i) if (x["motion"].toString() == kMotionKeys[i]) c.motion = PartMotion(i);
         a.customParts.push_back(c);
     }
     for (const auto& mv : o["mates"].toArray()) {
@@ -515,6 +559,23 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
         rd("offset", m.off, false);
         a.mates.push_back(m);
     }
+    if (o.contains("freeform")) {
+        const QJsonObject ff = o["freeform"].toObject();
+        a.freeform = true;
+        a.mount = componentMountFromKey(ss(ff["mount"]));
+        const QJsonArray d = ff["design"].toArray();
+        for (int i = 0; i < 3 && i < d.size(); ++i) a.design[size_t(i)] = std::max(0.0, d[i].toDouble());
+        for (const auto& hv : ff["hardware"].toArray()) {
+            const QJsonObject x = hv.toObject();
+            HardwareSlot h;
+            h.key = ss(x["key"]); h.name = ss(x["name"]); h.category = hwCategoryFromKey(ss(x["category"]));
+            h.type = x["type"].toInt(-1); h.quantity = ss(x["quantity"]); h.defaultId = ss(x["default"]); h.host = ss(x["host"]);
+            if (h.quantity.empty()) h.quantity = "1";
+            if (!h.key.empty()) a.hwSlots.push_back(h);
+        }
+        a.hwChoice = mapFromJson(o["hwChoice"].toObject());
+    }
+    a.editsComponent = ss(o["editsComponent"]);
     return a;
 }
 
@@ -620,6 +681,13 @@ QJsonObject projectToJson(const Project& p) {
         QJsonArray dm;
         for (const auto& d : p.dims) dm.append(QJsonObject{{"id", qs(d.id)}, {"a", anc(d.a)}, {"b", anc(d.b)}, {"axis", d.axis}});
         root["dims"] = dm;
+    }
+    if (!p.components.empty()) {
+        QJsonArray cs;
+        for (const auto& c : p.components)
+            cs.append(QJsonObject{{"id", qs(c.id)}, {"libFile", qs(c.libFile)}, {"group", qs(c.group)},
+                                  {"description", qs(c.description)}, {"body", assemblyToJson(c.body)}});
+        root["components"] = cs;
     }
     if (!p.drawings.empty()) {
         QJsonArray dr;
@@ -841,6 +909,16 @@ bool projectFromJson(QJsonObject root, Project& out, Diagnostics& diag) {
         p.dims.push_back(d);
     }
     for (const auto& v : root["drawings"].toArray()) p.drawings.push_back(sheetFromJson(v.toObject()));
+    p.components.clear();
+    for (const auto& v : root["components"].toArray()) {
+        const QJsonObject o = v.toObject();
+        ComponentDef c;
+        c.id = ss(o["id"]); c.libFile = ss(o["libFile"]); c.group = ss(o["group"]); c.description = ss(o["description"]);
+        c.body = assemblyFromJson(o["body"].toObject(), diag);
+        c.body.freeform = true;
+        if (c.id.empty()) { diag.add(Severity::Warning, "file.component", "Повреждённый компонент пропущен", ""); continue; }
+        p.components.push_back(c);
+    }
     p.drawingStyle = drawingStyleFromJson(root["drawingStyle"].toObject());
     const QJsonObject r = root["render"].toObject();
     p.render.quality = r["quality"].toInt(1); p.render.exposure = r["exposure"].toDouble(0);

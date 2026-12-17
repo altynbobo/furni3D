@@ -1,8 +1,9 @@
 #pragma once
-// Библиотека модулей (как в Базисе): модуль, собранный из корпуса, ниш и своих панелей с формулами,
-// сохраняется в общую папку «Документы/Furni3D/Модули» файлом *.f3dmod и вставляется в ряд кухни
-// или в помещение. Стандартные модули — такие же файлы группы «Стандартные»: их можно менять и удалять.
-// Формат — шаблон изделия (Templates.h) с разделом "module": группа, описание, превью.
+// Библиотека компонентов (как библиотека Базиса): любая модель — изделие, модуль кухни, короб ящика, наполнение ниши,
+// фасад — хранится в общей папке «Документы/Furni3D/Библиотека» файлом *.f3dmod (подпапки — группы) и вставляется
+// по месту установки: в помещение, в ряд кухни, в нишу, в ящик (короб), на фасад. Стандартные модули и примеры —
+// такие же файлы: их можно менять и удалять. Формат — шаблон изделия (Templates.h) с разделом "module":
+// группа, место установки, описание, превью. Старая папка «Модули» переносится сюда при первом запуске.
 #include <QByteArray>
 #include <QString>
 
@@ -21,6 +22,7 @@ struct ModuleInfo {
     QString path;
     std::string name, group, description;
     KitchenModule kind = KitchenModule::None;   // тип (линия: нижний, навесной, пенал); None — обычное изделие
+    ComponentMount mount = ComponentMount::Room;   // куда встаёт
     double W = 0, H = 0, D = 0;                 // размеры при сохранении
     double wMin = 0, wMax = 0;                  // допустимая ширина
     int panels = 0;                             // своих панелей
@@ -30,6 +32,8 @@ struct ModuleInfo {
 
 QString defaultModulesDir();
 QString moduleLineGroup(KitchenModule k);       // «Нижние», «Навесные», «Пеналы», «Изделия»
+QString mountGroup(ComponentMount m, KitchenModule k);   // группа по умолчанию: «Ящики», «Фасады», «Наполнение ниш», линия модуля
+ComponentMount mountOf(const Assembly& a);       // свободная модель — своё место; модуль кухни — ряд; иначе — помещение
 
 QByteArray moduleToJson(const Project& prj, const Assembly& a, const std::string& name, const std::string& group,
                         const std::string& description, const QByteArray& previewPng, bool standard = false);
@@ -43,6 +47,15 @@ QString moduleFileName(const QString& dir, const std::string& group, const std::
 Id insertModule(Project& prj, const AssemblyTemplate& t, double width, const Id& rowId, const Id& after, double x, double y,
                 std::vector<std::string>* notes = nullptr);
 
+// Компонент для ниши, ящика или фасада: определение добавляется в проект (материалы — как у шаблона).
+// Тот же файл библиотеки, уже взятый в проект, не дублируется. Возвращает id определения.
+Id importComponent(Project& prj, const AssemblyTemplate& t, const std::string& libFile, std::vector<std::string>* notes = nullptr);
+// Обновить определения проекта из файлов библиотеки (исправили в библиотеке — обновились все вставки)
+int updateComponentsFromLibrary(Project& prj, std::vector<std::string>* notes = nullptr);
+
+// Примеры компонентов для библиотеки (группа, тело): ящики, наполнение ниш, рамочный фасад, стеллаж
+std::vector<std::pair<std::string, Assembly>> exampleComponents(const Project& prj);
+
 // Пустой модуль: корпус без наполнения и фасадов — дальше ниши и свои панели. line: 0 — нижний, 1 — навесной, 2 — пенал
 Assembly makeEmptyModule(const Project& prj, int line, double width, const std::string& name = {});
 
@@ -52,5 +65,7 @@ void applyStandardSize(const Project& prj, Assembly& a);
 // Записать стандартные модули в папку, если их там ещё нет (один раз). preview — картинка модуля (может быть пустым).
 int seedStandardModules(const QString& dir, const Project& prj,
                         const std::function<QByteArray(const Project&, const Assembly&)>& preview);
+int seedExampleComponents(const QString& dir, const Project& prj,
+                          const std::function<QByteArray(const Project&, const Assembly&)>& preview);
 
 }  // namespace f3d

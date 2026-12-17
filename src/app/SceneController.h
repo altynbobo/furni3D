@@ -72,6 +72,22 @@ public:
     // библиотека модулей: вставить в ряд (после after) или, без ряда, в помещение рядом с остальными
     Id insertLibraryModule(const AssemblyTemplate& t, double width, const Id& rowId, const Id& after, std::vector<std::string>* notes);
     Id addEmptyModule(int line, double width, const std::string& name, double ownH, double ownD, const Id& rowId, const Id& after);
+    // ---- компоненты (свои модели из панелей) ----
+    // Новый компонент: «в помещение»/«в ряд» — свободное изделие; «в нишу»/«короб ящика»/«фасад» — определение проекта
+    // и изделие-редактор рядом со всем (правка панелей как обычно, затем «Применить компонент»). Возвращает id изделия.
+    Id newComponent(ComponentMount mount, double W, double H, double D, const std::string& name, int line, const Id& rowId, const Id& after);
+    Id editComponent(const Id& defId);                       // открыть определение в изделии-редакторе (в проектном габарите)
+    bool applyComponentEdit(const Id& editorAsmId);          // записать в определение — обновятся все вставки; редактор убрать
+    bool cancelComponentEdit(const Id& editorAsmId);
+    Id importLibraryComponent(const AssemblyTemplate& t, const std::string& path);   // определение из файла библиотеки (без дублей)
+    bool setZoneComponent(const Id& asmId, const Id& zoneId, const Id& defId);       // пусто — ниша пустая
+    bool setZoneHwChoice(const Id& asmId, const Id& zoneId, const std::map<std::string, Id>& choice);
+    bool setFreeformSlots(const Id& asmId, const std::vector<HardwareSlot>& hwSlots, const std::map<std::string, Id>& choice);
+    bool setDesignToCurrent(const Id& asmId);                // текущий размер свободной модели — проектный (основа растяжения)
+    int updateComponentsFromLibrary(std::vector<std::string>* notes);
+    void setComponentSource(const Id& defId, const std::string& libFile, const std::string& group);   // без истории: откуда взят
+    // свободная модель другого размера: перед правкой своих панелей их текущая геометрия становится основой
+    void rebaseFreeform(Assembly& a);
     bool setKitchenRow(const Id& rowId, const KitchenRowData& d, const std::string& label);
     void setKitchenStandards(const std::vector<KitchenStandard>& lib);
     void addImported(const ImportedObject& o);

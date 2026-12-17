@@ -6,6 +6,7 @@
 #include <QDateTime>
 #include <QString>
 
+#include <set>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,8 @@ bool templateFromJson(const QByteArray& bytes, AssemblyTemplate& out, Diagnostic
 // Вставить шаблон в проект: новые ID изделия и своих деталей; материалы и кромки — по ID,
 // иначе по названию, иначе добавляются в проект. Положение — (x, y). notes — что сделано.
 Id insertTemplate(Project& prj, const AssemblyTemplate& t, double x, double y, std::vector<std::string>* notes = nullptr);
+// Компоненты проекта, на которые ссылается изделие (ниши, короба ящиков, свои фасады)
+std::set<Id> usedComponents(const Assembly& a);
 
 QString defaultTemplatesDir();  // «Документы/Furni3D/Шаблоны»
 

@@ -13,6 +13,7 @@ std::vector<SpecRow> buildSpecification(const Project& prj, const std::vector<Ge
     SpecTotals t;
     for (const auto& g : gen) {
         const Assembly* a = prj.assembly(g.assemblyId);
+        if (a && !a->editsComponent.empty()) continue;   // редактор компонента — не изделие
         for (const auto& p : g.parts) {
             if (p.role == PartRole::Appliance) continue;   // техника — в ведомости фурнитуры, не в деталях
             SpecRow r;
@@ -73,6 +74,7 @@ std::vector<EdgeUsage> edgeConsumption(const Project& prj, const std::vector<Gen
     std::map<Id, EdgeUsage> m;
     for (const auto& g : gen)
         for (const auto& p : g.parts) {
+            if (const Assembly* a = prj.assembly(g.assemblyId); a && !a->editsComponent.empty()) break;
             if (p.role == PartRole::Appliance) continue;
             for (int i = 0; i < 4; ++i) {
                 const EdgeBand* e = prj.edge(p.edges[size_t(i)]);
@@ -133,13 +135,13 @@ QString hardwareCsv(const Project& prj, const std::vector<GeneratedAssembly>& ge
     std::map<std::pair<std::string, std::string>, Row> agg;
     for (const auto& g : gen)
         for (const auto& h : g.hardware) {
+            if (const Assembly* a = prj.assembly(g.assemblyId); a && !a->editsComponent.empty()) break;
             Row& r = agg[{h.article, h.name}];
             r.article = h.article;
             r.name = h.name;
             r.qty += h.quantity;
             r.price = h.price;
         }
-    (void)prj;
     QString s = QString::fromUtf8("\xEF\xBB\xBF");
     s += "Артикул;Наименование;Количество;Цена;Сумма\n";
     double total = 0;

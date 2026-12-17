@@ -4,10 +4,12 @@
 #pragma once
 #include <algorithm>
 #include <QWidget>
+#include <functional>
 
 #include "SceneController.h"
 
 class QFormLayout;
+class QComboBox;
 class QVBoxLayout;
 class QScrollArea;
 
@@ -31,6 +33,9 @@ signals:
     void toggleOperationsRequested();
     void drawingRequested(const QString& partId);
     void zoneSelected(const QString& asmId, const QString& zoneId);
+    // выбрать компонент из библиотеки для места: в нишу (target — ниша), короб ящика / фасад (target — фасад или ниша ящика)
+    void libraryPickRequested(int mount, const QString& asmId, const QString& targetId);
+    void saveToLibraryRequested(const QString& asmId);
 
 private:
     void clear();
@@ -42,6 +47,12 @@ private:
     void buildMethod(const Assembly& a);
     void buildKitchenRow(const Assembly& a);
     void buildKitchenModule(const Assembly& a);
+    void buildComponentSection(const Assembly& a);
+    // фурнитура компонента «по схеме»: позиция каталога для каждого слота (выбор при вставке)
+    void hwChoiceRows(const Assembly& body, const std::map<std::string, Id>& choice, QFormLayout* f, bool locked,
+                      std::function<void(std::map<std::string, Id>)> apply);
+    // выбор своей конструкции (короб ящика, фасад, наполнение ниши) из компонентов проекта
+    QComboBox* componentCombo(ComponentMount mount, const Id& current, const QString& builtinText, bool locked);
     void buildFrontEditor(const Assembly& a, const Front& f, ::QFormLayout* ff);
     QWidget* placementEditor(const Id& id, const Placement& pl, bool locked);
 

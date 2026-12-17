@@ -196,7 +196,19 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             QString asmId = selected_;
             if (const Part* part = ctl_->findPart(id)) asmId = Q(part->assemblyId);
             if (ctl_->project().assembly(asmId.toStdString())) {
-                m.addAction("Сохранить в библиотеку модулей…", this, [this, asmId] { saveToModuleLibrary(asmId); });
+                m.addAction("Сохранить в библиотеку…", this, [this, asmId] { saveToModuleLibrary(asmId); });
+                if (const Assembly* ea = ctl_->project().assembly(asmId.toStdString()); ea && !ea->editsComponent.empty()) {
+                    m.addAction("✓ Применить компонент", this, [this, asmId] { ctl_->applyComponentEdit(asmId.toStdString()); });
+                    m.addAction("Отменить редактирование компонента", this, [this, asmId] { ctl_->cancelComponentEdit(asmId.toStdString()); });
+                }
+                if (const Part* pp = ctl_->findPart(id); pp && !pp->componentId.empty())
+                    if (const ComponentDef* cd = ctl_->project().component(pp->componentId)) {
+                        const Id did = cd->id;
+                        m.addAction("✎ Редактировать компонент «" + Q(cd->body.name) + "»", this, [this, did] {
+                            const Id ed = ctl_->editComponent(did);
+                            if (!ed.empty()) { selectId(Q(ed), false); view_->selectObject(ed); }
+                        });
+                    }
                 m.addAction("Сохранить как шаблон…", this, [this, asmId] { saveAsTemplate(asmId); });
             }
             if (ctl_->project().assembly(asmId.toStdString()))
@@ -589,6 +601,7 @@ void MainWindow::buildActions() {
         const auto mods = listModules(modulesDir());
         std::map<std::string, QMenu*> groups;
         for (const auto& m : mods) {
+            if (m.mount != ComponentMount::Room && m.mount != ComponentMount::Row) continue;   // ящики, фасады, наполнение — не модули
             QMenu*& g = groups[m.group];
             if (!g) g = km->addMenu(Q(m.group));
             QPixmap pm;
@@ -604,12 +617,33 @@ void MainWindow::buildActions() {
         km->addAction("Библиотека модулей…", this, [this] { moduleLibraryDialog(); });
     });
     act(kit, "Библиотека модулей…", QKeySequence("Ctrl+Shift+L"), [this] { moduleLibraryDialog(); },
-        "Свои и стандартные модули: вставить в ряд или в помещение, удалить, переименовать");
+        "Свои и стандартные модули и компоненты: вставить в ряд, помещение, нишу, ящик или фасад");
     act(kit, "Пустой модуль…", QKeySequence(), [this] { emptyModuleDialog(); },
         "Корпус без наполнения: соберите своё из ниш и панелей, затем «Сохранить в библиотеку модулей»");
     kit->addSeparator();
     act(kit, "Стандарты кухни…", QKeySequence(), [this] { kitchenStandardsDialog(); },
         "Свои размеры кухни: высота столешницы, глубины, подвес навесных, цоколь — все модули ряда пересчитываются");
+
+    // Библиотека компонентов: любые свои модели из панелей — изделия, модули, короба ящиков, фасады, наполнение ниш
+    QMenu* libm = menuBar()->addMenu("&Библиотека");
+    act(libm, "Библиотека компонентов…", QKeySequence(), [this] { moduleLibraryDialog(); },
+        "Все свои модели: вставить в помещение, ряд, выбранную нишу, ящик или фасад; удалить, переименовать");
+    act(libm, "Новый компонент…", QKeySequence("Ctrl+Alt+N"), [this] { newComponentDialog(); },
+        "Модель из панелей с нуля: изделие, модуль кухни, короб ящика, фасад, наполнение ниши — затем в библиотеку");
+    act(libm, "Сохранить выбранное в библиотеку…", QKeySequence(), [this] {
+        QString aid = selected_;
+        if (const Part* p = ctl_->findPart(selected_.toStdString())) aid = Q(p->assemblyId);
+        saveToModuleLibrary(aid);
+    });
+    libm->addSeparator();
+    act(libm, "Обновить компоненты из библиотеки", QKeySequence(), [this] {
+        std::vector<std::string> notes;
+        const int n = ctl_->updateComponentsFromLibrary(&notes);
+        QString msg = n ? QString("Обновлено компонентов: %1").arg(n) : QString("Компоненты проекта уже как в библиотеке (или взяты не из неё)");
+        for (const auto& x : notes) msg += " · " + Q(x);
+        statusBar()->showMessage(msg, 10000);
+    }, "Исправили ящик или фасад в библиотеке — обновятся все его вставки в этом проекте");
+    act(libm, "Открыть папку библиотеки", QKeySequence(), [this] { QDesktopServices::openUrl(QUrl::fromLocalFile(modulesDir())); });
 
     // Инструменты
     QMenu* tools = menuBar()->addMenu("&Инструменты");
@@ -1150,7 +1184,17 @@ void MainWindow::buildActions() {
         selected_ = asmId;
         props_->showObject(asmId);
     });
-    connect(props_, &PropertyPanel::zoneSelected, this, [this](const QString& asmId, const QString& zoneId) { view_->setSelectedZone(asmId, zoneId); });
+    connect(props_, &PropertyPanel::zoneSelected, this, [this](const QString& asmId, const QString& zoneId) {
+        zoneSelAsm_ = asmId;
+        zoneSelId_ = zoneId;
+        view_->setSelectedZone(asmId, zoneId);
+    });
+    connect(props_, &PropertyPanel::libraryPickRequested, this, [this](int mount, const QString& asmId, const QString& target) {
+        QTimer::singleShot(0, this, [=] { moduleLibraryDialog(mount, asmId, target); });
+    });
+    connect(props_, &PropertyPanel::saveToLibraryRequested, this, [this](const QString& asmId) {
+        QTimer::singleShot(0, this, [=] { saveToModuleLibrary(asmId); });
+    });
     connect(view_, &OcctView::zoneMenuRequested, this, &MainWindow::zoneMenu);
     connect(view_, &OcctView::zoneInsertRequested, this, &MainWindow::insertPanelAt);
     connect(view_, &OcctView::dimPicked, this, [this](const DimPick& a, const DimPick& b, int axis) {
@@ -2377,34 +2421,58 @@ void MainWindow::updateFrontAnims() {
         const Placement& pl = a->placement;
         const double ang = pl.rotZ * M_PI / 180.0, c = std::cos(ang), s = std::sin(ang);
         auto toWorld = [&](double x, double y, double z) { return gp_Pnt(pl.x + c * x - s * y, pl.y + s * x + c * y, pl.z + z); };
-        // ящики: ключ ящика → длина направляющей
-        std::map<std::string, double> runner;
+        // фасад из своего компонента — несколько деталей: поворачиваются вокруг края всего фасада
+        struct Group { double x0 = 1e18, x1 = -1e18, z0 = 1e18, z1 = -1e18, y0 = 1e18; int left = 0, right = 0; };
+        std::map<std::string, Group> groups;
+        for (const auto& p : g.parts) {
+            if (p.groupKey.empty() || (p.role != PartRole::Door && p.role != PartRole::DrawerFront)) continue;
+            Group& gr = groups[p.groupKey];
+            const auto e = p.extent();
+            gr.x0 = std::min(gr.x0, p.x0); gr.x1 = std::max(gr.x1, p.x0 + e[0]);
+            gr.z0 = std::min(gr.z0, p.z0); gr.z1 = std::max(gr.z1, p.z0 + e[2]);
+            gr.y0 = std::min(gr.y0, p.y0);
+        }
         for (const auto& p : g.parts)
-            if (p.roleKey.rfind("dbottom.", 0) == 0) runner[p.roleKey.substr(8)] = p.width;   // дно — по длине направляющей
+            if (auto it = groups.find(p.groupKey); it != groups.end())
+                for (const auto& o : p.ops)
+                    if (o.purpose == "чашка петли") (p.x0 + o.p1 < (it->second.x0 + it->second.x1) / 2 ? it->second.left : it->second.right)++;
+        // ящик → длина направляющей (из ведомости: встроенный и свой короб одинаково)
+        auto runnerLen = [&](const Id& zone) {
+            for (const auto& h : g.hardware) if (h.id == derivedId(a->id, "hw.runner." + zone) && h.length > 0) return h.length;
+            for (const auto& p : g.parts) if (p.roleKey == "dbottom." + zone) return p.width;
+            return 400.0;
+        };
         for (const auto& p : g.parts) {
             const auto e = p.extent();
-            bool flap = false;
-            for (const auto& fr : a->fronts) flap |= fr.id == p.frontId && fr.kind == FrontKind::Flap;
-            if (p.role == PartRole::Door && flap) {   // откидной: ось — верхняя кромка, поднимается вверх
+            bool flap = false, fixed = false;
+            for (const auto& fr : a->fronts) {
+                flap |= fr.id == p.frontId && fr.kind == FrontKind::Flap;
+                fixed |= fr.id == p.frontId && fr.kind == FrontKind::Fixed;
+            }
+            if (fixed) continue;   // фальш-панель не открывается
+            const Group* grp = nullptr;
+            if (auto it = groups.find(p.groupKey); it != groups.end()) grp = &it->second;
+            if ((p.role == PartRole::Door || p.role == PartRole::Glass) && flap) {   // откидной: ось — верхняя кромка, поднимается вверх
                 FrontAnim f;
                 f.partId = QString::fromStdString(p.id);
                 f.rotate = true;
-                f.axisPt = toWorld(p.x0, p.y0, p.z0 + e[2]);
+                f.axisPt = toWorld(grp ? grp->x0 : p.x0, grp ? grp->y0 : p.y0, grp ? grp->z1 : p.z0 + e[2]);
                 f.axisDir = gp_Dir(c, s, 0);
                 f.angleDeg = -100;
                 out.push_back(f);
                 continue;
             }
-            if (p.role == PartRole::Door) {
+            if (p.role == PartRole::Door && !p.frontId.empty()) {
                 // петли — где чашки; без чашек — по названию («правая» — справа)
                 int left = 0, right = 0;
-                for (const auto& o : p.ops)
-                    if (o.purpose == "чашка петли") (o.p1 < p.length / 2 ? left : right)++;
+                if (grp) { left = grp->left; right = grp->right; }
+                else for (const auto& o : p.ops) if (o.purpose == "чашка петли") (o.p1 < p.length / 2 ? left : right)++;
                 bool hingeLeft = left || right ? left >= right : p.roleKey.size() < 2 || p.roleKey.substr(p.roleKey.size() - 2) != ".R";
                 FrontAnim f;
                 f.partId = QString::fromStdString(p.id);
                 f.rotate = true;
-                f.axisPt = toWorld(hingeLeft ? p.x0 : p.x0 + e[0], p.y0, p.z0);
+                const double ex0 = grp ? grp->x0 : p.x0, ex1 = grp ? grp->x1 : p.x0 + e[0];
+                f.axisPt = toWorld(hingeLeft ? ex0 : ex1, grp ? grp->y0 : p.y0, p.z0);
                 f.angleDeg = hingeLeft ? -100 : 100;
                 out.push_back(f);
                 // стекло рамочной двери поворачивается вместе с ней
@@ -2416,14 +2484,41 @@ void MainWindow::updateFrontAnims() {
                     }
                 continue;
             }
-            if (p.role != PartRole::DrawerFront && p.role != PartRole::DrawerSide && p.role != PartRole::DrawerBack &&
-                p.role != PartRole::DrawerBottom)
+            // своя подвижная панель свободной модели: петли слева/справа, откидная, выдвижная
+            if (p.custom && p.motion != PartMotion::None) {
+                FrontAnim f;
+                f.partId = QString::fromStdString(p.id);
+                switch (p.motion) {
+                    case PartMotion::HingeLeft: case PartMotion::HingeRight: {
+                        const bool L = p.motion == PartMotion::HingeLeft;
+                        f.rotate = true;
+                        f.axisPt = toWorld(L ? p.x0 : p.x0 + e[0], p.y0, p.z0);
+                        f.angleDeg = L ? -100 : 100;
+                        break;
+                    }
+                    case PartMotion::FlapUp: case PartMotion::FlapDown: {
+                        const bool up = p.motion == PartMotion::FlapUp;
+                        f.rotate = true;
+                        f.axisPt = toWorld(p.x0, p.y0, up ? p.z0 + e[2] : p.z0);
+                        f.axisDir = gp_Dir(c, s, 0);
+                        f.angleDeg = up ? -100 : 90;
+                        break;
+                    }
+                    default: {
+                        double depth = 0;
+                        for (const auto& q : g.parts) depth = std::max(depth, q.y0 + q.extent()[1]);
+                        f.rotate = false;
+                        f.slide = gp_Vec(s * depth * 0.6, -c * depth * 0.6, 0);
+                        break;
+                    }
+                }
+                out.push_back(f);
                 continue;
-            std::string dk;
-            for (const char* pre : {"dfront.", "dside.L.", "dside.R.", "dfrontin.", "dback.", "dbottom."})
-                if (p.roleKey.rfind(pre, 0) == 0) { dk = p.roleKey.substr(std::strlen(pre)); break; }
-            if (dk.empty()) continue;
-            const double len = runner.count(dk) ? runner[dk] : 400;
+            }
+            const bool drawerPart = p.role == PartRole::DrawerFront || p.role == PartRole::DrawerSide || p.role == PartRole::DrawerBack ||
+                                    p.role == PartRole::DrawerBottom || p.motion == PartMotion::Slide;
+            if (!drawerPart || p.zoneId.empty() || p.custom) continue;
+            const double len = runnerLen(p.zoneId);
             FrontAnim f;
             f.partId = QString::fromStdString(p.id);
             f.rotate = false;
@@ -2813,7 +2908,8 @@ static QByteArray modulePreviewPng(const Project& prj0, const Assembly& a0) {
 QString MainWindow::modulesDir() {
     const QString dir = QSettings().value("modules/dir", defaultModulesDir()).toString();
     const int n = seedStandardModules(dir, ctl_->project(), modulePreviewPng);   // один раз: стандартные модули — файлами
-    if (n > 0) statusBar()->showMessage(QString("В библиотеку модулей записаны стандартные модули: %1 · %2").arg(n).arg(dir), 8000);
+    const int e = seedExampleComponents(dir, ctl_->project(), modulePreviewPng);  // и примеры компонентов (ящики, фасад, наполнение)
+    if (n + e > 0) statusBar()->showMessage(QString("В библиотеку записаны стандартные модули и примеры: %1 · %2").arg(n + e).arg(dir), 8000);
     return dir;
 }
 
@@ -2859,15 +2955,18 @@ void MainWindow::saveToModuleLibrary(const QString& asmId) {
     }
     const QString dir = modulesDir();
     QDialog dlg(this);
-    dlg.setWindowTitle("Сохранить в библиотеку модулей");
+    dlg.setWindowTitle("Сохранить в библиотеку");
     auto* f = new QFormLayout(&dlg);
-    auto* name = new QLineEdit(Q(a->name));
+    QString cleanName = Q(a->name);
+    if (cleanName.startsWith("✎ ")) cleanName = cleanName.mid(2);
+    auto* name = new QLineEdit(cleanName);
     auto* group = new QComboBox;
     group->setEditable(true);
-    QStringList groups{"Нижние", "Навесные", "Пеналы", "Изделия"};
+    QStringList groups{"Нижние", "Навесные", "Пеналы", "Изделия", "Ящики", "Фасады", "Наполнение ниш"};
     for (const auto& m : listModules(dir)) if (!groups.contains(Q(m.group))) groups << Q(m.group);
     group->addItems(groups);
-    group->setCurrentText(moduleLineGroup(a->module));
+    group->setCurrentText(mountGroup(mountOf(*a), a->module));
+    f->addRow("Место установки:", new QLabel(componentMountName(mountOf(*a))));
     auto* desc = new QLineEdit;
     desc->setPlaceholderText("например: под встраиваемую микроволновку, с выдвижной корзиной");
     auto* wmin = new QDoubleSpinBox;
@@ -2902,20 +3001,31 @@ void MainWindow::saveToModuleLibrary(const QString& asmId) {
     connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
     connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
     if (dlg.exec() != QDialog::Accepted) return;
-    const std::string n = name->text().trimmed().isEmpty() ? a->name : name->text().trimmed().toStdString();
+    const std::string n = name->text().trimmed().isEmpty() ? cleanName.toStdString() : name->text().trimmed().toStdString();
     const std::string gname = group->currentText().trimmed().isEmpty() ? std::string("Изделия") : group->currentText().trimmed().toStdString();
     const QString path = moduleFileName(dir, gname, n);
     if (QFileInfo::exists(path) &&
         QMessageBox::question(this, "Модуль", "Модуль «" + Q(n) + "» уже есть в группе «" + Q(gname) + "». Заменить?") != QMessageBox::Yes)
         return;
     Assembly copy = *a;
+    copy.name = n;
+    if (copy.freeform) copy.design = {copy.params.get("W"), copy.params.get("D"), copy.params.get("H")};
+    if (copy.freeform && (std::fabs(a->design[0] - copy.design[0]) > 0.01 || std::fabs(a->design[1] - copy.design[1]) > 0.01 ||
+                          std::fabs(a->design[2] - copy.design[2]) > 0.01)) {
+        // в файл — как видно сейчас: основа растяжения = текущий размер
+        ctl_->setDesignToCurrent(a->id);
+        if (const Assembly* re = ctl_->project().assembly(a->id)) { copy = *re; copy.name = n; }
+    }
+    const Id editsDef = copy.editsComponent;
+    copy.editsComponent.clear();
     if (Parameter* p = copy.params.find("W")) { p->minValue = wmin->value(); p->maxValue = std::max(wmin->value(), wmax->value()); }
     QString err;
     if (!saveTemplateFile(path, moduleToJson(ctl_->project(), copy, n, gname, desc->text().trimmed().toStdString(), png), &err)) {
         QMessageBox::critical(this, "Модуль", "Не удалось сохранить модуль:\n" + err);
         return;
     }
-    statusBar()->showMessage("Модуль «" + Q(n) + "» сохранён в библиотеку: " + path, 8000);
+    if (!editsDef.empty()) ctl_->setComponentSource(editsDef, path.toStdString(), gname);   // обновления — из этого файла
+    statusBar()->showMessage("«" + Q(n) + "» сохранён в библиотеку: " + path, 8000);
 }
 
 void MainWindow::emptyModuleDialog() {
@@ -2957,10 +3067,10 @@ void MainWindow::emptyModuleDialog() {
                              "размеры формулами W, H, D, T), затем правой кнопкой → «Сохранить в библиотеку модулей»", 15000);
 }
 
-void MainWindow::moduleLibraryDialog() {
+void MainWindow::moduleLibraryDialog(int mountFilter, const QString& asmId, const QString& target) {
     const QString dir = modulesDir();
     QDialog dlg(this);
-    dlg.setWindowTitle("Библиотека модулей");
+    dlg.setWindowTitle(mountFilter < 0 ? QString("Библиотека компонентов") : QString("Библиотека: ") + componentMountName(ComponentMount(mountFilter)));
     dlg.resize(860, 560);
     auto* hl = new QHBoxLayout(&dlg);
     auto* tree = new QTreeWidget;
@@ -2986,11 +3096,22 @@ void MainWindow::moduleLibraryDialog() {
     Id rowId, after;
     currentRow(rowId, after);
     const Assembly* row = ctl_->project().assembly(rowId);
-    auto* where = new QLabel(row ? "Вставка в ряд «" + Q(row->name) + "»" + (after.empty() ? QString(" (в конец)") : QString(" (после выбранного)"))
-                                 : QString("Рядов кухни нет — модуль встанет в помещение"));
+    auto* where = new QLabel;
     where->setWordWrap(true);
     where->setStyleSheet("color: gray");
     right->addWidget(where);
+    auto whereText = [=](const ModuleInfo* m) -> QString {
+        if (!m) return {};
+        switch (m->mount) {
+            case ComponentMount::Niche: return "Встанет в нишу: " + (target.isEmpty() && zoneSelId_.isEmpty() ? QString("выберите нишу (режим «Ниши», N) и вставьте")
+                                                                                                         : QString("выбранную"));
+            case ComponentMount::DrawerBox: return "Станет коробом ящика: выбранного (деталь или ниша ящика)";
+            case ComponentMount::Front: return "Станет фасадом: выбранного (деталь фасада)";
+            default:
+                return row ? "Вставка в ряд «" + Q(row->name) + "»" + (after.empty() ? QString(" (в конец)") : QString(" (после выбранного)"))
+                           : QString("Рядов кухни нет — встанет в помещение");
+        }
+    };
     auto* bIns = new QPushButton("Вставить");
     auto* bRen = new QPushButton("Переименовать / группа…");
     auto* bDel = new QPushButton("Удалить из библиотеки");
@@ -3007,6 +3128,7 @@ void MainWindow::moduleLibraryDialog() {
         std::map<std::string, QTreeWidgetItem*> groups;
         for (size_t i = 0; i < mods.size(); ++i) {
             const ModuleInfo& m = mods[i];
+            if (mountFilter >= 0 && int(m.mount) != mountFilter) continue;
             QTreeWidgetItem*& g = groups[m.group];
             if (!g) {
                 g = new QTreeWidgetItem(tree, {Q(m.group)});
@@ -3037,17 +3159,33 @@ void MainWindow::moduleLibraryDialog() {
         else pv->setText("нет превью");
         info->setText(QString("<b>%1</b><br>%2<br>%3 · своих панелей: %4")
                           .arg(Q(m->name).toHtmlEscaped(), Q(m->description).toHtmlEscaped(),
-                               m->kind == KitchenModule::None ? QString("изделие") : QString(kitchenModuleName(m->kind)))
+                               m->mount != ComponentMount::Room && m->mount != ComponentMount::Row ? QString(componentMountName(m->mount))
+                               : m->kind == KitchenModule::None ? QString("изделие") : QString(kitchenModuleName(m->kind)))
                           .arg(m->panels));
         width->setRange(m->wMax > m->wMin ? m->wMin : 1, m->wMax > m->wMin ? m->wMax : 4000);
         width->setValue(m->W);
+        const bool sized = m->mount == ComponentMount::Room || m->mount == ComponentMount::Row;
+        width->setEnabled(sized);   // ниша, ящик, фасад — размер от места
+        where->setText(whereText(m));
     };
     connect(tree, &QTreeWidget::currentItemChanged, &dlg, show);
     auto doInsert = [&] {
         const ModuleInfo* m = current();
         if (!m) return;
-        insertModuleFile(m->path, width->value());
-        dlg.accept();
+        if (m->mount == ComponentMount::Room || m->mount == ComponentMount::Row) {
+            insertModuleFile(m->path, width->value());
+            dlg.accept();
+            return;
+        }
+        AssemblyTemplate t;
+        ModuleInfo mi;
+        Diagnostics d;
+        if (!loadModule(m->path, t, &mi, d)) { QMessageBox::critical(&dlg, "Библиотека", "Не удалось прочитать:\n" + m->path); return; }
+        const Id def = ctl_->importLibraryComponent(t, m->path.toStdString());
+        if (def.empty()) return;
+        if (placeComponent(def, m->mount, asmId, target)) dlg.accept();
+        else QMessageBox::information(&dlg, "Библиотека", "Компонент взят в проект, но не поставлен: " + whereText(m) +
+                                                         ".\nЕго можно выбрать и потом — в свойствах ниши, ящика или фасада.");
     };
     connect(bIns, &QPushButton::clicked, &dlg, doInsert);
     connect(tree, &QTreeWidget::itemDoubleClicked, &dlg, [&](QTreeWidgetItem* it) { if (it && it->parent()) doInsert(); });
@@ -3066,7 +3204,7 @@ void MainWindow::moduleLibraryDialog() {
         bool ok = false;
         const QString n = QInputDialog::getText(&dlg, "Переименовать", "Название:", QLineEdit::Normal, Q(m->name), &ok).trimmed();
         if (!ok || n.isEmpty()) return;
-        QStringList gl{"Нижние", "Навесные", "Пеналы", "Изделия"};
+        QStringList gl{"Нижние", "Навесные", "Пеналы", "Изделия", "Ящики", "Фасады", "Наполнение ниш"};
         for (const auto& x : mods) if (!gl.contains(Q(x.group))) gl << Q(x.group);
         const QString g = QInputDialog::getItem(&dlg, "Группа", "Группа:", gl, std::max(0, int(gl.indexOf(Q(m->group)))), true, &ok).trimmed();
         if (!ok || g.isEmpty()) return;
@@ -3089,6 +3227,118 @@ void MainWindow::moduleLibraryDialog() {
     reload();
     show();
     dlg.exec();
+}
+
+// Компонент проекта → на место. Цель: явная (из свойств) или по выбору: ниша, деталь фасада, деталь ящика.
+bool MainWindow::placeComponent(const Id& defId, ComponentMount mount, const QString& asmId0, const QString& target0) {
+    const Project& prj = ctl_->project();
+    QString asmId = asmId0, target = target0;
+    if (target.isEmpty()) {
+        if (mount == ComponentMount::Niche && !zoneSelId_.isEmpty()) { asmId = zoneSelAsm_; target = zoneSelId_; }
+        else if (const Part* p = ctl_->findPart(selected_.toStdString())) {
+            asmId = Q(p->assemblyId);
+            target = mount == ComponentMount::Front && !p->frontId.empty() ? Q(p->frontId) : Q(p->zoneId);
+        }
+    }
+    const Assembly* a = prj.assembly(asmId.toStdString());
+    if (!a || target.isEmpty()) {
+        statusBar()->showMessage(mount == ComponentMount::Niche ? "Выберите нишу (режим «Ниши», N) — компонент встанет в неё"
+                                                                 : "Выберите деталь ящика или фасада — компонент встанет на него", 8000);
+        return false;
+    }
+    const Id tid = target.toStdString();
+    if (mount == ComponentMount::Niche) {
+        const Zone* z = a->root.find(tid);
+        if (!z || !z->leaf()) { statusBar()->showMessage("Компонент ставится в нишу без деления — выберите конечную нишу", 6000); return false; }
+        return ctl_->setZoneComponent(a->id, tid, defId);
+    }
+    // фасад: по id фасада или по нише (фасад ящика); у ящика без записи фасада — запись создаётся
+    Front f;
+    bool found = false;
+    for (const auto& x : a->fronts)
+        if (x.id == tid || (x.kind == FrontKind::Drawer && !x.zones.empty() && x.zones.front() == tid)) { f = x; found = true; break; }
+    if (!found) {
+        const Zone* z = a->root.find(tid);
+        if (!z || z->fill != ZoneFill::Drawer) {
+            statusBar()->showMessage(mount == ComponentMount::DrawerBox ? "Выберите деталь ящика — короб встанет в него" : "Выберите деталь фасада", 6000);
+            return false;
+        }
+        f.id = newId();
+        f.kind = FrontKind::Drawer;
+        f.zones = {tid};
+    }
+    if (mount == ComponentMount::DrawerBox) {
+        if (f.kind != FrontKind::Drawer) { statusBar()->showMessage("Короб ставится в ящик — выберите деталь ящика", 6000); return false; }
+        f.drawer.componentId = defId;
+        f.drawer.hwChoice.clear();
+    } else {
+        f.look.componentId = defId;
+        f.look.hwChoice.clear();
+    }
+    const bool ok = ctl_->setFrontCmd(a->id, f);
+    if (ok) statusBar()->showMessage("Компонент поставлен. Фурнитуру (направляющие, петли…) выберите в свойствах — она подставится в формулы", 8000);
+    return ok;
+}
+
+void MainWindow::newComponentDialog() {
+    QDialog dlg(this);
+    dlg.setWindowTitle("Новый компонент");
+    dlg.setMinimumWidth(520);
+    auto* f = new QFormLayout(&dlg);
+    auto* mount = new QComboBox;
+    for (int i = 0; i < 5; ++i) mount->addItem(componentMountName(ComponentMount(i)), i);
+    auto* line = new QComboBox;
+    line->addItems({"Нижний", "Навесной", "Пенал"});
+    auto mk = [] {
+        auto* sb = new QDoubleSpinBox;
+        sb->setRange(1, 6000);
+        sb->setDecimals(0);
+        sb->setSuffix(" мм");
+        return sb;
+    };
+    auto *w = mk(), *h = mk(), *d = mk();
+    auto* name = new QLineEdit;
+    name->setPlaceholderText("Свой компонент");
+    auto* hint = new QLabel;
+    hint->setWordWrap(true);
+    hint->setStyleSheet("color: gray");
+    f->addRow("Место установки:", mount);
+    f->addRow("Линия кухни:", line);
+    f->addRow("Ширина:", w);
+    f->addRow("Высота:", h);
+    f->addRow("Глубина:", d);
+    f->addRow("Название:", name);
+    f->addRow(hint);
+    auto preset = [=, &dlg](int i) {
+        static const double sz[5][3] = {{800, 1800, 300}, {600, 720, 560}, {600, 900, 520}, {400, 150, 450}, {400, 700, 19}};
+        w->setValue(sz[i][0]); h->setValue(sz[i][1]); d->setValue(sz[i][2]);
+        line->setEnabled(i == int(ComponentMount::Row));
+        static const char* hints[5] = {
+            "Изделие из панелей для помещения: стеллаж, тумба, шкаф своей конструкции.",
+            "Модуль в ряд кухни: высоту, глубину и место задаёт ряд; модель растянется по ширине.",
+            "Наполнение ниши: полки, стойки, перегородки. Габарит — ниша в свету; вставка растянет модель по нише.",
+            "Короб ящика: W — между направляющими, D — длина направляющей, H — высота короба. Направляющие выбираются при вставке, "
+            "их размеры доступны в формулах (runner.sideGap, runner.bottomDeductW…).",
+            "Фасад: W × H — проём фасада, D — толщина модели. Петли и ручка размечаются автоматически — отверстия попадут в нужную деталь."};
+        hint->setText(QString(hints[i]) + "\nДальше: «+ Своя деталь» в свойствах, двигайте мышью, Tab — расстояние; затем «Применить» и «Сохранить в библиотеку».");
+        hint->setMinimumHeight(hint->heightForWidth(480));
+        dlg.adjustSize();
+    };
+    connect(mount, &QComboBox::currentIndexChanged, &dlg, preset);
+    preset(0);
+    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    f->addRow(bb);
+    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted) return;
+    Id rowId, after;
+    currentRow(rowId, after);
+    const Id id = ctl_->newComponent(ComponentMount(mount->currentData().toInt()), w->value(), h->value(), d->value(),
+                                     name->text().trimmed().toStdString(), line->currentIndex(), rowId, after);
+    if (id.empty()) return;
+    selectId(Q(id), false);
+    view_->selectObject(id);
+    statusBar()->showMessage("Новый компонент: габарит виден в режиме «Ниши» (N). Добавляйте панели: Свойства → «+ Своя деталь»", 12000);
 }
 
 }  // namespace f3d

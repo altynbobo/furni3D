@@ -11,11 +11,44 @@
 #include <QStandardPaths>
 
 #include <algorithm>
+#include <functional>
 #include <set>
 
 #include "furniture/Layout.h"
 
 namespace f3d {
+
+// Компоненты проекта, на которые ссылается изделие: наполнение ниш, короба ящиков, свои фасады
+std::set<Id> usedComponents(const Assembly& a) {
+    std::set<Id> out;
+    std::function<void(const Zone&)> walk = [&](const Zone& z) {
+        if (z.fill == ZoneFill::Component && !z.componentId.empty()) out.insert(z.componentId);
+        for (const auto& k : z.kids) walk(k);
+    };
+    walk(a.root);
+    for (const auto& f : a.fronts) {
+        if (!f.drawer.componentId.empty()) out.insert(f.drawer.componentId);
+        if (!f.look.componentId.empty()) out.insert(f.look.componentId);
+    }
+    return out;
+}
+
+static void collectRefs(const Assembly& a, std::set<Id>& mats, std::set<Id>& edges) {
+    for (const auto& [slot, id] : a.materialSlots) mats.insert(id);
+    for (const auto& [slot, id] : a.edgeSlots) if (!id.empty()) edges.insert(id);
+    for (const auto& [k, e] : a.overrides) {
+        if (!e.materialId.empty()) mats.insert(e.materialId);
+        if (e.edgesSet) for (const auto& id : e.edges) if (!id.empty()) edges.insert(id);
+    }
+    for (const auto& c : a.customParts) {
+        if (!c.materialId.empty()) mats.insert(c.materialId);
+        for (const auto& id : c.edges) if (!id.empty()) edges.insert(id);
+    }
+    for (const auto& f : a.fronts) {
+        if (!f.look.materialId.empty()) mats.insert(f.look.materialId);
+        if (!f.look.glassId.empty()) mats.insert(f.look.glassId);
+    }
+}
 
 QByteArray templateToJson(const Project& prj, const Assembly& a, const std::string& name, const std::string& description) {
     Project t;
@@ -34,6 +67,13 @@ QByteArray templateToJson(const Project& prj, const Assembly& a, const std::stri
         if (!c.materialId.empty()) mats.insert(c.materialId);
         for (const auto& id : c.edges) if (!id.empty()) edges.insert(id);
     }
+    collectRefs(a, mats, edges);
+    // компоненты едут вместе с изделием (ящик в модуле, свой фасад)
+    for (const Id& cid : usedComponents(a))
+        if (const ComponentDef* d = prj.component(cid)) {
+            t.components.push_back(*d);
+            collectRefs(d->body, mats, edges);
+        }
     for (const auto& m : prj.materials) if (mats.count(m.id)) t.materials.push_back(m);
     for (const auto& e : prj.edges) if (edges.count(e.id)) t.edges.push_back(e);
     Assembly copy = a;
@@ -113,6 +153,23 @@ Id insertTemplate(Project& prj, const AssemblyTemplate& t, double x, double y, s
         if (!e.materialId.empty()) mm(e.materialId);
         for (auto& id : e.edges) me(id);
     }
+    // компоненты изделия: такого определения в проекте нет — добавляем (материалы — по тем же правилам)
+    auto remapBody = [&](Assembly& b) {
+        for (auto& [slot, id] : b.materialSlots) mm(id);
+        for (auto& [slot, id] : b.edgeSlots) me(id);
+        for (auto& c : b.customParts) {
+            if (!c.materialId.empty()) mm(c.materialId);
+            for (auto& id : c.edges) me(id);
+        }
+    };
+    for (const auto& d : t.data.components) {
+        if (prj.component(d.id)) continue;
+        ComponentDef nd = d;
+        remapBody(nd.body);
+        prj.components.push_back(nd);
+        if (notes) notes->push_back("Добавлен компонент «" + nd.body.name + "»");
+    }
+    for (auto& f : a.fronts) { mm(f.look.materialId); mm(f.look.glassId); }
     // свободные детали получают новые id — связи и свойства, заданные по «custom.<id>», переносим
     std::map<std::string, std::string> keyMap;
     for (auto& c : a.customParts) {

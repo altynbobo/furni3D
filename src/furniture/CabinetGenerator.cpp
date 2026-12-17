@@ -54,7 +54,8 @@ struct Ctx {
         return g.parts.back();
     }
     Id edge(const char* slot) const {
-        const std::string cls = slot == "bodyFront" ? "front" : slot == "bodyHidden" ? "hidden" : slot;
+        const std::string sl = slot;   // сравнение строк, а не указателей (MSVC не объединяет одинаковые литералы)
+        const std::string cls = sl == "bodyFront" ? "front" : sl == "bodyHidden" ? "hidden" : sl;
         return prj.edgeFor(a, cls);
     }
     void hole(Part& p, const std::string& key, PartFace f, double p1, double p2, double d, double depth, bool through,
@@ -809,6 +810,7 @@ struct Builder {
             c.hwDef(HardwareKind::Handle, "gola." + key, nullptr, "Профиль Gola (интегрированная ручка)", "GOLA", p.id, 1, p.length);
             return;
         }
+        if (L.handleId == kNoHardware) { g.notes.push_back("«" + p.name + "»: ручка убрана вручную"); return; }
         const HardwareDef* d = L.handleId.empty() ? c.def("handle") : prj.hardwareDef(L.handleId);
         const double C = d ? d->p("centers") : 128.0, D = d ? d->p("holeDiameter") : 5.0;
         const double E = L.handleEdge >= 0 ? L.handleEdge : d ? d->p("edgeOffset") : 40.0;
@@ -842,6 +844,13 @@ struct Builder {
     }
 
     // петля под наложение: из слота, а если в слоте другой тип — такая же петля нужного типа из каталога
+    // петли фасада: «без петель», своя позиция каталога или подбор по наложению
+    const HardwareDef* hingeOf(const FrontLook& L, int overlayCode, bool& none) const {
+        none = L.hingeId == kNoHardware;
+        if (none) return nullptr;
+        if (const HardwareDef* d = prj.hardwareDef(L.hingeId); d && d->category == HwCategory::Hinge) return d;
+        return hingeFor(overlayCode);
+    }
     const HardwareDef* hingeFor(int overlayCode) const {
         const HardwareDef* d = c.def("hinge");
         if (d && int(d->p("overlay")) == overlayCode) return d;
@@ -856,6 +865,7 @@ struct Builder {
 
     // подъёмник откидного фасада: по массе фасада и его высоте
     void lift(Part& p, const FrontLook& L, const std::string& key) {
+        if (L.liftId == kNoHardware) { g.notes.push_back("«" + p.name + "»: подъёмник убран вручную"); return; }
         double mass = 0;
         for (const auto& q : g.parts)
             if (q.frontId == p.frontId && (q.id == p.id || q.role == PartRole::Glass)) {
@@ -924,7 +934,8 @@ struct Builder {
         const double y0 = inner ? P_("dfront." + dk).y0 + P_("dfront." + dk).thickness : yFront;
 
         const DrawerSpec spec = fRec ? fRec->drawer : DrawerSpec{};
-        const HardwareDef* rdef = spec.runnerId.empty() ? c.def("runner") : prj.hardwareDef(spec.runnerId);
+        const bool noRun = spec.runnerId == kNoHardware;   // без направляющих: короб по направляющим изделия, без позиции и отверстий
+        const HardwareDef* rdef = spec.runnerId.empty() || noRun ? c.def("runner") : prj.hardwareDef(spec.runnerId);
         const int rtype = rdef ? int(rdef->p("type")) : 0;
         std::vector<double> lens = rdef ? rdef->lengthList() : std::vector<double>{};
         if (lens.empty()) for (double L = 250; L <= 650; L += 50) lens.push_back(L);
@@ -1064,6 +1075,12 @@ struct Builder {
         for (const auto& k : keys) P_(k + dk).zoneId = z.id;
         if (boxDef) {   // фасад ящика едет вместе с коробом — детали короба с той же нишей
             for (auto& p : g.parts) if (p.componentId == boxDef->id && p.zoneId == z.id) p.motion = PartMotion::Slide;
+        }
+        if (noRun) {
+            const Id rid = derivedId(a.id, "hw.runner." + dk);
+            g.hardware.erase(std::remove_if(g.hardware.begin(), g.hardware.end(), [&](const HardwareItem& h) { return h.id == rid; }), g.hardware.end());
+            g.notes.push_back(zname + ": направляющие убраны вручную");
+            return;
         }
         // отверстия крепления направляющих на стенках ниши
         const double rhD = rdef ? rdef->p("holeDiameter") : 5, rhDepth = rdef ? rdef->p("holeDepth") : 12;
@@ -1208,16 +1225,18 @@ struct Builder {
             fl.frontId = f.id;
             fl.zoneId = f.zones.front();
             const int code = int(overlayAt(left->T, L) == FrontLook::Overlay::Inset ? 2 : overlayAt(left->T, L) == FrontLook::Overlay::Half ? 1 : 0);
-            const HardwareDef* hd = hingeFor(code);
+            bool noH = false;
+            const HardwareDef* hd = hingeOf(L, code, noH);
             const double cup = hd ? hd->p("cupOffset") : c.rule("hinge.cupOffset");
             const int hn = std::max(2, int(std::ceil(fw / 600.0)) + 1);
-            if (!glassDoor)
+            if (!glassDoor && !noH)
                 for (int h = 0; h < hn; ++h) {
                     const double u = c.rule("hinge.edgeOffset") + (fw - 2 * c.rule("hinge.edgeOffset")) * h / (hn - 1);
                     c.hole(P_(fk), "hinge." + std::to_string(h), PartFace::B, u, dh - cup, hd ? hd->p("cupDiameter") : 35,
                            hd ? hd->p("cupDepth") : 12.5, false, "чашка петли");
                 }
-            c.hwDef(HardwareKind::Hinge, "hinge." + fk, glassDoor ? nullptr : hd, "Петля для стеклянного фасада", "HG-G", P_(fk).id, hn);
+            if (!noH) c.hwDef(HardwareKind::Hinge, "hinge." + fk, glassDoor ? nullptr : hd, "Петля для стеклянного фасада", "HG-G", P_(fk).id, hn);
+            else g.notes.push_back("«" + P_(fk).name + "»: петли убраны вручную");
             opening(P_(fk), L, 2, false, fk);
             lift(P_(fk), L, fk);
             return;
@@ -1243,7 +1262,8 @@ struct Builder {
             const Bound& wb = hingeLeft ? left->L : right->R;
             const FrontLook::Overlay ov = overlayAt(wb, L);
             const int code = ov == FrontLook::Overlay::Inset ? 2 : ov == FrontLook::Overlay::Half ? 1 : 0;
-            const HardwareDef* hdef = hingeFor(code);
+            bool noH = false;
+            const HardwareDef* hdef = hingeOf(L, code, noH);
             // низкая дверь (антресоль): петли не сходятся — отступ не больше четверти высоты
             const double eo = std::min(c.rule("hinge.edgeOffset"), dh / 4);
             const double cupOff = hdef ? hdef->p("cupOffset") : c.rule("hinge.cupOffset");
@@ -1253,7 +1273,7 @@ struct Builder {
                 g.diag.add(Severity::Warning, "door.hingeWall", "«" + a.name + "»: у двери нет стенки со стороны петель — планки не размечены", a.id);
             for (int h = 0; h < hingeCount; ++h) {
                 const double v = eo + (dh - 2 * eo) * h / (hingeCount - 1);
-                if (!glassDoor)
+                if (!glassDoor && !noH)
                     c.hole(P_(key), "hinge." + std::to_string(h), PartFace::B, cu, v, hdef ? hdef->p("cupDiameter") : 35,
                            hdef ? hdef->p("cupDepth") : 12.5, false, "чашка петли");
                 if (hdef && wall) {
@@ -1268,7 +1288,8 @@ struct Builder {
                 }
             }
             const Id did = P_(key).id;
-            c.hwDef(HardwareKind::Hinge, "hinge." + key, glassDoor ? nullptr : hdef, "Петля для стеклянной двери", "HG-G", did, hingeCount);
+            if (!noH) c.hwDef(HardwareKind::Hinge, "hinge." + key, glassDoor ? nullptr : hdef, "Петля для стеклянной двери", "HG-G", did, hingeCount);
+            else g.notes.push_back("«" + P_(key).name + "»: петли убраны вручную");
             if (L.opening == FrontLook::Opening::PushToOpen && hdef && hdef->p("softClose") > 0)
                 g.notes.push_back("«" + P_(key).name + "»: push-to-open — петли нужны без доводчика");
             opening(P_(key), L, 0, hingeLeft, key);
@@ -1400,16 +1421,19 @@ void generateKitchenRow(const Project& prj, Assembly& a, GeneratedAssembly& g) {
     if (a.row.plinth && KS.plinth >= 30 && !base.empty()) {
         int n = 0;
         const Material* bm = prj.material(a.materialSlots.count("body") ? a.materialSlots.at("body") : Id{});
-        for (const auto& [p0, p1] : pieces(base, false, bm ? bm->sheetLength - 20 : 2780))
-            c.addPart("plinth." + std::to_string(++n), PartRole::Plinth, "Цоколь кухни " + std::to_string(n), "body", PanelOrient::Frontal, p0,
-                      KS.plinthInset, 0, p1 - p0, KS.plinth - 3);
+        for (const auto& [p0, p1] : pieces(base, false, bm ? bm->sheetLength - 20 : 2780)) {
+            const std::string num = std::to_string(++n);   // порядок вычисления аргументов не задан — номер заранее
+            c.addPart("plinth." + num, PartRole::Plinth, "Цоколь кухни " + num, "body", PanelOrient::Frontal, p0, KS.plinthInset, 0, p1 - p0,
+                      KS.plinth - 3);
+        }
     }
     // стеновая панель между столешницей и навесными
     if (a.row.wallPanel && KS.wallPanel > 0 && KS.wallBottom > KS.counterTop + 50) {
         const Material* wm = prj.material(wpMat);
         int n = 0;
         for (const auto& [p0, p1] : pieces(base, true, wm ? wm->sheetLength - 20 : 4000)) {
-            Part& p = add("wallpanel." + std::to_string(++n), PartRole::WallPanel, "Стеновая панель " + std::to_string(n), wpMat, PanelOrient::Frontal,
+            const std::string num = std::to_string(++n);
+            Part& p = add("wallpanel." + num, PartRole::WallPanel, "Стеновая панель " + num, wpMat, PanelOrient::Frontal,
                           p0, KS.baseDepth - KS.wallPanel, KS.counterTop, p1 - p0, KS.wallBottom - KS.counterTop);
             p.thickness = KS.wallPanel;
             p.y0 = KS.baseDepth - KS.wallPanel;
@@ -1448,7 +1472,7 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
         if (!g.diag.hasErrors()) {
             applyEdgeRules(prj, a, g);
             applyOverrides(prj, a, g);   // материал и кромка поверх модели (свои панели уже построены)
-            applyJoints(prj, a, g);
+            applyJoints(prj, a, g, &g.joints);
             applyManualOps(a, g);
             stretchManualOps(a, g);
         }
@@ -1618,7 +1642,7 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
     }
 
     // ---------- ниши ----------
-    Builder b{prj, a, g, c, M, W, H, t, tf, tdb, tdd, 0.0, yBack, eFront, eHidden, eFacade, {}};
+    Builder b{prj, a, g, c, M, W, H, t, tf, tdb, tdd, 0.0, yBack, eFront, eHidden, eFacade, {}, {}};
     ZoneGeo root{t, W - t, innerZ0, innerZ1,
                  {Bound::Carcass, t, 0, t / 2, "side.L"}, {Bound::Carcass, W - t, W, W - t / 2, "side.R"},
                  {Bound::Carcass, innerZ0, plinth, innerZ0 - t / 2, "bottom"}, {Bound::Carcass, innerZ1, H, innerZ1 + t / 2, rails ? "rail.F" : "top"}};
@@ -1643,7 +1667,7 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
     applyEdgeRules(prj, a, g);   // кромка по видимости торцов — правила метода
     applyOverrides(prj, a, g);   // материал, кромка; свободные детали
     applyMates(a, g);            // связи свободных деталей
-    applyJoints(prj, a, g);      // крепёж на стыках и полкодержатели — по фактической геометрии
+    applyJoints(prj, a, g, &g.joints);      // крепёж на стыках и полкодержатели — по фактической геометрии
     applyManualOps(a, g);        // отверстия, добавленные/убранные вручную
     return g;
 }

@@ -263,7 +263,7 @@ QJsonObject methodToJson(const ConstructionMethod& m) {
                        {"shelfPitch", m.shelfPitch}, {"drawerHeight", m.drawerHeight}, {"runnerGap", m.runnerGap},
                        {"drawerBoxReduce", m.drawerBoxReduce}, {"drawerGrooveOffset", m.drawerGrooveOffset},
                        {"drawerGrooveWidth", m.drawerGrooveWidth}, {"drawerGrooveDepth", m.drawerGrooveDepth}, {"minZone", m.minZone},
-                       {"hardware", mapToJson(m.hardware)}, {"edges", mapToJson(m.edges)}};
+                       {"hardware", mapToJson(m.hardware)}, {"edges", mapToJson(m.edges)}, {"camOutside", m.camOutside}};
 }
 
 ConstructionMethod methodFromJson(const QJsonObject& o) {
@@ -278,6 +278,7 @@ ConstructionMethod methodFromJson(const QJsonObject& o) {
     m.plinth = pl == "legs" ? ConstructionMethod::Plinth::Legs : pl == "none" ? ConstructionMethod::Plinth::None : ConstructionMethod::Plinth::Panel;
     m.fronts = o["fronts"].toString() == "inset" ? ConstructionMethod::Fronts::Inset : ConstructionMethod::Fronts::Overlay;
     m.backSplit = o["backSplit"].toBool(true);
+    m.camOutside = o["camOutside"].toBool(false);
     num("backInset", m.backInset); num("backGrooveOffset", m.backGrooveOffset); num("backGrooveDepth", m.backGrooveDepth);
     num("backJointGap", m.backJointGap); num("plinthHeight", m.plinthHeight); num("plinthInset", m.plinthInset);
     num("doorGap", m.doorGap); num("edgeGap", m.edgeGap); num("insetReveal", m.insetReveal); num("doorMaxWidth", m.doorMaxWidth);
@@ -325,6 +326,7 @@ QJsonObject assemblyToJson(const Assembly& a) {
                            {"handleHeight", L.handleHeight}, {"style", sts[int(L.style)]}, {"material", qs(L.materialId)},
                            {"frame", L.frame}, {"glass", qs(L.glassId)}, {"lift", qs(L.liftId)}};
             if (!L.componentId.empty()) lo["component"] = qs(L.componentId);
+            if (!L.hingeId.empty()) lo["hinges"] = qs(L.hingeId);
             putChoice(lo, L.hwChoice);
             QJsonObject fo{{"id", qs(f.id)}, {"kind", kinds[int(f.kind)]}, {"hinge", hinges[int(f.hinge)]}, {"zones", zs}, {"look", lo}};
             if (f.kind == FrontKind::Drawer) {
@@ -414,6 +416,18 @@ QJsonObject assemblyToJson(const Assembly& a) {
         putChoice(ao, a.hwChoice);
     }
     if (!a.editsComponent.empty()) ao["editsComponent"] = qs(a.editsComponent);
+    if (!a.jointOverrides.empty()) {
+        QJsonObject jo;
+        for (const auto& [k, o] : a.jointOverrides) {
+            if (o.empty()) continue;
+            QJsonObject x{{"type", o.type}, {"def", qs(o.defId)}, {"count", o.count}, {"housing", o.housing}};
+            QJsonArray rm;
+            for (int r : o.removed) rm.append(r);
+            if (!rm.isEmpty()) x["removed"] = rm;
+            jo[qs(k)] = x;
+        }
+        ao["jointOverrides"] = jo;
+    }
     return ao;
 }
 
@@ -485,6 +499,7 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
             L.frame = lo["frame"].toDouble(70);
             L.handleId = ss(lo["handle"]); L.materialId = ss(lo["material"]); L.glassId = ss(lo["glass"]); L.liftId = ss(lo["lift"]);
             L.componentId = ss(lo["component"]);
+            L.hingeId = ss(lo["hinges"]);
             L.hwChoice = mapFromJson(lo["hwChoice"].toObject());
         }
         if (f.id.empty() || f.zones.empty()) { diag.add(Severity::Warning, "file.front", "Повреждённый фасад пропущен", a.id); continue; }
@@ -576,6 +591,14 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
         a.hwChoice = mapFromJson(o["hwChoice"].toObject());
     }
     a.editsComponent = ss(o["editsComponent"]);
+    const QJsonObject jo = o["jointOverrides"].toObject();
+    for (auto it = jo.begin(); it != jo.end(); ++it) {
+        const QJsonObject x = it.value().toObject();
+        JointOverride v;
+        v.type = x["type"].toInt(-1); v.defId = ss(x["def"]); v.count = std::max(0, x["count"].toInt(0)); v.housing = x["housing"].toInt(-1);
+        for (const auto& r : x["removed"].toArray()) v.removed.insert(r.toInt());
+        if (!v.empty()) a.jointOverrides[it.key().toStdString()] = v;
+    }
     return a;
 }
 

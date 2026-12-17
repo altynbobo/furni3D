@@ -591,6 +591,14 @@ bool SceneController::setDesignToCurrent(const Id& asmId) {
     return true;
 }
 
+bool SceneController::setJointOverride(const Id& asmId, const std::string& key, const JointOverride& o) {
+    return editAssembly(asmId, [&](Assembly& a) {
+        if (o.empty()) return a.jointOverrides.erase(key) > 0;
+        a.jointOverrides[key] = o;
+        return true;
+    }, key.rfind("pins:", 0) == 0 ? "полкодержатели полки" : "крепёж стыка");
+}
+
 void SceneController::setComponentSource(const Id& defId, const std::string& libFile, const std::string& group) {
     if (ComponentDef* d = prj_.component(defId)) { d->libFile = libFile; d->group = group; }
 }

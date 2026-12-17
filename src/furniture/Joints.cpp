@@ -138,6 +138,22 @@ void applyJoints(const Project& prj, const Assembly& a, GeneratedAssembly& g, st
     const HardwareDef* dowelDef = type == HwCategory::Dowel ? fd : slotDef("dowel");
     auto fp = [&](const char* key, const char* ruleKey, double def) { return fd ? fd->p(key) : rule(ruleKey, def); };
     const double edgeOffset = fp("edgeOffset", "confirmat.edgeOffset", 50), pitch = fp("pitch", "confirmat.pitch", 300);
+    const bool camOutsideM = prj.methodOf(a).camOutside;
+    // крепёж по позициям каталога: ключ — категория + позиция; у позиции по умолчанию прежний ключ («hw.confirmat»)
+    struct Count { HwCategory cat; const HardwareDef* def; int n = 0; };
+    std::map<std::string, Count> counts;
+    auto countUp = [&](HwCategory cat, const HardwareDef* def, bool isDefault) {
+        const char* base = cat == HwCategory::Cam ? "cam" : cat == HwCategory::Dowel ? "dowel" : "confirmat";
+        const std::string key = std::string(base) + (isDefault || !def ? "" : "." + def->id);
+        Count& c = counts[key];
+        c.cat = cat;
+        c.def = def;
+        ++c.n;
+    };
+    auto firstOf = [&](HwCategory cat) -> const HardwareDef* {
+        for (const auto& h : prj.hardware) if (h.category == cat) return &h;
+        return nullptr;
+    };
     // габарит изделия — чтобы знать, где «внутри» (для корпусов эксцентриков)
     double alo[3] = {1e18, 1e18, 1e18}, ahi[3] = {-1e18, -1e18, -1e18};
     for (const auto& p : g.parts) {
@@ -171,6 +187,35 @@ void applyJoints(const Project& prj, const Assembly& a, GeneratedAssembly& g, st
                 info.edgePartId = E.id;
                 info.type = type;
                 info.length = len;
+                info.key = "joint:" + F.roleKey + "|" + E.roleKey;
+                // замена на этом стыке: тип, позиция каталога, число штук, сторона эксцентрика, удалённые
+                const JointOverride* ov = nullptr;
+                if (auto it = a.jointOverrides.find(info.key); it != a.jointOverrides.end()) ov = &it->second;
+                info.overridden = ov && !ov->empty();
+                if (ov && ov->type == 0) {   // без крепежа (на клей, на уголках — своими силами)
+                    info.type = HwCategory::Other;
+                    g.diag.add(Severity::Info, "joint.none", "Стык «" + E.name + "» — «" + F.name + "»: крепёж убран вручную", E.id);
+                    if (out) out->push_back(info);
+                    continue;
+                }
+                const HwCategory jtype = ov && ov->type > 0 ? HwCategory(ov->type) : type;
+                const HardwareDef* jfd = nullptr;
+                if (const HardwareDef* d = ov ? prj.hardwareDef(ov->defId) : nullptr; d && d->category == jtype) jfd = d;
+                else if (jtype == type) jfd = fd;
+                else jfd = firstOf(jtype);
+                const bool jDefault = jfd == fd;
+                if ((jtype == HwCategory::Cam || jtype == HwCategory::Dowel) && !jfd) {
+                    g.diag.add(Severity::Warning, "joint.def", "Стык «" + E.name + "» — «" + F.name + "»: в каталоге нет позиции «" +
+                                                                   hwCategoryName(jtype) + "» — крепёж не поставлен", E.id);
+                    if (out) out->push_back(info);
+                    continue;
+                }
+                const HardwareDef* jDowel = jtype == HwCategory::Dowel ? jfd : (dowelDef ? dowelDef : (jtype == HwCategory::Cam ? slotDef("dowel") : nullptr));
+                auto jp = [&](const char* key, const char* ruleKey, double def) { return jfd ? jfd->p(key) : rule(ruleKey, def); };
+                info.type = jtype;
+                info.defId = jfd ? jfd->id : Id{};
+                const bool camOut = ov && ov->housing >= 0 ? ov->housing == 1 : camOutsideM;
+                info.camOutside = camOut;
                 if (len < 30) {
                     g.diag.add(Severity::Warning, "joint.short", "Стык «" + E.name + "» — «" + F.name + "» короче 30 мм: крепёж не поставлен", E.id);
                     if (out) out->push_back(info);
@@ -183,7 +228,8 @@ void applyJoints(const Project& prj, const Assembly& a, GeneratedAssembly& g, st
                 const PartFace fOut = fIn == PartFace::A ? PartFace::B : PartFace::A;  // наружная (вход конфирмата)
                 // корпус эксцентрика — на пласти E, обращённой внутрь изделия
                 const bool inPos = (fe.lo[fe.w] + fe.hi[fe.w]) / 2 < (alo[fe.w] + ahi[fe.w]) / 2;
-                const PartFace housingFace = inPos ? PartFace::A : PartFace::B;
+                const PartFace inner = inPos ? PartFace::A : PartFace::B;
+                const PartFace housingFace = camOut ? (inner == PartFace::A ? PartFace::B : PartFace::A) : inner;
                 const std::string base = "joint." + F.roleKey + "." + E.roleKey + "." + std::to_string(k);
                 auto addHole = [&](Part& p, const PartFrame& f, const std::string& key, PartFace face, const double pt[3], double d,
                                    double depth, bool through, const char* purpose) {
@@ -212,29 +258,43 @@ void applyJoints(const Project& prj, const Assembly& a, GeneratedAssembly& g, st
                     }
                     return pos;
                 };
-                const auto ps = positions(len, std::min(edgeOffset, len / 2), pitch);
+                const double jEO = std::min(jp("edgeOffset", "confirmat.edgeOffset", 50), len / 2), jPitch = jp("pitch", "confirmat.pitch", pitch);
+                std::vector<double> ps;
+                if (ov && ov->count > 0) {   // своё число штук — равномерно между отступами от краёв
+                    const int cnt = ov->count;
+                    if (cnt == 1 || len <= 2 * jEO) ps.push_back(len / 2);
+                    else for (int q = 0; q < cnt; ++q) ps.push_back(jEO + (len - 2 * jEO) * q / (cnt - 1));
+                } else {
+                    ps = positions(len, jEO, jPitch);
+                }
                 for (size_t m = 0; m < ps.size(); ++m) {
                     const std::string key = base + "." + std::to_string(m);
-                    if (type == HwCategory::Confirmat) {
-                        const double q = place(lo + ps[m], fp("faceDiameter", "confirmat.faceDiameter", 7), 0, true, fOut,
-                                               fp("edgeDiameter", "confirmat.edgeDiameter", 5), fp("edgeDepth", "confirmat.edgeDepth", 50));
+                    info.at.push_back(ps[m]);
+                    const bool gone = ov && ov->removed.count(int(m));
+                    info.removed.push_back(gone);
+                    if (gone) continue;
+                    if (jtype == HwCategory::Confirmat) {
+                        const double q = place(lo + ps[m], jp("faceDiameter", "confirmat.faceDiameter", 7), 0, true, fOut,
+                                               jp("edgeDiameter", "confirmat.edgeDiameter", 5), jp("edgeDepth", "confirmat.edgeDepth", 50));
                         double pt[3]; pt[k] = plane; pt[line] = q; pt[fe.w] = mid;
-                        addHole(F, ff, key, fOut, pt, fp("faceDiameter", "confirmat.faceDiameter", 7), 0, true, "конфирмат");
-                        addHole(E, fe, key, eFace, pt, fp("edgeDiameter", "confirmat.edgeDiameter", 5),
-                                fp("edgeDepth", "confirmat.edgeDepth", 50), false, "конфирмат");
+                        addHole(F, ff, key, fOut, pt, jp("faceDiameter", "confirmat.faceDiameter", 7), 0, true, "конфирмат");
+                        addHole(E, fe, key, eFace, pt, jp("edgeDiameter", "confirmat.edgeDiameter", 5),
+                                jp("edgeDepth", "confirmat.edgeDepth", 50), false, "конфирмат");
                         ++confirmats;
-                    } else if (type == HwCategory::Cam) {
-                        const double q = place(lo + ps[m], fd->p("boltDiameter"), fd->p("boltDepth"), false, fIn, fd->p("edgeDiameter"), fd->p("edgeDepth"));
+                        countUp(HwCategory::Confirmat, jfd, jDefault);
+                    } else if (jtype == HwCategory::Cam) {
+                        const double q = place(lo + ps[m], jfd->p("boltDiameter"), jfd->p("boltDepth"), false, fIn, jfd->p("edgeDiameter"), jfd->p("edgeDepth"));
                         double pt[3]; pt[k] = plane; pt[line] = q; pt[fe.w] = mid;
-                        addHole(F, ff, key + ".bolt", fIn, pt, fd->p("boltDiameter"), fd->p("boltDepth"), false, "стержень эксцентрика");
-                        addHole(E, fe, key + ".rod", eFace, pt, fd->p("edgeDiameter"), fd->p("edgeDepth"), false, "стержень эксцентрика");
+                        addHole(F, ff, key + ".bolt", fIn, pt, jfd->p("boltDiameter"), jfd->p("boltDepth"), false, "стержень эксцентрика");
+                        addHole(E, fe, key + ".rod", eFace, pt, jfd->p("edgeDiameter"), jfd->p("edgeDepth"), false, "стержень эксцентрика");
                         double hp[3] = {pt[0], pt[1], pt[2]};
-                        hp[k] += eHi ? -fd->p("housingOffset") : fd->p("housingOffset");  // внутрь детали E
-                        addHole(E, fe, key + ".cam", housingFace, hp, fd->p("housingDiameter"), fd->p("housingDepth"), false, "эксцентрик");
+                        hp[k] += eHi ? -jfd->p("housingOffset") : jfd->p("housingOffset");  // внутрь детали E
+                        addHole(E, fe, key + ".cam", housingFace, hp, jfd->p("housingDiameter"), jfd->p("housingDepth"), false, "эксцентрик");
                         ++cams;
+                        countUp(HwCategory::Cam, jfd, jDefault);
                         // шкант рядом — фиксирует положение
-                        if (dowelDef) {
-                            const double dd = dowelDef->p("diameter");
+                        if (jDowel) {
+                            const double dd = jDowel->p("diameter");
                             bool placed = false;
                             for (double dv : {32.0, -32.0, 48.0, -48.0, 24.0, -24.0}) {
                                 const double dq = q + dv;
@@ -242,12 +302,13 @@ void applyJoints(const Project& prj, const Assembly& a, GeneratedAssembly& g, st
                                 double dp[3] = {pt[0], pt[1], pt[2]};
                                 dp[line] = dq;
                                 const Spot sf = toFace(F, ff, fIn, dp), se = toFace(E, fe, eFace, dp);
-                                if (clashes(F, fIn, sf.p1, sf.p2, dd, dowelDef->p("faceDepth"), false) ||
-                                    clashes(E, eFace, se.p1, se.p2, dd, dowelDef->p("edgeDepth"), false))
+                                if (clashes(F, fIn, sf.p1, sf.p2, dd, jDowel->p("faceDepth"), false) ||
+                                    clashes(E, eFace, se.p1, se.p2, dd, jDowel->p("edgeDepth"), false))
                                     continue;
-                                addHole(F, ff, key + ".dowel", fIn, dp, dd, dowelDef->p("faceDepth"), false, "шкант");
-                                addHole(E, fe, key + ".dowel", eFace, dp, dd, dowelDef->p("edgeDepth"), false, "шкант");
+                                addHole(F, ff, key + ".dowel", fIn, dp, dd, jDowel->p("faceDepth"), false, "шкант");
+                                addHole(E, fe, key + ".dowel", eFace, dp, dd, jDowel->p("edgeDepth"), false, "шкант");
                                 ++dowels;
+                                countUp(HwCategory::Dowel, jDowel, jDowel == dowelDef);
                                 placed = true;
                                 break;
                             }
@@ -255,11 +316,12 @@ void applyJoints(const Project& prj, const Assembly& a, GeneratedAssembly& g, st
                                 g.diag.add(Severity::Info, "joint.dowel", "Стык «" + E.name + "» — «" + F.name + "»: нет места для шканта рядом с эксцентриком", E.id);
                         }
                     } else {  // только шканты (на клей)
-                        const double q = place(lo + ps[m], fd->p("diameter"), fd->p("faceDepth"), false, fIn, fd->p("diameter"), fd->p("edgeDepth"));
+                        const double q = place(lo + ps[m], jfd->p("diameter"), jfd->p("faceDepth"), false, fIn, jfd->p("diameter"), jfd->p("edgeDepth"));
                         double pt[3]; pt[k] = plane; pt[line] = q; pt[fe.w] = mid;
-                        addHole(F, ff, key, fIn, pt, fd->p("diameter"), fd->p("faceDepth"), false, "шкант");
-                        addHole(E, fe, key, eFace, pt, fd->p("diameter"), fd->p("edgeDepth"), false, "шкант");
+                        addHole(F, ff, key, fIn, pt, jfd->p("diameter"), jfd->p("faceDepth"), false, "шкант");
+                        addHole(E, fe, key, eFace, pt, jfd->p("diameter"), jfd->p("edgeDepth"), false, "шкант");
                         ++dowels;
+                        countUp(HwCategory::Dowel, jfd, jDefault);
                     }
                     ++info.fasteners;
                 }
@@ -269,12 +331,23 @@ void applyJoints(const Project& prj, const Assembly& a, GeneratedAssembly& g, st
 
     // ---------- полкодержатели: под фактическое положение съёмных полок ----------
     const HardwareDef* sp = slotDef("shelfPin");
-    const double spD = sp ? sp->p("diameter") : rule("shelfpin.diameter", 5), spDepth = sp ? sp->p("depth") : rule("shelfpin.depth", 10);
+    const double spD0 = sp ? sp->p("diameter") : rule("shelfpin.diameter", 5), spDepth0 = sp ? sp->p("depth") : rule("shelfpin.depth", 10);
     const double spEO = rule("shelfpin.edgeOffset", 37);
     int pins = 0;
+    std::map<const HardwareDef*, int> otherPins;   // полкодержатели, заменённые у отдельных полок
     for (size_t i = 0; i < n; ++i) {
         const Part& sh = g.parts[i];
         if (sh.role != PartRole::Shelf || sh.custom) continue;
+        // замена у этой полки: без полкодержателей или другая позиция каталога
+        const JointOverride* pov = nullptr;
+        if (auto it = a.jointOverrides.find("pins:" + sh.roleKey); it != a.jointOverrides.end()) pov = &it->second;
+        if (pov && pov->type == 0) {
+            g.diag.add(Severity::Info, "shelf.noPins", "«" + sh.name + "»: полкодержатели убраны вручную", sh.id);
+            continue;
+        }
+        const HardwareDef* pd = pov ? prj.hardwareDef(pov->defId) : nullptr;
+        if (pd && pd->category != HwCategory::ShelfPin) pd = nullptr;
+        const double spD = pd ? pd->p("diameter") : spD0, spDepth = pd ? pd->p("depth") : spDepth0;
         const PartFrame fs = partFrame(sh);
         const double z = fs.lo[2] - spD / 2 - 1;
         for (int side = 0; side < 2; ++side) {
@@ -317,7 +390,8 @@ void applyJoints(const Project& prj, const Assembly& a, GeneratedAssembly& g, st
                 op.depth = spDepth;
                 op.purpose = "полкодержатель";
                 w.ops.push_back(op);
-                ++pins;
+                if (pd && pd != sp) ++otherPins[pd];
+                else ++pins;
             }
         }
     }
@@ -335,10 +409,13 @@ void applyJoints(const Project& prj, const Assembly& a, GeneratedAssembly& g, st
         h.price = d ? d->price : 0;
         g.hardware.push_back(h);
     };
-    hw(HardwareKind::Confirmat, "confirmat", type == HwCategory::Confirmat ? fd : nullptr, "Конфирмат 7×50", confirmats);
-    hw(HardwareKind::Confirmat, "cam", type == HwCategory::Cam ? fd : nullptr, "Эксцентриковая стяжка", cams);
-    hw(HardwareKind::Confirmat, "dowel", dowelDef, "Шкант 8×30", dowels);
+    for (const auto& [key, c] : counts) {
+        const char* fallback = c.cat == HwCategory::Cam ? "Эксцентриковая стяжка" : c.cat == HwCategory::Dowel ? "Шкант 8×30" : "Конфирмат 7×50";
+        const HardwareDef* d = c.def && c.def->category == c.cat ? c.def : nullptr;
+        hw(HardwareKind::Confirmat, key.c_str(), d, fallback, c.n);
+    }
     hw(HardwareKind::ShelfPin, "shelfpin", sp, "Полкодержатель 5 мм", pins);
+    for (const auto& [d, q] : otherPins) hw(HardwareKind::ShelfPin, ("shelfpin." + d->id).c_str(), d, "Полкодержатель", q);
     if (confirmats + cams + dowels > 0) {
         std::string s = "Соединения: ";
         if (confirmats) s += "конфирматов " + std::to_string(confirmats) + " ";

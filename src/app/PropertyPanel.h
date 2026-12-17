@@ -59,6 +59,7 @@ private:
     SceneController* ctl_;
     QString id_;
     QScrollArea* scroll_;
+    int pendingScroll_ = -1;
     QWidget* body_ = nullptr;
     QVBoxLayout* lay_ = nullptr;
     QString zoneAsm_, zone_;

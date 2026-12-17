@@ -186,6 +186,16 @@ Id insertTemplate(Project& prj, const AssemblyTemplate& t, double x, double y, s
         for (auto& [k, e] : a.overrides) { std::string kk = k; remap(kk); ov[kk] = e; }
         a.overrides = std::move(ov);
     }
+    {   // замены крепежа: ключи «joint:<деталь>|<деталь>», «pins:<полка>» — со своими деталями новые id
+        std::map<std::string, JointOverride> jo;
+        for (auto& [k, v] : a.jointOverrides) {
+            std::string kk = k;
+            for (const auto& [from, to] : keyMap)
+                for (size_t pos = kk.find(from); pos != std::string::npos; pos = kk.find(from, pos + to.size())) kk.replace(pos, from.size(), to);
+            jo[kk] = v;
+        }
+        a.jointOverrides = std::move(jo);
+    }
     a.kitchenRow.clear();   // ряд исходного проекта здесь не существует
     a.hiddenParts.clear();
     a.id = newId();

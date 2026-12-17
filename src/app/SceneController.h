@@ -85,7 +85,9 @@ public:
     bool setFreeformSlots(const Id& asmId, const std::vector<HardwareSlot>& hwSlots, const std::map<std::string, Id>& choice);
     bool setDesignToCurrent(const Id& asmId);                // текущий размер свободной модели — проектный (основа растяжения)
     int updateComponentsFromLibrary(std::vector<std::string>* notes);
-    void setComponentSource(const Id& defId, const std::string& libFile, const std::string& group);   // без истории: откуда взят
+    // замена крепежа стыка / полкодержателей полки (пустая замена — как в изделии)
+    bool setJointOverride(const Id& asmId, const std::string& key, const JointOverride& o);
+        void setComponentSource(const Id& defId, const std::string& libFile, const std::string& group);   // без истории: откуда взят
     // свободная модель другого размера: перед правкой своих панелей их текущая геометрия становится основой
     void rebaseFreeform(Assembly& a);
     bool setKitchenRow(const Id& rowId, const KitchenRowData& d, const std::string& label);

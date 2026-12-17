@@ -193,6 +193,7 @@ struct FrontLook {
     double frame = 70;                                  // ширина рамки / отступ фрезеровки
     Id glassId;                                         // стекло рамочного фасада (пусто — первое стекло библиотеки)
     Id liftId;                                          // откидной: подъёмник (пусто — подбор по массе и высоте)
+    Id hingeId;                                         // петли этого фасада (пусто — по изделию; kNoHardware — без петель)
     Id componentId;                                     // свой фасад из библиотеки (место «фасад»); пусто — по виду style
     std::map<std::string, Id> hwChoice;
 };
@@ -225,6 +226,7 @@ struct Front {
 struct ConstructionMethod {
     Id id;
     std::string name = "Стандарт";
+    bool camOutside = false;   // корпус эксцентрика — на наружной пласти детали (иначе — на обращённой внутрь изделия)
     enum class Mount { Between, Over, Rails };     // между боковинами, на/под боковинами, царги (крыша нижних модулей кухни)
     Mount top = Mount::Between, bottom = Mount::Between;
     enum class Back { Overlay, Groove, None };     // задняя стенка накладная, в паз, без неё
@@ -309,6 +311,21 @@ struct PartOverride {
     bool empty() const { return materialId.empty() && !edgesSet && !hasOps(); }
 };
 
+// «Без фурнитуры» в выборе позиции: петли, подъёмник, ручка, направляющие, полкодержатели не ставятся
+inline const char* const kNoHardware = "none";
+
+// Замена крепежа на стыке двух деталей (ключ «joint:<пласть>|<торец>») или полкодержателей полки («pins:<полка>»):
+// тип (−1 — как в изделии, 0 — без крепежа, иначе HwCategory), позиция каталога, число штук, сторона корпуса
+// эксцентрика (−1 — по методу, 0 — внутрь, 1 — снаружи) и удалённые штуки (номера по шву).
+struct JointOverride {
+    int type = -1;
+    Id defId;
+    int count = 0;           // 0 — по шагу правил
+    int housing = -1;
+    std::set<int> removed;
+    bool empty() const { return type < 0 && defId.empty() && count <= 0 && housing < 0 && removed.empty(); }
+};
+
 // Своя деталь, добавленная вручную в изделие
 struct CustomPart {
     Id id;
@@ -361,6 +378,7 @@ struct Assembly {
     std::vector<CustomPart> customParts;        // свободные детали, не делящие ниш
     std::map<std::string, Id> hardwareSlots;    // замена фурнитуры метода для этого изделия (пусто — как в методе)
     std::vector<PartMate> mates;                // связи «точка к точке» (для свободных деталей)
+    std::map<std::string, JointOverride> jointOverrides;   // замены крепежа стыков и полкодержателей
     // кухня: модуль — тип и ряд; ряд — состав и настройки
     KitchenModule module = KitchenModule::None;
     Id kitchenRow;
@@ -589,11 +607,27 @@ struct ZoneBox {
     int depth = 0;         // уровень в дереве (0 — корень)
 };
 
+// Стык двух деталей с крепежом (applyJoints): для свойств детали — замена и удаление крепежа
+struct JointInfo {
+    Id facePartId;      // деталь, в пласть которой входит крепёж («стенка»)
+    Id edgePartId;      // деталь, торец которой упирается («полка», «крыша»)
+    HwCategory type = HwCategory::Confirmat;
+    int fasteners = 0;  // сколько единиц крепежа
+    double length = 0;  // длина стыка
+    std::string key;    // «joint:<пласть>|<торец>» — ключ замены в Assembly::jointOverrides
+    Id defId;           // позиция каталога (пусто — по правилам)
+    bool overridden = false;
+    std::vector<double> at;      // положение каждой штуки вдоль шва, мм (все, включая удалённые)
+    std::vector<bool> removed;   // удалена вручную
+    bool camOutside = false;
+};
+
 struct GeneratedAssembly {
     Id assemblyId;
     std::vector<ZoneBox> zones;
     std::vector<Part> parts;
     std::vector<HardwareItem> hardware;
+    std::vector<JointInfo> joints;       // стыки с крепежом (ключи замен — Assembly::jointOverrides)
     Diagnostics diag;
     // Описание «как пересчиталось» — для показа пользователю
     std::vector<std::string> notes;

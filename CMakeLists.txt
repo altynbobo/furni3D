@@ -71,7 +71,7 @@ endif()
 
 if(F3D_BUILD_TESTS)
   enable_testing()
-  foreach(t test_expression test_cabinet test_projectfile test_geometry test_snap test_room test_drawing test_edits test_templates test_hardware test_joints test_mates test_layout test_fronts test_drawers test_kitchen test_edges test_acceptance3 test_modules test_components)
+  foreach(t test_expression test_cabinet test_projectfile test_geometry test_snap test_room test_drawing test_edits test_templates test_hardware test_joints test_mates test_layout test_fronts test_drawers test_kitchen test_edges test_acceptance3 test_modules test_components test_hwedit)
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE f3d_geom f3d_io)
     add_test(NAME ${t} COMMAND ${t})

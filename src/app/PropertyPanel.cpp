@@ -1,4 +1,5 @@
 #include "PropertyPanel.h"
+#include <QFrame>
 #include "io/Templates.h"
 
 #include <QDialog>
@@ -30,6 +31,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QTableWidget>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -94,6 +96,12 @@ PropertyPanel::PropertyPanel(SceneController* ctl, QWidget* parent) : QWidget(pa
     scroll_->setWidgetResizable(true);
     scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     scroll_->setFrameShape(QFrame::NoFrame);
+    connect(scroll_->verticalScrollBar(), &QScrollBar::rangeChanged, this, [this](int, int mx) {
+        if (pendingScroll_ > 0 && mx >= pendingScroll_) {
+            scroll_->verticalScrollBar()->setValue(pendingScroll_);
+            pendingScroll_ = -1;
+        }
+    });
     l->addWidget(scroll_);
     showObject({});
 }
@@ -107,8 +115,16 @@ void PropertyPanel::clear() {
 }
 
 void PropertyPanel::showObject(const QString& id) {
+    // тот же объект после правки — прокрутка остаётся на месте (длинные списки: соединения, ниши)
+    const bool same = id == id_;
+    const int keepScroll = same ? scroll_->verticalScrollBar()->value() : -1;
+    // ставится, когда панель дорастёт до прежней высоты (rangeChanged); повторная пересборка подряд её не затирает
+    if (!same) pendingScroll_ = -1;
+    else if (keepScroll > 0) pendingScroll_ = keepScroll;
     id_ = id;
     clear();
+    if (keepScroll > 0)
+        QTimer::singleShot(400, this, [this] { pendingScroll_ = -1; });   // не прыгать позже, если панель стала короче
     const std::string sid = id.toStdString();
     const Project& prj = ctl_->project();
     if (const Assembly* a = prj.assembly(sid)) buildAssembly(*a);
@@ -1084,6 +1100,19 @@ void PropertyPanel::buildFrontEditor(const Assembly& a, const Front& f, QFormLay
         if (f.kind == FrontKind::Door)
             combo("Петли:", {"Авто", "Слева", "Справа"}, f.hinge == HingeSide::Left ? 1 : f.hinge == HingeSide::Right ? 2 : 0,
                   [](Front& n, int i) { n.hinge = i == 1 ? HingeSide::Left : i == 2 ? HingeSide::Right : HingeSide::Auto; });
+        if (f.kind != FrontKind::Fixed) {   // какие петли у этого фасада: своя позиция или без петель
+            auto* hc = new QComboBox;
+            hc->addItem("Как в изделии (по наложению)", QString());
+            for (const auto& h : prj.hardware) if (h.category == HwCategory::Hinge) hc->addItem(Q(h.name), Q(h.id));
+            hc->addItem("— без петель —", QString(kNoHardware));
+            hc->setCurrentIndex(std::max(0, hc->findData(Q(L.hingeId))));
+            hc->setEnabled(!locked);
+            connect(hc, &QComboBox::activated, this, [apply, hc](int) {
+                const Id id = hc->currentData().toString().toStdString();
+                apply([&](Front& n) { n.look.hingeId = id; });
+            });
+            ff->addRow("Модель петель:", hc);
+        }
     }
     if (f.kind == FrontKind::Drawer) {
         // ящик: направляющие (они же задают тип короба), длина, высота короба, нагрузка
@@ -1091,6 +1120,7 @@ void PropertyPanel::buildFrontEditor(const Assembly& a, const Front& f, QFormLay
         rc->addItem("Как в изделии", QString());
         for (const auto& h : prj.hardware)
             if (h.category == HwCategory::Runner) rc->addItem(Q(h.name), Q(h.id));
+        rc->addItem("— без направляющих —", QString(kNoHardware));
         rc->setCurrentIndex(std::max(0, rc->findData(Q(f.drawer.runnerId))));
         rc->setEnabled(!locked);
         connect(rc, &QComboBox::activated, this, [apply, rc](int) {
@@ -1145,6 +1175,7 @@ void PropertyPanel::buildFrontEditor(const Assembly& a, const Front& f, QFormLay
         hc->addItem("Как в изделии", QString());
         for (const auto& h : prj.hardware)
             if (h.category == HwCategory::Handle) hc->addItem(Q(h.name), Q(h.id));
+        hc->addItem("— без ручки —", QString(kNoHardware));
         hc->setCurrentIndex(std::max(0, hc->findData(Q(L.handleId))));
         hc->setEnabled(!locked);
         connect(hc, &QComboBox::activated, this, [apply, hc](int) {
@@ -1188,6 +1219,7 @@ void PropertyPanel::buildFrontEditor(const Assembly& a, const Front& f, QFormLay
         lc->addItem("Подбор по массе и высоте", QString());
         for (const auto& h : prj.hardware)
             if (h.category == HwCategory::Lift) lc->addItem(Q(h.name), Q(h.id));
+        lc->addItem("— без подъёмника —", QString(kNoHardware));
         lc->setCurrentIndex(std::max(0, lc->findData(Q(L.liftId))));
         lc->setEnabled(!locked);
         connect(lc, &QComboBox::activated, this, [apply, lc](int) {
@@ -1501,6 +1533,11 @@ bool editMethodDialog(QWidget* parent, ConstructionMethod& m, const Project& prj
     num("Зазор под направляющую:", m.runnerGap, 0, 30);
     num("Короб ниже фасада на:", m.drawerBoxReduce, 0, 200);
     num("Мин. ниша в свету:", m.minZone, 30, 500);
+    auto* camOut = new QComboBox;
+    camOut->addItems({"Внутрь изделия (не видно снаружи)", "Снаружи (на наружной пласти)"});
+    camOut->setCurrentIndex(m.camOutside ? 1 : 0);
+    camOut->setToolTip("С какой пласти детали сверлится корпус эксцентрика; на отдельном стыке — в свойствах детали");
+    f->addRow("Эксцентрик, корпус:", camOut);
     // правила кромления: кромка по видимости торца
     std::vector<std::pair<std::string, QComboBox*>> edgeBoxes;
     auto* eh = new QLabel("<b>Правила кромления</b> — класс торца определяется по готовому изделию: смотрит вперёд — лицевой; "
@@ -1528,6 +1565,7 @@ bool editMethodDialog(QWidget* parent, ConstructionMethod& m, const Project& prj
     m.plinth = ConstructionMethod::Plinth(plinth->currentIndex());
     m.fronts = ConstructionMethod::Fronts(fronts->currentIndex());
     m.backSplit = split->isChecked();
+    m.camOutside = camOut->currentIndex() == 1;
     for (auto& [sb, v] : nums) *v = sb->value();
     for (auto& [cls, cb] : edgeBoxes) m.edges[cls] = cb->currentData().toString().toStdString();
     return true;
@@ -1809,6 +1847,142 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
     }
     if (locked) f->addRow(new QLabel("Изделие заблокировано — правка недоступна"));
     lay_->addWidget(box);
+
+    // ---- соединения детали: крепёж каждого стыка — тип, позиция, число, сторона эксцентрика, удалить штуку ----
+    if (a) {
+        std::vector<const JointInfo*> js;
+        for (const auto& j : g.joints) if (j.facePartId == p.id || j.edgePartId == p.id) js.push_back(&j);
+        const bool shelfPins = p.role == PartRole::Shelf && !p.custom;
+        if (!js.empty() || shelfPins) {
+            auto* jsec = new Section(QString("Соединения (%1)").arg(js.size()), true);
+            auto* jl = new QVBoxLayout(jsec->body());
+            jl->setContentsMargins(4, 0, 4, 0);
+            const Id aid = a->id;
+            auto nameOf = [&](const Id& id) {
+                for (const auto& q : g.parts) if (q.id == id) return Q(q.name);
+                return QString("?");
+            };
+            static const HwCategory types[] = {HwCategory::Confirmat, HwCategory::Cam, HwCategory::Dowel};
+            for (const JointInfo* j : js) {
+                const JointOverride cur = [&] {
+                    auto it = a->jointOverrides.find(j->key);
+                    return it == a->jointOverrides.end() ? JointOverride{} : it->second;
+                }();
+                const std::string key = j->key;
+                auto set = [this, aid, key, cur](std::function<void(JointOverride&)> fn) {
+                    JointOverride o = cur;
+                    fn(o);
+                    QTimer::singleShot(0, this, [=] { ctl_->setJointOverride(aid, key, o); });
+                };
+                auto* box = new QFrame;
+                box->setFrameShape(QFrame::StyledPanel);
+                auto* jf = new QFormLayout(box);
+                jf->setContentsMargins(6, 4, 6, 4);
+                const Id other = j->facePartId == p.id ? j->edgePartId : j->facePartId;
+                auto* head = new QLabel("<b>" + (j->facePartId == p.id ? QString("Торец «%1» в эту деталь") : QString("В пласть «%1»")).arg(nameOf(other).toHtmlEscaped()) +
+                                        "</b> · шов " + mm(j->length) + " мм" + (j->overridden ? " · <span style='color:#e0a040'>изменён</span>" : QString()));
+                head->setWordWrap(true);
+                jf->addRow(head);
+                // тип
+                auto* tc = new QComboBox;
+                tc->addItem("Как в изделии", -1);
+                for (HwCategory t : types) tc->addItem(hwCategoryName(t), int(t));
+                tc->addItem("— без крепежа —", 0);
+                tc->setCurrentIndex(std::max(0, tc->findData(cur.type)));
+                tc->setEnabled(!locked);
+                connect(tc, &QComboBox::activated, this, [tc, set](int) {
+                    const int v = tc->currentData().toInt();
+                    set([&](JointOverride& o) { o.type = v; o.defId.clear(); o.removed.clear(); });
+                });
+                jf->addRow("Крепёж:", tc);
+                if (j->type == HwCategory::Other) { jl->addWidget(box); continue; }
+                // позиция каталога этой категории
+                auto* dc = new QComboBox;
+                dc->addItem("По умолчанию", QString());
+                for (const auto& h : prj.hardware) if (h.category == j->type) dc->addItem(Q(h.name), Q(h.id));
+                dc->setCurrentIndex(std::max(0, dc->findData(Q(cur.defId))));
+                dc->setEnabled(!locked);
+                connect(dc, &QComboBox::activated, this, [dc, set, t = int(j->type)](int) {
+                    const Id v = dc->currentData().toString().toStdString();
+                    set([&](JointOverride& o) { o.defId = v; if (!v.empty() && o.type < 0) o.type = t; });
+                });
+                jf->addRow("Позиция:", dc);
+                // число штук
+                auto* cn = new QSpinBox;
+                cn->setRange(0, 50);
+                cn->setSpecialValueText(QString("по шагу (%1)").arg(j->at.size()));
+                cn->setValue(cur.count);
+                cn->setKeyboardTracking(false);
+                cn->setEnabled(!locked);
+                connect(cn, &QSpinBox::valueChanged, this, [set](int v) { set([&](JointOverride& o) { o.count = v; o.removed.clear(); }); });
+                jf->addRow("Штук:", cn);
+                if (j->type == HwCategory::Cam) {
+                    auto* hc = new QComboBox;
+                    hc->addItem(QString("По методу (%1)").arg(prj.methodOf(*a).camOutside ? "снаружи" : "внутрь"), -1);
+                    hc->addItem("Внутрь изделия", 0);
+                    hc->addItem("Снаружи", 1);
+                    hc->setCurrentIndex(std::max(0, hc->findData(cur.housing)));
+                    hc->setEnabled(!locked);
+                    connect(hc, &QComboBox::activated, this, [hc, set](int) {
+                        const int v = hc->currentData().toInt();
+                        set([&](JointOverride& o) { o.housing = v; });
+                    });
+                    jf->addRow("Корпус эксцентрика:", hc);
+                }
+                // отдельные штуки: щелчок — убрать / вернуть
+                auto* row = new QWidget;
+                auto* fl = new QHBoxLayout(row);
+                fl->setContentsMargins(0, 0, 0, 0);
+                fl->setSpacing(2);
+                for (size_t m = 0; m < j->at.size(); ++m) {
+                    const bool gone = m < j->removed.size() && j->removed[m];
+                    auto* b = new QToolButton;
+                    b->setText(gone ? QString("✕%1").arg(m + 1) : QString::number(m + 1));
+                    b->setToolTip(QString("№%1 на %2 мм от начала шва — %3").arg(m + 1).arg(mm(j->at[m])).arg(gone ? "убран; щелчок — вернуть" : "щелчок — убрать"));
+                    if (gone) b->setStyleSheet("color: #e05050");
+                    b->setEnabled(!locked);
+                    const int idx = int(m);
+                    connect(b, &QToolButton::clicked, this, [set, idx, gone] {
+                        set([&](JointOverride& o) { if (gone) o.removed.erase(idx); else o.removed.insert(idx); });
+                    });
+                    fl->addWidget(b);
+                }
+                fl->addStretch(1);
+                jf->addRow("Штуки:", row);
+                if (j->overridden) {
+                    auto* rs = new QPushButton("↺ Как в изделии");
+                    rs->setEnabled(!locked);
+                    connect(rs, &QPushButton::clicked, this, [this, aid, key] {
+                        QTimer::singleShot(0, this, [=] { ctl_->setJointOverride(aid, key, JointOverride{}); });
+                    });
+                    jf->addRow(rs);
+                }
+                jl->addWidget(box);
+            }
+            if (shelfPins) {   // полкодержатели этой полки
+                const std::string key = "pins:" + p.roleKey;
+                JointOverride cur;
+                if (auto it = a->jointOverrides.find(key); it != a->jointOverrides.end()) cur = it->second;
+                auto* pc = new QComboBox;
+                pc->addItem("Как в изделии", QString());
+                for (const auto& h : prj.hardware) if (h.category == HwCategory::ShelfPin) pc->addItem(Q(h.name), Q(h.id));
+                pc->addItem("— без полкодержателей —", QString(kNoHardware));
+                pc->setCurrentIndex(cur.type == 0 ? pc->count() - 1 : std::max(0, pc->findData(Q(cur.defId))));
+                pc->setEnabled(!locked);
+                connect(pc, &QComboBox::activated, this, [this, pc, aid, key](int) {
+                    const QString v = pc->currentData().toString();
+                    JointOverride o;
+                    if (v == kNoHardware) o.type = 0;
+                    else o.defId = v.toStdString();
+                    QTimer::singleShot(0, this, [=] { ctl_->setJointOverride(aid, key, o); });
+                });
+                auto* pf = new QFormLayout;
+                pf->addRow("Полкодержатели:", pc);
+                jl->addLayout(pf);
+            }
+            lay_->addWidget(jsec);
+        }
+    }
 
     // ---- связь «точка к точке» ----
     if (a) {

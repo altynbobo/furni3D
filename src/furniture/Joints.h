@@ -8,13 +8,7 @@
 
 namespace f3d {
 
-struct JointInfo {
-    Id facePartId;      // деталь, в пласть которой входит крепёж («стенка»)
-    Id edgePartId;      // деталь, торец которой упирается («полка», «крыша»)
-    HwCategory type = HwCategory::Confirmat;
-    int fasteners = 0;  // сколько единиц крепежа
-    double length = 0;  // длина стыка
-};
+// JointInfo — в Model.h (результат пересчёта хранит найденные стыки)
 
 // Поставить крепёж на все стыки изделия; joints — что найдено (для свойств и тестов)
 void applyJoints(const Project& prj, const Assembly& a, GeneratedAssembly& g, std::vector<JointInfo>* joints = nullptr);

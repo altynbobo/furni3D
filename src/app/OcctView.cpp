@@ -1289,6 +1289,25 @@ void OcctView::finishGuideDrag(double shift) {
 void OcctView::mousePressEvent(QMouseEvent* e) {
     if (view_.IsNull()) return;
     const Graphic3d_Vec2i pos = pixelPos(this, e->position());
+    // ручка растяжения свободной детали: захват ближайшей (в пределах 12 px)
+    if (e->button() == Qt::LeftButton && !rHandles_.empty() && !zoneMode_ && guideTool_ == GuideTool::None && !ruler_) {
+        int best = -1;
+        double bd = 12 * devicePixelRatioF();
+        for (size_t i = 0; i < rHandles_.size(); ++i) {
+            Standard_Integer px, py;
+            view_->Convert(rHandles_[i].p.X(), rHandles_[i].p.Y(), rHandles_[i].p.Z(), px, py);
+            const double d = std::hypot(px - pos.x(), py - pos.y());
+            if (d < bd) { bd = d; best = int(i); }
+        }
+        if (best >= 0) {
+            rActive_ = best;
+            rPress_ = pos;
+            rLo_ = resizeBox_.lo[rHandles_[size_t(best)].axis];
+            rHi_ = resizeBox_.hi[rHandles_[size_t(best)].axis];
+            setFocus();
+            return;
+        }
+    }
     // Режим «Ниши»: щелчок по нише — выбор, правый — меню действий (средняя кнопка — вращение, как обычно)
     if (zoneMode_ && (e->button() == Qt::LeftButton || e->button() == Qt::RightButton) && guideTool_ == GuideTool::None && !ruler_) {
         double l[3];
@@ -1497,6 +1516,17 @@ void OcctView::mousePressEvent(QMouseEvent* e) {
 
 void OcctView::mouseReleaseEvent(QMouseEvent* e) {
     if (view_.IsNull()) return;
+    if (rActive_ >= 0 && e->button() == Qt::LeftButton) {
+        const int ax = rHandles_[size_t(rActive_)].axis;
+        const bool moved = std::fabs(rLo_ - resizeBox_.lo[ax]) > 0.05 || std::fabs(rHi_ - resizeBox_.hi[ax]) > 0.05;
+        rActive_ = -1;
+        if (!rPreview_.IsNull()) { ctx_->Remove(rPreview_, false); rPreview_.Nullify(); }
+        emit dragInfo(QString());
+        if (moved) emit partResized(resizePart_, ax, rLo_, rHi_);
+        view_->Invalidate();
+        update();
+        return;
+    }
     if (dragCandidate_ && e->button() == Qt::LeftButton && guideShapes_.contains(dragTop_)) {
         dragCandidate_ = false;
         if (guideDrag_) finishGuideDrag(guideShift_);
@@ -1580,6 +1610,14 @@ void OcctView::announceActiveDim() {
 }
 
 void OcctView::keyPressEvent(QKeyEvent* e) {
+    if (rActive_ >= 0 && e->key() == Qt::Key_Escape) {   // отмена растяжения
+        rActive_ = -1;
+        if (!rPreview_.IsNull()) { ctx_->Remove(rPreview_, false); rPreview_.Nullify(); }
+        emit dragInfo(QString());
+        view_->Invalidate();
+        update();
+        return;
+    }
     // Размер до соседа с клавиатуры (как в Базисе): Tab — выбрать размерную линию, ввести число, Enter
     if (!partDrag_ && !zoneMode_ && !distPart_.isEmpty() && !autoInfo_.empty() && selectedOwners().contains(distPart_)) {
         const int n = int(autoInfo_.size());
@@ -1802,6 +1840,64 @@ void OcctView::keyPressEvent(QKeyEvent* e) {
 void OcctView::mouseMoveEvent(QMouseEvent* e) {
     if (view_.IsNull()) return;
     const Graphic3d_Vec2i pos = pixelPos(this, e->position());
+    if (rActive_ >= 0 && (e->buttons() & Qt::LeftButton)) {
+        const RHandle& h = rHandles_[size_t(rActive_)];
+        const int ax = h.axis;
+        // смещение мыши вдоль оси изделия: проекция оси на экран (100 мм)
+        double q[3] = {h.a[0], h.a[1], h.a[2]};
+        q[ax] += 100;
+        const gp_Pnt a0 = h.p;
+        const gp_Pnt a1 = asmToWorld(resizeAsm_, q[0], q[1], q[2]);
+        Standard_Integer x0, y0, x1, y1;
+        view_->Convert(a0.X(), a0.Y(), a0.Z(), x0, y0);
+        view_->Convert(a1.X(), a1.Y(), a1.Z(), x1, y1);
+        const double vx = x1 - x0, vy = y1 - y0, vv = vx * vx + vy * vy;
+        if (vv < 4) return;   // ось смотрит в экран — тянуть нельзя
+        const double t = ((pos.x() - rPress_.x()) * vx + (pos.y() - rPress_.y()) * vy) / vv * 100;
+        double face = (h.side ? resizeBox_.hi[ax] : resizeBox_.lo[ax]) + t;
+        QString how;
+        const Qt::KeyboardModifiers mods = e->modifiers();
+        if ((mods & Qt::ControlModifier) && !(mods & Qt::AltModifier)) {
+            const double g = gridStep_ > 0 ? gridStep_ : 10.0;
+            face = std::round(face / g) * g;
+            how = "по сетке";
+        } else if (!(mods & Qt::AltModifier)) {   // магнит: к граням соседних деталей, перекрывающих по двум другим осям
+            const double tol = std::max(3.0, std::fabs(100.0 / std::sqrt(vv)) * 10 * devicePixelRatioF());
+            double best = tol;
+            for (const auto& b : resizeOthers_) {
+                bool over = true;
+                for (int j = 0; j < 3; ++j)
+                    if (j != ax && !(resizeBox_.lo[j] < b.hi[j] + 1 && b.lo[j] - 1 < resizeBox_.hi[j])) over = false;
+                if (!over) continue;
+                for (double c : {b.lo[ax], b.hi[ax]})
+                    if (std::fabs(c - face) < best) { best = std::fabs(c - face); face = c; how = "к «" + b.name + "»"; }
+            }
+        }
+        double lo = resizeBox_.lo[ax], hi = resizeBox_.hi[ax];
+        if (h.side) hi = std::max(lo + 10, face); else lo = std::min(hi - 10, face);
+        rLo_ = lo;
+        rHi_ = hi;
+        // предпросмотр: каркас нового габарита
+        double L[3] = {resizeBox_.lo[0], resizeBox_.lo[1], resizeBox_.lo[2]}, H[3] = {resizeBox_.hi[0], resizeBox_.hi[1], resizeBox_.hi[2]};
+        L[ax] = lo; H[ax] = hi;
+        if (!rPreview_.IsNull()) ctx_->Remove(rPreview_, false);
+        TopoDS_Shape box = BRepPrimAPI_MakeBox(gp_Pnt(L[0], L[1], L[2]), gp_Pnt(H[0], H[1], H[2])).Shape();
+        if (asmTrsf_.contains(resizeAsm_)) box = box.Moved(TopLoc_Location(asmTrsf_.value(resizeAsm_)));
+        Handle(AIS_Shape) pv = new AIS_Shape(box);
+        pv->SetDisplayMode(AIS_WireFrame);
+        pv->SetColor(Quantity_Color(1.0, 0.75, 0.2, Quantity_TOC_sRGB));
+        pv->SetWidth(2.0);
+        pv->SetZLayer(Graphic3d_ZLayerId_Topmost);
+        ctx_->Display(pv, AIS_WireFrame, -1, false);
+        ctx_->Deactivate(pv);
+        rPreview_ = pv;
+        static const char* an[] = {"X", "Y", "Z"};
+        emit dragInfo(QString("Растяжение по %1: %2 мм%3 · Ctrl — по сетке, Alt — без магнита, Esc — отмена")
+                          .arg(an[ax]).arg(hi - lo, 0, 'f', 1).arg(how.isEmpty() ? QString() : " · " + how));
+        view_->Invalidate();
+        update();
+        return;
+    }
     if (zoneMode_ && !(e->buttons() & (Qt::LeftButton | Qt::MiddleButton | Qt::RightButton))) {
         const int i = zoneAt(pos, hoverLocal_);
         if (i != hoverZone_) {
@@ -2129,6 +2225,50 @@ std::vector<OcctView::CharPt> OcctView::charPoints(const Box3& b, const QString&
                                mids, owner});
             }
     return out;
+}
+
+// ================= ручки растяжения =================
+gp_Pnt OcctView::asmToWorld(const QString& asmId, double x, double y, double z) const {
+    gp_Pnt p(x, y, z);
+    if (asmTrsf_.contains(asmId)) p.Transform(asmTrsf_.value(asmId));
+    return p;
+}
+
+void OcctView::clearResizeHandles() {
+    for (auto& h : rHandles_) if (!h.mark.IsNull()) ctx_->Remove(h.mark, false);
+    rHandles_.clear();
+    if (!rPreview_.IsNull()) { ctx_->Remove(rPreview_, false); rPreview_.Nullify(); }
+    rActive_ = -1;
+}
+
+void OcctView::setResizeHandles(const QString& partId, const QString& asmId, const ResizeBox& part, int thicknessAxis,
+                                const std::vector<ResizeBox>& others) {
+    if (rActive_ >= 0) return;   // идёт растяжение — не мешать
+    clearResizeHandles();
+    resizePart_ = partId;
+    resizeAsm_ = asmId;
+    resizeBox_ = part;
+    resizeThick_ = thicknessAxis;
+    resizeOthers_ = others;
+    if (!partId.isEmpty()) showResizeHandles();
+    view_->Invalidate();
+    update();
+}
+
+void OcctView::showResizeHandles() {
+    double c[3];
+    for (int k = 0; k < 3; ++k) c[k] = (resizeBox_.lo[k] + resizeBox_.hi[k]) / 2;
+    for (int ax = 0; ax < 3; ++ax) {
+        if (ax == resizeThick_) continue;
+        for (int side = 0; side < 2; ++side) {
+            double p[3] = {c[0], c[1], c[2]};
+            p[ax] = side ? resizeBox_.hi[ax] : resizeBox_.lo[ax];
+            RHandle h{ax, side, asmToWorld(resizeAsm_, p[0], p[1], p[2]), {}, {p[0], p[1], p[2]}};
+            showMarker(h.mark, h.p, Quantity_Color(1.0, 0.75, 0.2, Quantity_TOC_sRGB), Aspect_TOM_BALL, 3.0);
+            ctx_->Deactivate(h.mark);
+            rHandles_.push_back(h);
+        }
+    }
 }
 
 void OcctView::showMarker(Handle(AIS_InteractiveObject)& m, const gp_Pnt& p, const Quantity_Color& c, Aspect_TypeOfMarker t, double scale) {

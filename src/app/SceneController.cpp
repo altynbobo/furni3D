@@ -1,4 +1,5 @@
 #include "SceneController.h"
+#include "furniture/PartTransform.h"
 #include "io/ModuleLibrary.h"
 #include "io/Templates.h"
 #include "furniture/Layout.h"
@@ -589,6 +590,123 @@ bool SceneController::setDesignToCurrent(const Id& asmId) {
     a->design = {a->params.get("W"), a->params.get("D"), a->params.get("H")};
     commit("«" + a->name + "»: текущий размер — основа растяжения", true);
     return true;
+}
+
+// ---------- поворот, зеркало, копия детали ----------
+namespace {
+struct PartSrc {
+    CustomPart c;
+    std::vector<Operation> ops;
+    double T = 16;
+    bool custom = false;
+};
+}  // namespace
+
+static bool partSource(const Project& prj, const Part& p, PartSrc& s) {
+    const Assembly* a = prj.assembly(p.assemblyId);
+    if (!a) return false;
+    s.T = p.thickness;
+    s.custom = p.custom;
+    if (p.custom) {
+        for (const auto& c : a->customParts) if (c.id == p.id) s.c = c;
+        if (s.c.id.empty()) return false;
+        if (auto it = a->overrides.find(p.roleKey); it != a->overrides.end()) s.ops = it->second.opsAdded;
+        // размеры и положение — как сейчас видно (формулы и растяжение уже посчитаны)
+        s.c.x0 = p.x0; s.c.y0 = p.y0; s.c.z0 = p.z0; s.c.length = p.length; s.c.width = p.width;
+        return true;
+    }
+    s.c = customFromPart(p, &s.ops);
+    return true;
+}
+
+// записать результат: свободная деталь — на её место (связи с ней убираются), иначе — новая свободная деталь
+static Id storePart(Assembly& a, PartSrc& s, bool replace) {
+    const std::string key = "custom." + s.c.id;
+    if (replace) {
+        for (auto& c : a.customParts) if (c.id == s.c.id) c = s.c;
+        a.mates.erase(std::remove_if(a.mates.begin(), a.mates.end(), [&](const PartMate& m) { return m.part == key || m.target == key; }), a.mates.end());
+    } else {
+        a.customParts.push_back(s.c);
+    }
+    PartOverride& o = a.overrides[key];
+    o.opsAdded = s.ops;
+    o.opsRemoved.clear();
+    if (o.empty()) a.overrides.erase(key);
+    return s.c.id;
+}
+
+Id SceneController::rotatePartCmd(const Id& partId, int axis, int quarterTurns) {
+    const Part* p = findPart(partId);
+    if (!p) return {};
+    Assembly* a = prj_.assembly(p->assemblyId);
+    if (!a || lockedMsg(this, a->locked, a->name)) return {};
+    rebaseFreeform(*a);
+    PartSrc s;
+    if (!partSource(prj_, *p, s)) return {};
+    const std::string name = p->name;
+    const bool custom = s.custom;
+    if (!custom) { s.c.id = newId(); s.c.name = name + " (копия)"; }
+    rotateCustom(s.c, s.T, axis, quarterTurns, &s.ops);
+    const Id id = storePart(*a, s, custom);
+    static const char* ax[] = {"X", "Y", "Z"};
+    commit("«" + name + "»: " + (quarterTurns % 4 == 2 ? std::string("перевёрнута") : std::string("повёрнута на 90° вокруг ") + ax[axis]) +
+           (custom ? "" : " — свободная копия на месте детали"), true);
+    return id;
+}
+
+Id SceneController::mirrorPartCmd(const Id& partId, bool copyAcrossCenter) {
+    const Part* p = findPart(partId);
+    if (!p) return {};
+    Assembly* a = prj_.assembly(p->assemblyId);
+    if (!a || lockedMsg(this, a->locked, a->name)) return {};
+    rebaseFreeform(*a);
+    PartSrc s;
+    if (!partSource(prj_, *p, s)) return {};
+    const std::string name = p->name;
+    const bool replace = s.custom && !copyAcrossCenter;
+    if (!replace) { s.c.id = newId(); s.c.name = name + (copyAcrossCenter ? " (зеркальная)" : " (копия)"); }
+    const double plane = copyAcrossCenter ? a->params.get("W") / 2 : s.c.x0 + (s.c.orient == PanelOrient::Vertical ? s.T : s.c.length) / 2;
+    mirrorCustom(s.c, s.T, 0, plane, &s.ops);
+    const Id id = storePart(*a, s, replace);
+    commit("«" + name + "»: " + (copyAcrossCenter ? "зеркальная копия по центру изделия" : "отражена"), true);
+    return id;
+}
+
+std::vector<Id> SceneController::copyPartCmd(const Id& partId, double dx, double dy, double dz, int count) {
+    std::vector<Id> out;
+    const Part* p = findPart(partId);
+    if (!p || count < 1) return out;
+    Assembly* a = prj_.assembly(p->assemblyId);
+    if (!a || lockedMsg(this, a->locked, a->name)) return out;
+    rebaseFreeform(*a);
+    PartSrc s0;
+    if (!partSource(prj_, *p, s0)) return out;
+    const std::string name = p->name;
+    for (int i = 1; i <= count; ++i) {
+        PartSrc s = s0;
+        s.c.id = newId();
+        s.c.name = name + (count > 1 ? " " + std::to_string(i + 1) : std::string(" (копия)"));
+        s.c.x0 += dx * i; s.c.y0 += dy * i; s.c.z0 += dz * i;
+        s.c.formula = {};
+        for (auto& o : s.ops) o.id = newId();
+        out.push_back(storePart(*a, s, false));
+    }
+    commit("«" + name + "»: копий " + std::to_string(count), true);
+    return out;
+}
+
+bool SceneController::resizePartCmd(const Id& partId, int axis, double lo, double hi) {
+    const Part* p = findPart(partId);
+    if (!p || !p->custom || hi - lo < 1) return false;
+    const Part q = *p;
+    double L = q.length, W = q.width, X = q.x0, Y = q.y0, Z = q.z0;
+    static const int map[3][3] = {{0, 1, 2}, {0, 2, 1}, {1, 2, 0}};
+    const int uAx = map[int(q.orient)][0], vAx = map[int(q.orient)][1];
+    if (axis == uAx) L = hi - lo;
+    else if (axis == vAx) W = hi - lo;
+    else return false;   // толщина — от материала
+    (axis == 0 ? X : axis == 1 ? Y : Z) = lo;
+    return setPartGeometry(partId, L, W, X, Y, Z);
 }
 
 bool SceneController::setJointOverride(const Id& asmId, const std::string& key, const JointOverride& o) {

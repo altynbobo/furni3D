@@ -151,6 +151,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         changes_->insertTopLevelItem(0, it);
         statusBar()->showMessage(what, 5000);
         props_->showObject(selected_);
+        QTimer::singleShot(0, this, [this] { updateResizeHandles(); });
         updateTitle();
         updateUndoActions();
     });
@@ -189,9 +190,21 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         if (!selected_.isEmpty()) {
             m.addSeparator();
             const Id id = selected_.toStdString();
-            if (ctl_->findPart(id)) {
+            if (const Part* tp = ctl_->findPart(id)) {
                 QAction* dr = m.addAction("Чертёж детали", this, [this] { showPartDrawing(selected_); });
                 dr->setShortcut(QKeySequence("Ctrl+P"));
+                // поворот, зеркало, копия: свободная деталь меняется; деталь по правилам — свободная копия
+                const QString pid = Q(tp->id);
+                auto pick = [this](const Id& nid) { if (!nid.empty()) { selectId(Q(nid), false); view_->selectObject(nid); } };
+                QMenu* rot = m.addMenu("Повернуть деталь");
+                static const char* ax[] = {"X", "Y", "Z"};
+                for (int k = 0; k < 3; ++k)
+                    rot->addAction(QString("90° вокруг %1").arg(ax[k]), this, [this, pid, k, pick] { pick(ctl_->rotatePartCmd(pid.toStdString(), k, 1)); });
+                rot->addAction("Перевернуть (180°)", this, [this, pid, pick] { pick(ctl_->rotatePartCmd(pid.toStdString(), 0, 2)); });
+                m.addAction("Отразить деталь", this, [this, pid, pick] { pick(ctl_->mirrorPartCmd(pid.toStdString(), false)); });
+                m.addAction("Зеркальная копия (по центру изделия)", this, [this, pid, pick] { pick(ctl_->mirrorPartCmd(pid.toStdString(), true)); });
+                QAction* cp = m.addAction("Копировать деталь…", this, [this, pid] { copyPartDialog(pid); });
+                cp->setShortcut(QKeySequence("Ctrl+D"));
             }
             QString asmId = selected_;
             if (const Part* part = ctl_->findPart(id)) asmId = Q(part->assemblyId);
@@ -567,6 +580,7 @@ void MainWindow::buildActions() {
     QAction* aMirror = act(edit, "Зеркальное исполнение", QKeySequence("Ctrl+M"), [this] { ctl_->mirrorObjects(targets()); },
                            "Отразить изделие по ширине: петли, ящики и присадка — с другой стороны");
     QAction* aDup = act(edit, "Дублировать", QKeySequence("Ctrl+D"), [this] {
+        if (ctl_->findPart(selected_.toStdString())) { copyPartDialog(selected_); return; }   // выбрана деталь — копия детали
         const auto ids = ctl_->duplicateObjects(targets());
         if (!ids.empty()) { selectId(Q(ids.front()), true); view_->selectObject(ids.front()); }
     }, "Копия выбранного справа от него");
@@ -1189,6 +1203,9 @@ void MainWindow::buildActions() {
         zoneSelId_ = zoneId;
         view_->setSelectedZone(asmId, zoneId);
     });
+    connect(view_, &OcctView::partResized, this, [this](const QString& partId, int axis, double lo, double hi) {
+        QTimer::singleShot(0, this, [=] { ctl_->resizePartCmd(partId.toStdString(), axis, lo, hi); });
+    });
     connect(props_, &PropertyPanel::libraryPickRequested, this, [this](int mount, const QString& asmId, const QString& target) {
         QTimer::singleShot(0, this, [=] { moduleLibraryDialog(mount, asmId, target); });
     });
@@ -1726,6 +1743,7 @@ void MainWindow::rebuildLibrary() {
 void MainWindow::selectId(const QString& id, bool fromView) {
     selected_ = id;
     props_->showObject(id);
+    updateResizeHandles();
     if (fromView) {
         updating_ = true;
         tree_->clearSelection();
@@ -1738,6 +1756,29 @@ void MainWindow::selectId(const QString& id, bool fromView) {
             }
         updating_ = false;
     }
+}
+
+// Ручки растяжения у выбранной свободной детали (габарит и соседи — в осях изделия)
+void MainWindow::updateResizeHandles() {
+    const GeneratedAssembly* g = nullptr;
+    const Part* p = ctl_->findPart(selected_.toStdString(), &g);
+    const Assembly* a = p ? ctl_->project().assembly(p->assemblyId) : nullptr;
+    if (!p || !p->custom || !g || !a || a->locked) {
+        view_->setResizeHandles({}, {}, {}, 2, {});
+        return;
+    }
+    auto box = [](const Part& q) {
+        OcctView::ResizeBox b;
+        const auto e = q.extent();
+        b.lo[0] = q.x0; b.lo[1] = q.y0; b.lo[2] = q.z0;
+        for (int k = 0; k < 3; ++k) b.hi[k] = b.lo[k] + e[size_t(k)];
+        b.name = Q(q.name);
+        return b;
+    };
+    std::vector<OcctView::ResizeBox> others;
+    for (const auto& q : g->parts) if (q.id != p->id) others.push_back(box(q));
+    const int thick = p->orient == PanelOrient::Horizontal ? 2 : p->orient == PanelOrient::Frontal ? 1 : 0;
+    view_->setResizeHandles(Q(p->id), Q(a->id), box(*p), thick, others);
 }
 
 // ---------- шаблоны ----------
@@ -3339,6 +3380,43 @@ void MainWindow::newComponentDialog() {
     selectId(Q(id), false);
     view_->selectObject(id);
     statusBar()->showMessage("Новый компонент: габарит виден в режиме «Ниши» (N). Добавляйте панели: Свойства → «+ Своя деталь»", 12000);
+}
+
+// Копия детали со сдвигом; несколько — массив с одинаковым шагом
+void MainWindow::copyPartDialog(const QString& partId) {
+    const Part* p = ctl_->findPart(partId.toStdString());
+    if (!p) return;
+    QDialog dlg(this);
+    dlg.setWindowTitle("Копировать деталь");
+    auto* f = new QFormLayout(&dlg);
+    auto mk = [](double v) {
+        auto* sb = new QDoubleSpinBox;
+        sb->setRange(-10000, 10000);
+        sb->setDecimals(1);
+        sb->setSuffix(" мм");
+        sb->setValue(v);
+        return sb;
+    };
+    // по умолчанию — по оси толщины: полка выше, стойка правее, задняя стенка дальше
+    const double step = p->orient == PanelOrient::Frontal ? 100 : 300;
+    auto* dx = mk(p->orient == PanelOrient::Vertical ? step : 0);
+    auto* dy = mk(p->orient == PanelOrient::Frontal ? step : 0);
+    auto* dz = mk(p->orient == PanelOrient::Horizontal ? step : 0);
+    auto* n = new QSpinBox;
+    n->setRange(1, 50);
+    n->setValue(1);
+    f->addRow(new QLabel("«" + Q(p->name) + "»" + (p->custom ? QString() : QString(" — деталь по правилам: копии станут свободными деталями"))));
+    f->addRow("Сдвиг X:", dx);
+    f->addRow("Сдвиг Y:", dy);
+    f->addRow("Сдвиг Z:", dz);
+    f->addRow("Копий (массив):", n);
+    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    f->addRow(bb);
+    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted) return;
+    const auto ids = ctl_->copyPartCmd(partId.toStdString(), dx->value(), dy->value(), dz->value(), n->value());
+    if (!ids.empty()) { selectId(Q(ids.back()), false); view_->selectObject(ids.back()); }
 }
 
 }  // namespace f3d

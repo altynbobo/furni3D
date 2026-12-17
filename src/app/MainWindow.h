@@ -49,6 +49,8 @@ private:
     // библиотека компонентов: mountFilter < 0 — все; asmId/target — куда ставить (ниша, фасад); пусто — по выбору
     void moduleLibraryDialog(int mountFilter = -1, const QString& asmId = {}, const QString& target = {});
     void newComponentDialog();
+    void copyPartDialog(const QString& partId);
+    void updateResizeHandles();
     // компонент проекта → на место: ниша (target — ниша), короб ящика / фасад (target — фасад, ниша ящика или деталь)
     bool placeComponent(const Id& defId, ComponentMount mount, const QString& asmId, const QString& target);
     void saveToModuleLibrary(const QString& asmId);

@@ -85,7 +85,12 @@ public:
     bool setFreeformSlots(const Id& asmId, const std::vector<HardwareSlot>& hwSlots, const std::map<std::string, Id>& choice);
     bool setDesignToCurrent(const Id& asmId);                // текущий размер свободной модели — проектный (основа растяжения)
     int updateComponentsFromLibrary(std::vector<std::string>* notes);
-    // замена крепежа стыка / полкодержателей полки (пустая замена — как в изделии)
+    // ---- поворот, зеркало, копия детали: свободная — меняется сама; по правилам — появляется свободная копия ----
+    Id rotatePartCmd(const Id& partId, int axis, int quarterTurns);          // 90° × n вокруг оси изделия (0 X, 1 Y, 2 Z)
+    Id mirrorPartCmd(const Id& partId, bool copyAcrossCenter);              // на месте (перевернуть по X) / зеркальная копия по центру изделия
+    std::vector<Id> copyPartCmd(const Id& partId, double dx, double dy, double dz, int count);   // копии со сдвигом (массив)
+    bool resizePartCmd(const Id& partId, int axis, double lo, double hi);   // растяжение: грани по оси изделия
+        // замена крепежа стыка / полкодержателей полки (пустая замена — как в изделии)
     bool setJointOverride(const Id& asmId, const std::string& key, const JointOverride& o);
         void setComponentSource(const Id& defId, const std::string& libFile, const std::string& group);   // без истории: откуда взят
     // свободная модель другого размера: перед правкой своих панелей их текущая геометрия становится основой

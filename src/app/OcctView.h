@@ -98,6 +98,11 @@ public:
     bool zoneMode() const { return zoneMode_; }
     void setZones(const std::vector<ZoneView>& z, const QSet<QString>& ghostIds);
     void setSelectedZone(const QString& asmId, const QString& zoneId);
+    // Растяжение свободной детали мышью: ручки на торцах по длине и ширине (толщина — от материала).
+    // Габарит детали и соседей — в осях изделия; partId пусто — ручки убрать.
+    struct ResizeBox { double lo[3], hi[3]; QString name; };
+    void setResizeHandles(const QString& partId, const QString& asmId, const ResizeBox& part, int thicknessAxis,
+                          const std::vector<ResizeBox>& others);
     // Кромка в 3D: цветные полоски на кромлёных торцах (не выбираются)
     void setEdgeStrips(const std::vector<std::pair<TopoDS_Shape, Quantity_Color>>& strips);
     // Фасады: задать список и открыть/закрыть с анимацией (animate=false — сразу)
@@ -160,6 +165,7 @@ signals:
     // Перетаскивание мышью завершено: сдвиг объектов по полу, мм
     void moveFinished(const QStringList& ids, double dx, double dy);
     void dragInfo(const QString& text);                  // пусто — перетаскивание закончено
+    void partResized(const QString& partId, int axis, double lo, double hi);   // растяжение ручкой: новые грани по оси изделия
     void nudgeRequested(double dx, double dy);           // стрелки: сдвиг выбранного
     void standardViewLeft();                              // вид повернули мышью — снять отметку кнопки вида
     // Построение линии: щелчок (точка в мире, что под курсором) или набранное число
@@ -276,6 +282,20 @@ private:
     bool ruler_ = false;
     bool mate_ = false;
     std::vector<Handle(AIS_InteractiveObject)> edgeStrips_;
+    // ручки растяжения
+    QString resizePart_, resizeAsm_;
+    ResizeBox resizeBox_{};
+    int resizeThick_ = 2;
+    std::vector<ResizeBox> resizeOthers_;
+    struct RHandle { int axis, side; gp_Pnt p; Handle(AIS_InteractiveObject) mark; double a[3]; };   // a — точка в осях изделия
+    std::vector<RHandle> rHandles_;
+    int rActive_ = -1;
+    Graphic3d_Vec2i rPress_;
+    double rLo_ = 0, rHi_ = 0;
+    Handle(AIS_InteractiveObject) rPreview_;
+    void showResizeHandles();
+    void clearResizeHandles();
+    gp_Pnt asmToWorld(const QString& asmId, double x, double y, double z) const;
     bool zoneMode_ = false;
     std::vector<ZoneView> zones_;
     QSet<QString> ghost_;

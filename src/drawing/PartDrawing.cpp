@@ -245,6 +245,23 @@ PartDrawing makePartDrawing(const Project& prj, const Part& part, const DrawingI
                 pen.text(X(m.first), Y(m.second) + (m.second > W / 2 ? 2.5 : -2.5), 2.2, b, 1, 1);
             }
     }
+    // ус: линия начала скоса на пласти A (видима, если короткая — A; иначе штриховая) и подпись
+    for (int k = 0; k < 4; ++k) {
+        const double d = part.bevel[size_t(k)];
+        if (d <= 0) continue;
+        const LineStyle st = part.bevelShortA[size_t(k)] ? LineStyle::Thin : LineStyle::Hidden;
+        char b[48];
+        std::snprintf(b, sizeof b, "ус %g", std::round(std::atan2(part.thickness, d) * 180 / M_PI));
+        if (k < 2) {
+            const double u = k == 0 ? d : L - d;
+            pen.line(X(u), Y(0), X(u), Y(W), st);
+            pen.text(X(u) + (k == 0 ? 1.5 : -1.5), Y(W / 2), 2.2, std::string(b) + "°", k == 0 ? 0 : 2, 1, 90);
+        } else {
+            const double v = k == 2 ? d : W - d;
+            pen.line(X(0), Y(v), X(L), Y(v), st);
+            pen.text(X(L / 2), Y(v) + (k == 2 ? 1.5 : -1.5), 2.2, std::string(b) + "°", 1, k == 2 ? 0 : 2);
+        }
+    }
     pen.text(X(0), Y(W) + gap + t + 1.5, 2.5, "Пласть A", 0, 0);
     // базовый угол
     pen.line(X(0) - 1.5, Y(0) - 1.5, X(0) + 3, Y(0) - 1.5, LineStyle::Thin);

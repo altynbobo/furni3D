@@ -328,6 +328,7 @@ Diagnostics runChecks(const Project& prj, const std::vector<GeneratedAssembly>& 
             for (size_t i = 0; i < n; ++i)
                 for (size_t j = i + 1; j < n; ++j) {
                     if (!boxes[i].intersects(boxes[j], 1e-4)) continue;
+                    if (g.joined(g.parts[i].id, g.parts[j].id)) continue;   // ус, вполдерева, шип-паз — перекрытие задумано
                     // допустимое зацепление: деталь входит в паз другой детали
                     const Box3 ov = boxes[i].intersection(boxes[j]);
                     bool inGroove = false;

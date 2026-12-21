@@ -40,6 +40,11 @@ std::vector<SpecRow> buildSpecification(const Project& prj, const std::vector<Ge
                 if (err.empty()) { sideLen = edgeLengths(segs, edged); shapeArea = contourArea(segs); }
                 r.shape = contourText(p.contour);
             }
+            for (int k : {2, 3, 0, 1})
+                if (p.bevel[size_t(k)] > 0) {
+                    if (!r.shape.empty()) r.shape += ", ";
+                    r.shape += std::string("ус ") + sides[k];
+                }
             for (int i : {2, 3, 0, 1}) {
                 const EdgeBand* e = prj.edge(p.edges[size_t(i)]);
                 if (!e) continue;

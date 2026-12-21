@@ -1202,6 +1202,49 @@ bool SceneController::editOverride(const Id& partId, const std::function<void(Pa
     return true;
 }
 
+Id SceneController::addCarpentryCmd(const Id& partA, const Id& partB, CarpentryJoint::Kind kind) {
+    const Part* pa = findPart(partA);
+    const Part* pb = findPart(partB);
+    if (!pa || !pb || pa == pb) return {};
+    if (pa->assemblyId != pb->assemblyId) { emit modelChanged("Соединение возможно только между деталями одного изделия"); return {}; }
+    Assembly* a = prj_.assembly(pa->assemblyId);
+    if (!a || lockedMsg(this, a->locked, a->name)) return {};
+    CarpentryJoint j;
+    j.id = newId();
+    j.kind = kind;
+    j.a = pa->roleKey;
+    j.b = pb->roleKey;
+    // одна пара — одно соединение: прежнее заменяется
+    a->carpentry.erase(std::remove_if(a->carpentry.begin(), a->carpentry.end(), [&](const CarpentryJoint& x) {
+        return (x.a == j.a && x.b == j.b) || (x.a == j.b && x.b == j.a);
+    }), a->carpentry.end());
+    a->carpentry.push_back(j);
+    commit("«" + pa->name + "» и «" + pb->name + "»: соединение " + carpentryKindName(kind), true);
+    return j.id;
+}
+
+bool SceneController::setCarpentryCmd(const Id& asmId, const CarpentryJoint& j) {
+    Assembly* a = prj_.assembly(asmId);
+    if (!a || lockedMsg(this, a->locked, a->name)) return false;
+    for (auto& x : a->carpentry)
+        if (x.id == j.id) {
+            x = j;
+            commit(std::string("Соединение ") + carpentryKindName(j.kind) + " изменено", true);
+            return true;
+        }
+    return false;
+}
+
+bool SceneController::removeCarpentryCmd(const Id& asmId, const Id& jointId) {
+    Assembly* a = prj_.assembly(asmId);
+    if (!a || lockedMsg(this, a->locked, a->name)) return false;
+    const auto n = a->carpentry.size();
+    a->carpentry.erase(std::remove_if(a->carpentry.begin(), a->carpentry.end(), [&](const CarpentryJoint& x) { return x.id == jointId; }), a->carpentry.end());
+    if (n == a->carpentry.size()) return false;
+    commit("Соединение убрано", true);
+    return true;
+}
+
 bool SceneController::setPartContourCmd(const Id& partId, const PartContour& c) {
     const Part* p = findPart(partId);
     if (!p) return false;
@@ -1670,6 +1713,8 @@ std::string SceneController::signature(const Part& p, const Assembly& a) const {
                           op.diameter, op.depth, int(op.through), op.offset, op.width, op.end);
             s += b;
         }
+    for (int k = 0; k < 4; ++k)   // скос торца (ус)
+        if (p.bevel[size_t(k)] > 0) { std::snprintf(b, sizeof b, "|b%d,%.3f,%d", k, p.bevel[size_t(k)], int(p.bevelShortA[size_t(k)])); s += b; }
     if (!p.contour.empty()) {   // форма в плане меняет тело
         for (const auto& c : p.contour.corners) { std::snprintf(b, sizeof b, "|c%d,%.3f,%.3f", int(c.kind), c.a, c.b); s += b; }
         for (double v : p.contour.bulge) { std::snprintf(b, sizeof b, "|g%.3f", v); s += b; }

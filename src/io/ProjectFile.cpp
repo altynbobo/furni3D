@@ -412,6 +412,21 @@ QJsonObject assemblyToJson(const Assembly& a) {
                                 {"baseStart", a.row.baseStart}, {"length", a.row.length}, {"countertop", a.row.countertop},
                                 {"plinth", a.row.plinth}, {"wallPanel", a.row.wallPanel}, {"counterMaterial", qs(a.row.counterMaterial)}};
     }
+    if (!a.carpentry.empty()) {
+        static const char* kinds[] = {"butt", "miter", "halfLap", "tenon"};
+        QJsonArray cj;
+        for (const auto& j : a.carpentry) {
+            QJsonObject o{{"id", qs(j.id)}, {"kind", kinds[int(j.kind)]}, {"a", qs(j.a)}, {"b", qs(j.b)}};
+            if (j.gap != 0) o["gap"] = j.gap;
+            if (j.count != 2) o["count"] = j.count;
+            if (j.length != 0) o["length"] = j.length;
+            if (j.tenonT != 0) o["tenonT"] = j.tenonT;
+            if (j.toolR != 3) o["toolR"] = j.toolR;
+            if (j.noTrim) o["noTrim"] = true;
+            cj.append(o);
+        }
+        ao["carpentry"] = cj;
+    }
     if (!a.overrides.empty()) {
         QJsonObject pe;
         for (const auto& [k, e] : a.overrides) {
@@ -584,6 +599,22 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
         a.row.wallStart = r["wallStart"].toDouble(0); a.row.baseStart = r["baseStart"].toDouble(0); a.row.length = r["length"].toDouble(0);
         a.row.countertop = r["countertop"].toBool(true); a.row.plinth = r["plinth"].toBool(true); a.row.wallPanel = r["wallPanel"].toBool(true);
         a.row.counterMaterial = ss(r["counterMaterial"]);
+    }
+    for (const auto& v : o["carpentry"].toArray()) {
+        const QJsonObject x = v.toObject();
+        CarpentryJoint j;
+        j.id = ss(x["id"]);
+        if (j.id.empty()) j.id = newId();
+        const QString k = x["kind"].toString();
+        j.kind = k == "miter" ? CarpentryJoint::Miter : k == "halfLap" ? CarpentryJoint::HalfLap : k == "tenon" ? CarpentryJoint::Tenon : CarpentryJoint::Butt;
+        j.a = ss(x["a"]); j.b = ss(x["b"]);
+        j.gap = x["gap"].toDouble(0);
+        j.count = x["count"].toInt(2);
+        j.length = x["length"].toDouble(0);
+        j.tenonT = x["tenonT"].toDouble(0);
+        j.toolR = x["toolR"].toDouble(3);
+        j.noTrim = x["noTrim"].toBool(false);
+        a.carpentry.push_back(j);
     }
     const QJsonObject pe = o["overrides"].toObject();
     for (auto it = pe.begin(); it != pe.end(); ++it) {

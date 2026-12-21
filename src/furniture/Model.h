@@ -322,6 +322,23 @@ struct PartContour {
     }
 };
 
+// Столярное соединение двух деталей пересечением (без крепежа): a и b — ключи ролей.
+// Butt — «a закрывает b»: b обрезается по a (или не обрезается — осознанное перекрытие);
+// Miter — ус: торцы обеих скашиваются по диагонали угла; HalfLap — вполдерева (полупаз в каждой);
+// Tenon — шип-паз: шипы на торце b, гнёзда в a.
+struct CarpentryJoint {
+    Id id;
+    enum Kind { Butt, Miter, HalfLap, Tenon } kind = Butt;
+    std::string a, b;
+    double gap = 0;       // ус — внутренний зазор; шип — зазор в гнезде на сторону; «закрывает» — зазор между деталями
+    int count = 2;        // шипов
+    double length = 0;    // длина шипа (0 — 2/3 толщины a)
+    double tenonT = 0;    // толщина шипа (0 — во всю толщину b: шип-прорезь)
+    double toolR = 3;     // радиус фрезы: подрезка внутренних углов пазов
+    bool noTrim = false;  // «закрывает»: не обрезать — перекрытие допускается
+};
+const char* carpentryKindName(CarpentryJoint::Kind k);
+
 struct PartOverride {
     Id materialId;                      // пусто — по слоту материала
     bool contourSet = false;            // своя форма детали (углы, дуги) поверх правил
@@ -396,6 +413,7 @@ struct Assembly {
     bool locked = false;
     bool mirrored = false;  // зеркальное исполнение (отражение по ширине): петли, ящики, присадка — с другой стороны
     Zone root;                                  // внутренний объём корпуса — дерево ниш
+    std::vector<CarpentryJoint> carpentry;      // столярные соединения деталей (ус, вполдерева, шип-паз, «закрывает»)
     std::vector<Front> fronts;                  // фасады на ниши
     Id methodId;                                // метод конструирования (пусто — первый в библиотеке)
     std::map<std::string, PartOverride> overrides;  // свойства деталей (по roleKey)
@@ -590,6 +608,8 @@ struct Part {
     std::array<Id, 4> edges;
     std::vector<Operation> ops;
     bool edited = false;   // есть свойства поверх метода (PartOverride)
+    std::array<double, 4> bevel{0, 0, 0, 0};   // скос торца стороны: на сколько короче короткая пласть, мм (ус)
+    std::array<bool, 4> bevelShortA{false, false, false, false};   // короткая — пласть A (иначе B)
     PartContour contour;   // форма в плане (пусто — прямоугольник); заготовка — описанный прямоугольник
     bool custom = false;   // свободная деталь (CustomPart)
     bool ruleEdges = false;   // своя деталь с кромкой по правилам метода (edgesAuto)
@@ -653,6 +673,11 @@ struct GeneratedAssembly {
     std::vector<Part> parts;
     std::vector<HardwareItem> hardware;
     std::vector<JointInfo> joints;       // стыки с крепежом (ключи замен — Assembly::jointOverrides)
+    std::vector<std::pair<Id, Id>> joinedPairs;   // пары деталей со столярным соединением: без крепежа, перекрытие допустимо
+    bool joined(const Id& x, const Id& y) const {
+        for (const auto& pr : joinedPairs) if ((pr.first == x && pr.second == y) || (pr.first == y && pr.second == x)) return true;
+        return false;
+    }
     Diagnostics diag;
     // Описание «как пересчиталось» — для показа пользователю
     std::vector<std::string> notes;

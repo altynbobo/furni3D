@@ -582,6 +582,8 @@ void PropertyPanel::buildAssembly(const Assembly& a) {
         }
     }
 
+    if (!a.carpentry.empty()) buildCarpentry(a);
+
     // Действия (как «Features → Modify» в макете)
     auto* actSec = new Section("Действия", true);
     auto* al = new QHBoxLayout(actSec->body());
@@ -1931,6 +1933,23 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
         });
         f->addRow("Форма:", row);
     }
+    // столярные соединения этой детали
+    if (const Assembly* pa = prj.assembly(p.assemblyId)) {
+        QStringList js;
+        for (const auto& j : pa->carpentry)
+            if (j.a == p.roleKey || j.b == p.roleKey) {
+                const std::string other = j.a == p.roleKey ? j.b : j.a;
+                QString on;
+                for (const auto& x : g.parts) if (x.roleKey == other) on = Q(x.name);
+                js << QString(carpentryKindName(j.kind)) + " с «" + on + "»";
+            }
+        if (!js.isEmpty()) {
+            auto* l = new QLabel(js.join("\n"));
+            l->setWordWrap(true);
+            l->setToolTip("Параметры — в свойствах изделия, раздел «Столярные соединения»");
+            f->addRow("Соединения:", l);
+        }
+    }
     const CutSize cs = cutSize(prj, p);
     f->addRow("Заготовка:", new QLabel(mm(cs.length) + " × " + mm(cs.width) + " мм"));
     f->addRow("Текстура:", new QLabel(m && m->hasGrain ? (QString(p.grainAlongLength ? "вдоль длины, " : "вдоль ширины, ") + ((p.grainAlongLength ? p.orient != PanelOrient::Vertical : p.orient != PanelOrient::Horizontal) ? (p.grainAlongLength ? "горизонтально" : "вертикально") : "в глубину")) : "без направления"));
@@ -2333,6 +2352,107 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
     note->setWordWrap(true);
     note->setStyleSheet("color: gray");
     lay_->addWidget(note);
+}
+
+// Столярные соединения изделия: вид, детали, зазоры, шипы, радиус фрезы; ✕ — убрать
+void PropertyPanel::buildCarpentry(const Assembly& a) {
+    auto* sec = new Section(QString("Столярные соединения (%1)").arg(a.carpentry.size()), true);
+    auto* v = new QVBoxLayout(sec->body());
+    v->setContentsMargins(4, 0, 4, 0);
+    auto nameOf = [&](const std::string& key) {
+        for (const auto& g : ctl_->generated())
+            if (g.assemblyId == a.id)
+                for (const auto& p : g.parts) if (p.roleKey == key) return Q(p.name);
+        return QString("— нет детали —");
+    };
+    const Id aid = a.id;
+    for (const auto& j : a.carpentry) {
+        auto* box = new QFrame;
+        box->setFrameShape(QFrame::StyledPanel);
+        auto* f = new QFormLayout(box);
+        f->setContentsMargins(6, 4, 6, 4);
+        auto* head = new QHBoxLayout;
+        auto* kind = new QComboBox;
+        for (int k = 0; k < 4; ++k) kind->addItem(carpentryKindName(CarpentryJoint::Kind(k)));
+        kind->setCurrentIndex(int(j.kind));
+        kind->setEnabled(!a.locked);
+        auto* swap = new QPushButton("⇄");
+        swap->setToolTip("Поменять детали местами (кто закрывает / на ком шипы)");
+        swap->setFixedWidth(30);
+        auto* del = new QPushButton("✕");
+        del->setToolTip("Убрать соединение — детали снова стыкуются крепежом");
+        del->setFixedWidth(30);
+        swap->setEnabled(!a.locked);
+        del->setEnabled(!a.locked);
+        head->addWidget(kind, 1);
+        head->addWidget(swap);
+        head->addWidget(del);
+        f->addRow(head);
+        QString who;
+        switch (j.kind) {
+            case CarpentryJoint::Butt: who = "«" + nameOf(j.a) + "» закрывает «" + nameOf(j.b) + "»"; break;
+            case CarpentryJoint::Tenon: who = "шипы на «" + nameOf(j.b) + "», гнёзда в «" + nameOf(j.a) + "»"; break;
+            default: who = "«" + nameOf(j.a) + "» и «" + nameOf(j.b) + "»";
+        }
+        auto* wl = new QLabel(who);
+        wl->setWordWrap(true);
+        f->addRow(wl);
+        const CarpentryJoint cur = j;
+        auto commitJ = [this, aid](CarpentryJoint x) { QTimer::singleShot(0, this, [this, aid, x] { ctl_->setCarpentryCmd(aid, x); }); };
+        auto spin = [&](const QString& label, double val, double lo, double hi, double step, const QString& tip, std::function<void(CarpentryJoint&, double)> set) {
+            auto* sb = new QDoubleSpinBox;
+            sb->setRange(lo, hi);
+            sb->setDecimals(1);
+            sb->setSingleStep(step);
+            sb->setSuffix(" мм");
+            sb->setKeyboardTracking(false);
+            sb->setValue(val);
+            sb->setToolTip(tip);
+            sb->setEnabled(!a.locked);
+            connect(sb, &QDoubleSpinBox::valueChanged, this, [cur, set, commitJ](double x) { CarpentryJoint c = cur; set(c, x); commitJ(c); });
+            f->addRow(label, sb);
+        };
+        switch (j.kind) {
+            case CarpentryJoint::Butt: {
+                spin("Зазор:", j.gap, -50, 50, 0.5, "Зазор между деталями после обрезки", [](CarpentryJoint& c, double x) { c.gap = x; });
+                auto* nt = new QCheckBox("Не обрезать (перекрытие допускается)");
+                nt->setChecked(j.noTrim);
+                nt->setEnabled(!a.locked);
+                connect(nt, &QCheckBox::toggled, this, [cur, commitJ](bool on) { CarpentryJoint c = cur; c.noTrim = on; commitJ(c); });
+                f->addRow(nt);
+                break;
+            }
+            case CarpentryJoint::Miter:
+                spin("Внутр. зазор:", j.gap, 0, 5, 0.1, "Короткая пласть короче на зазор — ус сходится по наружному углу", [](CarpentryJoint& c, double x) { c.gap = x; });
+                break;
+            case CarpentryJoint::HalfLap:
+                spin("Радиус фрезы:", j.toolR, 0, 20, 0.5, "Подрезка внутренних углов (отверстие Ø2R в углу); 0 — без подрезки", [](CarpentryJoint& c, double x) { c.toolR = x; });
+                break;
+            case CarpentryJoint::Tenon: {
+                auto* cnt = new QSpinBox;
+                cnt->setRange(1, 20);
+                cnt->setValue(j.count);
+                cnt->setEnabled(!a.locked);
+                connect(cnt, &QSpinBox::valueChanged, this, [cur, commitJ](int n) { CarpentryJoint c = cur; c.count = n; commitJ(c); });
+                f->addRow("Шипов:", cnt);
+                spin("Длина шипа:", j.length, 0, 100, 1, "0 — две трети толщины детали с гнёздами", [](CarpentryJoint& c, double x) { c.length = x; });
+                spin("Толщина шипа:", j.tenonT, 0, 60, 1, "0 — во всю толщину детали с шипами (шип-прорезь); меньше — со щёчками", [](CarpentryJoint& c, double x) { c.tenonT = x; });
+                spin("Зазор в гнезде:", j.gap, 0, 2, 0.1, "На сторону, и по глубине гнезда", [](CarpentryJoint& c, double x) { c.gap = x; });
+                spin("Радиус фрезы:", j.toolR, 0, 20, 0.5, "Подрезка углов гнезда; 0 — без подрезки", [](CarpentryJoint& c, double x) { c.toolR = x; });
+                break;
+            }
+        }
+        connect(kind, &QComboBox::activated, this, [cur, commitJ](int k) { CarpentryJoint c = cur; c.kind = CarpentryJoint::Kind(k); commitJ(c); });
+        connect(swap, &QPushButton::clicked, this, [cur, commitJ] { CarpentryJoint c = cur; std::swap(c.a, c.b); commitJ(c); });
+        const Id jid = j.id;
+        connect(del, &QPushButton::clicked, this, [this, aid, jid] { QTimer::singleShot(0, this, [this, aid, jid] { ctl_->removeCarpentryCmd(aid, jid); }); });
+        v->addWidget(box);
+    }
+    auto* hint = new QLabel("Новое соединение: выделите две детали (Ctrl+щелчок) → правая кнопка → «Соединить».");
+    hint->setWordWrap(true);
+    hint->setStyleSheet("color: palette(mid);");
+    v->addWidget(hint);
+    lay_->addWidget(sec);
 }
 
 void PropertyPanel::buildImported(const ImportedObject& o) {

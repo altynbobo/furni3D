@@ -13,6 +13,7 @@
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
+#include <BRepBuilderAPI_MakePolygon.hxx>
 #include <GC_MakeArcOfCircle.hxx>
 #include <Geom_TrimmedCurve.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
@@ -58,11 +59,17 @@ static TopoDS_Shape holeTool(const Part& p, const Operation& op) {
     const double L = p.length, W = p.width, T = p.thickness, r = op.diameter / 2;
     const double ext = 0.5;  // выход инструмента за поверхность, чтобы булева операция была устойчивой
     if (op.type == OpType::Groove) {
-        double w0 = op.face == PartFace::A ? T - op.depth : -ext;
-        double w1 = op.face == PartFace::A ? T + ext : op.depth;
+        double w0 = op.face == PartFace::A ? (op.through ? -ext : T - op.depth) : -ext;
+        double w1 = op.face == PartFace::A ? T + ext : (op.through ? T + ext : op.depth);
         double u0, u1, v0, v1;
-        if (op.alongU) { u0 = op.start - ext; u1 = op.end + ext; v0 = op.offset - op.width / 2; v1 = op.offset + op.width / 2; }
-        else { v0 = op.start - ext; v1 = op.end + ext; u0 = op.offset - op.width / 2; u1 = op.offset + op.width / 2; }
+        // выход за край — только у концов на краю детали (сквозной паз); закрытый конец гнезда — точно по размеру
+        const double len = op.alongU ? L : W, cross = op.alongU ? W : L;
+        const double s0 = op.start <= 1e-6 ? op.start - ext : op.start, s1 = op.end >= len - 1e-6 ? op.end + ext : op.end;
+        double c0 = op.offset - op.width / 2, c1 = op.offset + op.width / 2;
+        if (c0 <= 1e-6) c0 -= ext;
+        if (c1 >= cross - 1e-6) c1 += ext;
+        if (op.alongU) { u0 = s0; u1 = s1; v0 = c0; v1 = c1; }
+        else { v0 = s0; v1 = s1; u0 = c0; u1 = c1; }
         return BRepPrimAPI_MakeBox(gp_Pnt(u0, v0, w0), gp_Pnt(u1, v1, w1)).Shape();
     }
     const double dep = op.through ? 1e6 : op.depth;
@@ -104,11 +111,43 @@ static TopoDS_Shape contourPrism(const Part& p) {
     }
 }
 
+// клин скоса торца (ус): треугольник в плоскости (ось стороны, w), вытянутый вдоль стороны с запасом
+static TopoDS_Shape bevelTool(const Part& p, int side) {
+    const double d = p.bevel[size_t(side)], T = p.thickness, L = p.length, W = p.width, m = 1 + std::max(L, W);
+    const bool shortA = p.bevelShortA[size_t(side)];
+    const double wS = shortA ? T : 0, wL = shortA ? 0 : T;   // короткая и длинная пласти
+    // по оси торца: e — край детали, i — внутрь на d
+    const bool alongU = side < 2;
+    const double e = side == 0 ? 0 : side == 1 ? L : side == 2 ? 0 : W;
+    const double i = side == 0 || side == 2 ? e + d : e - d;
+    const double o = side == 0 || side == 2 ? e - 1 : e + 1;   // чуть за краем
+    auto P = [&](double a, double w, double t) { return alongU ? gp_Pnt(a, t, w) : gp_Pnt(t, a, w); };
+    BRepBuilderAPI_MakePolygon poly;
+    // треугольник (e, wL) — (i, wS) — (e, wS), расширенный за край
+    poly.Add(P(e, wL, -m));
+    poly.Add(P(i, wS, -m));
+    poly.Add(P(i, wS + (shortA ? 1 : -1), -m));
+    poly.Add(P(o, wS + (shortA ? 1 : -1), -m));
+    poly.Add(P(o, wL, -m));
+    poly.Close();
+    BRepBuilderAPI_MakeFace f(poly.Wire(), Standard_True);
+    const gp_Vec ext = alongU ? gp_Vec(0, 2 * m + std::max(L, W), 0) : gp_Vec(2 * m + std::max(L, W), 0, 0);
+    return BRepPrimAPI_MakePrism(f.Face(), ext).Shape();
+}
+
 TopoDS_Shape buildPartLocal(const Part& p, bool withOps, bool* opsFailed) {
     if (opsFailed) *opsFailed = false;
     TopoDS_Shape box;
     if (!p.contour.empty()) box = contourPrism(p);
     if (box.IsNull()) box = BRepPrimAPI_MakeBox(gp_Pnt(0, 0, 0), gp_Pnt(p.length, p.width, p.thickness)).Shape();
+    for (int s = 0; s < 4; ++s)   // скосы торцов (ус) — часть формы детали, видны всегда
+        if (p.bevel[size_t(s)] > 1e-6) {
+            try {
+                BRepAlgoAPI_Cut cut(box, bevelTool(p, s));
+                if (cut.IsDone()) box = cut.Shape();
+            } catch (const Standard_Failure&) {
+            }
+        }
     // внешний вид фасада (окно под стекло, фрезеровка) виден всегда; присадка — только при показе отверстий
     auto look = [](const Operation& op) {
         return op.purpose == "окно под стекло" || op.purpose == "фрезеровка" || op.purpose == "четверть под стекло";

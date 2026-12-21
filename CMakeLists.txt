@@ -32,7 +32,7 @@ set(F3D_OCCT_LIBS
 # ---- ядро модели: без Qt и без OCCT (переносимо, тестируемо) ----
 add_library(f3d_model STATIC
   src/core/Id.cpp src/core/Expression.cpp src/core/Parameters.cpp
-  src/furniture/Model.cpp src/furniture/CabinetGenerator.cpp src/furniture/Layout.cpp src/furniture/Kitchen.cpp src/furniture/Checks.cpp src/furniture/Snap.cpp src/furniture/PartTransform.cpp src/furniture/Contour.cpp src/furniture/Room.cpp src/furniture/Hardware.cpp src/furniture/Joints.cpp
+  src/furniture/Model.cpp src/furniture/CabinetGenerator.cpp src/furniture/Layout.cpp src/furniture/Kitchen.cpp src/furniture/Checks.cpp src/furniture/Snap.cpp src/furniture/PartTransform.cpp src/furniture/Contour.cpp src/furniture/Carpentry.cpp src/furniture/Room.cpp src/furniture/Hardware.cpp src/furniture/Joints.cpp
   src/drawing/PartDrawing.cpp src/drawing/DrawingDoc.cpp src/drawing/AssemblyDrawing.cpp)
 target_include_directories(f3d_model PUBLIC src)
 
@@ -72,7 +72,7 @@ endif()
 
 if(F3D_BUILD_TESTS)
   enable_testing()
-  foreach(t test_expression test_cabinet test_projectfile test_geometry test_snap test_room test_drawing test_edits test_templates test_hardware test_joints test_mates test_layout test_fronts test_drawers test_kitchen test_edges test_acceptance3 test_modules test_components test_hwedit test_transform test_contour)
+  foreach(t test_expression test_cabinet test_projectfile test_geometry test_snap test_room test_drawing test_edits test_templates test_hardware test_joints test_mates test_layout test_fronts test_drawers test_kitchen test_edges test_acceptance3 test_modules test_components test_hwedit test_transform test_contour test_carpentry)
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE f3d_geom f3d_io)
     add_test(NAME ${t} COMMAND ${t})

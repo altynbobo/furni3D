@@ -207,6 +207,37 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
                 m.addAction("Зеркальная копия (по центру изделия)", this, [this, pid, pick] { pick(ctl_->mirrorPartCmd(pid.toStdString(), true)); });
                 QAction* cp = m.addAction("Копировать деталь…", this, [this, pid] { copyPartDialog(pid); });
                 cp->setShortcut(QKeySequence("Ctrl+D"));
+                // две выделенные детали — столярное соединение пересечением
+                const std::vector<Id> pk = view_->pickedItems();
+                const Part* p1 = pk.size() == 2 ? ctl_->findPart(pk[0]) : nullptr;
+                const Part* p2 = pk.size() == 2 ? ctl_->findPart(pk[1]) : nullptr;
+                if (p1 && p2 && p1->assemblyId == p2->assemblyId) {
+                    const Id i1 = p1->id, i2 = p2->id;
+                    const QString n1 = Q(p1->name), n2 = Q(p2->name);
+                    QMenu* jm = m.addMenu("Соединить «" + n1 + "» и «" + n2 + "»");
+                    auto addJ = [this, jm](const QString& text, Id a, Id b, CarpentryJoint::Kind k) {
+                        jm->addAction(text, this, [this, a, b, k] {
+                            if (!ctl_->addCarpentryCmd(a, b, k).empty())
+                                statusBar()->showMessage("Соединение добавлено — параметры в свойствах изделия, раздел «Столярные соединения»", 5000);
+                        });
+                    };
+                    addJ("На ус 45°", i1, i2, CarpentryJoint::Miter);
+                    addJ("Вполдерева", i1, i2, CarpentryJoint::HalfLap);
+                    jm->addSeparator();
+                    addJ("Шипы на «" + n2 + "», гнёзда в «" + n1 + "»", i1, i2, CarpentryJoint::Tenon);
+                    addJ("Шипы на «" + n1 + "», гнёзда в «" + n2 + "»", i2, i1, CarpentryJoint::Tenon);
+                    jm->addSeparator();
+                    addJ("«" + n1 + "» закрывает «" + n2 + "»", i1, i2, CarpentryJoint::Butt);
+                    addJ("«" + n2 + "» закрывает «" + n1 + "»", i2, i1, CarpentryJoint::Butt);
+                    if (const Assembly* ja = ctl_->project().assembly(p1->assemblyId))
+                        for (const auto& cj : ja->carpentry)
+                            if ((cj.a == p1->roleKey && cj.b == p2->roleKey) || (cj.a == p2->roleKey && cj.b == p1->roleKey)) {
+                                const Id aid = ja->id, jid = cj.id;
+                                jm->addSeparator();
+                                jm->addAction("Убрать соединение (" + QString(carpentryKindName(cj.kind)) + ")", this,
+                                              [this, aid, jid] { ctl_->removeCarpentryCmd(aid, jid); });
+                            }
+                }
             }
             QString asmId = selected_;
             if (const Part* part = ctl_->findPart(id)) asmId = Q(part->assemblyId);

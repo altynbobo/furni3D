@@ -45,6 +45,7 @@ private:
     void buildImported(const ImportedObject& o);
     void buildZones(const Assembly& a);
     void buildMethod(const Assembly& a);
+    void buildCarpentry(const Assembly& a);
     void buildKitchenRow(const Assembly& a);
     void buildKitchenModule(const Assembly& a);
     void buildComponentSection(const Assembly& a);

@@ -169,6 +169,7 @@ void applyJoints(const Project& prj, const Assembly& a, GeneratedAssembly& g, st
             Part& F = g.parts[i];  // пласть
             Part& E = g.parts[j];  // торец
             if (!joinable(F) || !joinable(E)) continue;
+            if (g.joined(F.id, E.id)) continue;   // столярное соединение — без крепежа
             const PartFrame ff = partFrame(F), fe = partFrame(E);
             for (int k = 0; k < 3; ++k) {
                 bool eHi;  // торец E — на верхней стороне по оси k?

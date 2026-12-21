@@ -1,4 +1,5 @@
 #include "CabinetGenerator.h"
+#include "furniture/Carpentry.h"
 #include "furniture/Joints.h"
 #include "furniture/Layout.h"
 #include "furniture/Kitchen.h"
@@ -512,6 +513,7 @@ static std::vector<Part> instantiate(const Project& prj, const Assembly& host, c
             if (it->second.edgesSet) { p.edges = it->second.edges; p.ruleEdges = false; }
             if (it->second.contourSet) p.contour = it->second.contour;
         }
+    applyCarpentry(b, tmp);   // ус, вполдерева, шип-паз внутри модели компонента
     applyManualOps(b, tmp);
     stretchManualOps(b, tmp);
     for (const auto& x : tmp.diag.items) g.diag.add(x.severity, x.code, "Компонент «" + b.name + "»: " + x.message, host.id);
@@ -532,6 +534,8 @@ static std::vector<Part> instantiate(const Project& prj, const Assembly& host, c
         for (auto& op : p.ops) op.id = derivedId(p.id, op.id);
         out.push_back(p);
     }
+    for (const auto& [x, y] : tmp.joinedPairs)
+        if (ids.count(x) && ids.count(y)) g.joinedPairs.push_back({ids[x], ids[y]});
     slotHardware(prj, b, choice, R, host.id, in.key + ".", ids, g);
     return out;
 }
@@ -1499,6 +1503,7 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
         if (!g.diag.hasErrors()) {
             applyEdgeRules(prj, a, g);
             applyOverrides(prj, a, g);   // материал и кромка поверх модели (свои панели уже построены)
+            applyCarpentry(a, g);        // столярные соединения — до крепежа
             applyJoints(prj, a, g, &g.joints);
             applyManualOps(a, g);
             stretchManualOps(a, g);
@@ -1694,6 +1699,7 @@ GeneratedAssembly generateCabinet(const Project& prj, Assembly& a) {
     applyEdgeRules(prj, a, g);   // кромка по видимости торцов — правила метода
     applyOverrides(prj, a, g);   // материал, кромка; свободные детали
     applyMates(a, g);            // связи свободных деталей
+    applyCarpentry(a, g);        // столярные соединения: ус, вполдерева, шип-паз, «закрывает» — до крепежа
     applyJoints(prj, a, g, &g.joints);      // крепёж на стыках и полкодержатели — по фактической геометрии
     applyManualOps(a, g);        // отверстия, добавленные/убранные вручную
     return g;

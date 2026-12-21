@@ -129,6 +129,10 @@ public:
     void setMethods(const std::vector<ConstructionMethod>& lib, const std::string& label);
     // Свойства детали поверх метода: материал, кромка, отверстия
     bool editOverride(const Id& partId, const std::function<void(PartOverride&)>& fn, const std::string& label);
+    // столярные соединения двух деталей одного изделия (ус, вполдерева, шип-паз, «закрывает»)
+    Id addCarpentryCmd(const Id& partA, const Id& partB, CarpentryJoint::Kind kind);
+    bool setCarpentryCmd(const Id& asmId, const CarpentryJoint& j);
+    bool removeCarpentryCmd(const Id& asmId, const Id& jointId);
     // форма детали в плане: углы R/фаска/вырез, дуги сторон (пустая — прямоугольник)
     bool setPartContourCmd(const Id& partId, const PartContour& c);
     bool movePart(const Id& partId, double dx, double dy, double dz);           // стойка/полка — размеры ниш; свободная — сама

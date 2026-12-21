@@ -48,6 +48,9 @@ private:
     void buildKitchenRow(const Assembly& a);
     void buildKitchenModule(const Assembly& a);
     void buildComponentSection(const Assembly& a);
+    void componentInfo(const ComponentDef& d, QFormLayout* f);
+    void useRows(const ComponentDef& d, const std::map<std::string, std::string>& cur, const std::array<double, 3>* offset, QFormLayout* f,
+                 bool locked, std::function<void(std::map<std::string, std::string>, std::array<double, 3>)> apply);
     // фурнитура компонента «по схеме»: позиция каталога для каждого слота (выбор при вставке)
     void hwChoiceRows(const Assembly& body, const std::map<std::string, Id>& choice, QFormLayout* f, bool locked,
                       std::function<void(std::map<std::string, Id>)> apply);

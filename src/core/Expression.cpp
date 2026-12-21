@@ -200,9 +200,13 @@ double evalNode(const Expression::Node& n, const Expression::Resolver& r, const 
                 return v;
             }
             if (f == "abs") { need(1); return std::fabs(arg(0)); }
-            if (f == "round") { need(1); return std::round(arg(0)); }
-            if (f == "floor") { need(1); return std::floor(arg(0) + 1e-9); }
-            if (f == "ceil") { need(1); return std::ceil(arg(0) - 1e-9); }
+            // округление; второй аргумент — знаков после запятой (round(12.345; 2) = 12.35)
+            if (f == "round" || f == "floor" || f == "ceil") {
+                if (argc != 1 && argc != 2) throw ExprError("Формула «" + text + "»: функция " + f + " ждёт 1 или 2 арг.");
+                const double k = argc == 2 ? std::pow(10.0, std::round(arg(1))) : 1.0, x = arg(0) * k;
+                const double y = f == "round" ? std::round(x) : f == "floor" ? std::floor(x + 1e-9) : std::ceil(x - 1e-9);
+                return y / k;
+            }
             if (f == "sqrt") { need(1); return std::sqrt(arg(0)); }
             if (f == "clamp") { need(3); return std::min(std::max(arg(0), arg(1)), arg(2)); }
             throw ExprError("Формула «" + text + "»: неизвестная функция «" + f + "»");

@@ -21,6 +21,8 @@ struct Parameter {
     bool valid = false;
     double minValue = -1e12;  // ограничения (нарушение — ошибка, без молчаливой правки)
     double maxValue = 1e12;
+    bool exposed = false;     // открытый: меняется у каждой вставки компонента (число полок, отступ)
+    std::string category;     // папка в списке параметров
 };
 
 class ParameterSet {

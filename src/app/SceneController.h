@@ -45,6 +45,13 @@ public:
 
     // ---- изменения (каждое — один шаг истории) ----
     bool setParameterFormula(const Id& asmId, const std::string& name, const std::string& formula);
+    // свои параметры изделия/компонента: имя — латиница, без пробелов; W, H, D и параметры, от которых зависят другие, не удаляются
+    bool addParameter(const Id& asmId, const Parameter& p);
+    bool removeParameter(const Id& asmId, const std::string& name);
+    bool setParameterMeta(const Id& asmId, const std::string& name, const std::string& label, const std::string& unit, bool exposed,
+                          const std::string& category);
+    // вставка компонента в нишу: свои значения открытых параметров и смещение
+    bool setZoneUse(const Id& asmId, const Id& zoneId, const std::map<std::string, std::string>& params, const std::array<double, 3>& offset);
     void setPlacement(const Id& id, const Placement& pl);
     void setMaterialSlot(const Id& asmId, const std::string& slot, const Id& materialId);
     void setEdgeSlot(const Id& asmId, const std::string& slot, const Id& edgeId);

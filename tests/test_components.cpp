@@ -294,6 +294,56 @@ int main() {
             }
         }
     }
+    // ---------- 6б. Открытые параметры вставки, смещение, окружение ниши, округление до знаков ----------
+    {
+        Project q = makeDefaultProject();
+        q.assemblies.push_back(makeDefaultCabinet(q));
+        ComponentDef sh;
+        sh.id = newId();
+        sh.body = makeComponentBody(q, ComponentMount::Niche, 600, 900, 500, "Полки по числу");
+        Parameter n;
+        n.name = "n"; n.formula = "2"; n.exposed = true; n.label = "Число полок";
+        sh.body.params.add(n);
+        Parameter hid;
+        hid.name = "gap"; hid.formula = "1";   // закрытый — у вставки не меняется
+        sh.body.params.add(hid);
+        CustomPart s1 = panel("Полка", PanelOrient::Horizontal, 0, 0, 300, 600, 480);
+        s1.formula = {"W - 2*gap", "D - tBack - 20", "gap", "0", "round(H/(n+1); 1)"};
+        sh.body.customParts = {s1};
+        q.components.push_back(sh);
+        Zone* t = nullptr;
+        std::function<void(Zone&)> w = [&](Zone& z) { if (z.leaf()) { if (z.fill == ZoneFill::Empty && !t) t = &z; return; } for (auto& k : z.kids) w(k); };
+        w(q.assemblies[0].root);
+        CHECK(t != nullptr);
+        if (t) {
+            t->fill = ZoneFill::Component; t->componentId = sh.id;
+            t->cmpParams = {{"n", "3"}, {"gap", "50"}};   // gap закрыт — значение вставки не применяется
+            t->cmpOffset = {0, 10, 0};
+            const Id tz = t->id;
+            auto gq = regenerateAll(q);
+            CHECK(!gq[0].diag.hasErrors());
+            dumpErr(gq[0].diag);
+            const ZoneBox* zb = nullptr;
+            for (const auto& z : gq[0].zones) if (z.id == tz) zb = &z;
+            const Part* p = nullptr;
+            for (const auto& x : gq[0].parts) if (x.componentId == sh.id) p = &x;
+            CHECK(zb && p);
+            if (zb && p) {
+                const double H = zb->z1 - zb->z0, W = zb->x1 - zb->x0;
+                CHECK_NEAR(p->z0 - zb->z0, std::round(H / 4 * 10) / 10, 1e-6);   // n = 3 у вставки, округление до 0,1
+                CHECK_NEAR(p->length, W - 2, 1e-6);                             // gap остался 1
+                CHECK_NEAR(p->y0, zb->y0 + 10, 1e-6);                            // смещение по Y
+                CHECK(p->width > 300 && p->width < (zb->y1 - zb->y0) - 20 + 1e-6);   // tBack — толщина задней стенки
+            }
+            Project back;
+            Diagnostics d;
+            CHECK(deserializeProject(serializeProject(q), back, d));
+            const Zone* bz = back.assemblies[0].root.find(tz);
+            CHECK(bz && bz->cmpParams.at("n") == "3" && std::fabs(bz->cmpOffset[1] - 10) < 1e-9);
+            CHECK(back.component(sh.id)->body.params.find("n")->exposed);
+        }
+    }
+
     // ---------- 7. Библиотека: примеры, перенос с шаблоном, без дублей, обновление из файла ----------
     {
         QTemporaryDir dir;

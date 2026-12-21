@@ -174,6 +174,24 @@ static void putChoice(QJsonObject& o, const std::map<std::string, Id>& m) {
     if (!m.empty()) o["hwChoice"] = mapToJson(m);
 }
 
+// открытые параметры и смещение вставки компонента
+static void putUse(QJsonObject& o, const std::map<std::string, std::string>& params, const std::array<double, 3>* off) {
+    if (!params.empty()) {
+        QJsonObject p;
+        for (const auto& [k, v] : params) p[qs(k)] = qs(v);
+        o["cmpParams"] = p;
+    }
+    if (off && ((*off)[0] != 0 || (*off)[1] != 0 || (*off)[2] != 0)) o["cmpOffset"] = QJsonArray{(*off)[0], (*off)[1], (*off)[2]};
+}
+static void getUse(const QJsonObject& o, std::map<std::string, std::string>& params, std::array<double, 3>* off) {
+    const QJsonObject p = o["cmpParams"].toObject();
+    for (auto it = p.begin(); it != p.end(); ++it) params[it.key().toStdString()] = it.value().toString().toStdString();
+    if (off) {
+        const QJsonArray a = o["cmpOffset"].toArray();
+        for (int i = 0; i < 3 && i < a.size(); ++i) (*off)[size_t(i)] = a[i].toDouble();
+    }
+}
+
 // ---- операции (ручные отверстия) ----
 QJsonObject opToJson(const Operation& o) {
     static const char* faces[] = {"A", "B", "UMin", "UMax", "VMin", "VMax"};
@@ -206,6 +224,7 @@ QJsonObject zoneToJson(const Zone& z) {
         if (z.fill != ZoneFill::Empty) o["fill"] = fills[int(z.fill)];
         if (z.fill == ZoneFill::Component) o["component"] = qs(z.componentId);
         putChoice(o, z.hwChoice);
+        putUse(o, z.cmpParams, &z.cmpOffset);
         return o;
     }
     o["split"] = z.split == SplitAxis::X ? "x" : "z";
@@ -226,6 +245,7 @@ bool zoneFromJson(const QJsonObject& o, Zone& z, int depth) {
     z.fill = f == "drawer" ? ZoneFill::Drawer : f == "rod" ? ZoneFill::Rod : f == "component" ? ZoneFill::Component : ZoneFill::Empty;
     z.componentId = ss(o["component"]);
     z.hwChoice = mapFromJson(o["hwChoice"].toObject());
+    getUse(o, z.cmpParams, &z.cmpOffset);
     const QString sp = o["split"].toString();
     if (sp.isEmpty()) return true;
     z.split = sp == "x" ? SplitAxis::X : SplitAxis::Z;
@@ -295,9 +315,13 @@ ConstructionMethod methodFromJson(const QJsonObject& o) {
 
 QJsonObject assemblyToJson(const Assembly& a) {
     QJsonArray params;
-    for (const auto& pr : a.params.all())
-        params.append(QJsonObject{{"name", qs(pr.name)}, {"formula", qs(pr.formula)}, {"unit", qs(pr.unit)},
-                                  {"label", qs(pr.label)}, {"min", pr.minValue}, {"max", pr.maxValue}});
+    for (const auto& pr : a.params.all()) {
+        QJsonObject po{{"name", qs(pr.name)}, {"formula", qs(pr.formula)}, {"unit", qs(pr.unit)},
+                       {"label", qs(pr.label)}, {"min", pr.minValue}, {"max", pr.maxValue}};
+        if (pr.exposed) po["exposed"] = true;
+        if (!pr.category.empty()) po["category"] = qs(pr.category);
+        params.append(po);
+    }
     QJsonObject ao{{"id", qs(a.id)}, {"name", qs(a.name)}, {"type", a.type == AssemblyType::KitchenRow ? "kitchenRow" : "cabinet"},
                    {"placement", placementToJson(a.placement)}, {"params", params},
                    {"materialSlots", mapToJson(a.materialSlots)}, {"edgeSlots", mapToJson(a.edgeSlots)},
@@ -328,12 +352,14 @@ QJsonObject assemblyToJson(const Assembly& a) {
             if (!L.componentId.empty()) lo["component"] = qs(L.componentId);
             if (!L.hingeId.empty()) lo["hinges"] = qs(L.hingeId);
             putChoice(lo, L.hwChoice);
+            putUse(lo, L.cmpParams, nullptr);
             QJsonObject fo{{"id", qs(f.id)}, {"kind", kinds[int(f.kind)]}, {"hinge", hinges[int(f.hinge)]}, {"zones", zs}, {"look", lo}};
             if (f.kind == FrontKind::Drawer) {
                 QJsonObject d{{"runner", qs(f.drawer.runnerId)}, {"length", f.drawer.length},
                               {"boxHeight", f.drawer.boxHeight}, {"load", f.drawer.load}};
                 if (!f.drawer.componentId.empty()) d["component"] = qs(f.drawer.componentId);
                 putChoice(d, f.drawer.hwChoice);
+                putUse(d, f.drawer.cmpParams, &f.drawer.cmpOffset);
                 fo["drawer"] = d;
             }
             fr.append(fo);
@@ -443,6 +469,7 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
         Parameter pr;
         pr.name = ss(po["name"]); pr.formula = ss(po["formula"]); pr.unit = ss(po["unit"]); pr.label = ss(po["label"]);
         pr.minValue = po["min"].toDouble(-1e12); pr.maxValue = po["max"].toDouble(1e12);
+        pr.exposed = po["exposed"].toBool(false); pr.category = ss(po["category"]);
         a.params.add(pr);
     }
     a.materialSlots = mapFromJson(o["materialSlots"].toObject());
@@ -480,6 +507,7 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
             f.drawer.load = d["load"].toDouble(-1);
             f.drawer.componentId = ss(d["component"]);
             f.drawer.hwChoice = mapFromJson(d["hwChoice"].toObject());
+            getUse(d, f.drawer.cmpParams, &f.drawer.cmpOffset);
         }
         if (x.contains("look")) {
             const QJsonObject lo = x["look"].toObject();
@@ -501,6 +529,7 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
             L.componentId = ss(lo["component"]);
             L.hingeId = ss(lo["hinges"]);
             L.hwChoice = mapFromJson(lo["hwChoice"].toObject());
+            getUse(lo, L.cmpParams, nullptr);
         }
         if (f.id.empty() || f.zones.empty()) { diag.add(Severity::Warning, "file.front", "Повреждённый фасад пропущен", a.id); continue; }
         a.fronts.push_back(f);

@@ -472,7 +472,8 @@ struct Instance {
     std::string key;                          // префикс roleKey деталей
     Id zoneId, frontId;
     const std::map<std::string, Id>* choice = nullptr;
-    Expression::Resolver extra;               // внешние переменные (короб ящика)
+    const std::map<std::string, std::string>* params = nullptr;   // открытые параметры этой вставки
+    Expression::Resolver extra;               // внешние переменные: окружение (tLeft…, gLeft…), короб ящика (runner…)
 };
 
 // Вставка компонента в изделие: детали в координатах изделия с id от изделия и места вставки
@@ -487,6 +488,9 @@ static std::vector<Part> instantiate(const Project& prj, const Assembly& host, c
         if (Parameter* p = b.params.find(n)) { char s[32]; std::snprintf(s, sizeof s, "%.9g", v); p->formula = s; }
     };
     setP("W", in.size[0]); setP("D", in.size[1]); setP("H", in.size[2]);
+    if (in.params)   // своё значение открытого параметра у этой вставки; закрытые не меняются
+        for (const auto& [k, v] : *in.params)
+            if (Parameter* p = b.params.find(k); p && p->exposed && !v.empty()) p->formula = v;
     for (const auto& [k, v] : host.materialSlots) b.materialSlots[k] = v;   // материалы — как у изделия
     Diagnostics pd;
     if (!b.params.evaluate(componentResolver(prj, b, choice, in.extra), pd, host.id)) {
@@ -579,7 +583,7 @@ struct Builder {
     double W, H, t, tf, tdb, tdd, yFront, yBack;
     Id eFront, eHidden, eFacade;
     std::map<Id, ZoneGeo> geo;
-    struct PendingFront { std::string key; const ComponentDef* def; std::map<std::string, Id> choice; };
+    struct PendingFront { std::string key; const ComponentDef* def; std::map<std::string, Id> choice; std::map<std::string, std::string> params; };
     std::vector<PendingFront> pendingFronts;
     int nPart = 0, nShelf = 0, nDiv = 0, nDrawer = 0, nRod = 0;
     bool failed = false;
@@ -642,7 +646,7 @@ struct Builder {
             p.frontId = frontId;
             p.zoneId = zoneId;
             p.componentId = fd->id;
-            pendingFronts.push_back({key, fd, L.hwChoice});
+            pendingFronts.push_back({key, fd, L.hwChoice, L.cmpParams});
             return p;
         }
         const double y = inner ? yFront + 2 : insetFront(L) ? yFront : yFront - th;
@@ -999,17 +1003,20 @@ struct Builder {
             Instance in;
             in.def = boxDef;
             in.size = {bw, runner, boxH};
-            in.origin = {bx, y0b, bz};
+            in.origin = {bx + spec.cmpOffset[0], y0b + spec.cmpOffset[1], bz + spec.cmpOffset[2]};
             in.key = "dbox." + dk;
             in.zoneId = z.id;
             in.choice = &spec.hwChoice;
-            in.extra = [runLen, nW, fH, rd](const std::string& n, double& out) -> bool {
+            in.params = &spec.cmpParams;
+            const double gL = in.origin[0] - r.L.face, gR = r.R.face - (in.origin[0] + bw), gB = in.origin[2] - r.z0,
+                         gT = r.z1 - (in.origin[2] + boxH), gK = yBack - (in.origin[1] + runner), gF = in.origin[1] - yFront;
+            in.extra = envOf(r, gL, gR, gB, gT, gK, gF, [runLen, nW, fH, rd](const std::string& n, double& out) -> bool {
                 if (n == "runner") { out = runLen; return true; }
                 if (n == "nicheW") { out = nW; return true; }
                 if (n == "frontH") { out = fH; return true; }
                 if (n.rfind("runner.", 0) == 0 && rd) { out = rd->p(n.substr(7)); return true; }
                 return false;
-            };
+            });
             auto parts = instantiate(prj, a, in, g);
             if (parts.empty()) {
                 g.diag.add(Severity::Error, "drawer.component", "«" + a.name + "», " + zname + ": короб «" + boxDef->body.name + "» не построен", a.id);
@@ -1118,6 +1125,7 @@ struct Builder {
             in.zoneId = carrier.zoneId;
             in.frontId = carrier.frontId;
             in.choice = &pf.choice;
+            in.params = &pf.params;
             auto parts = instantiate(prj, a, in, g);
             if (parts.empty()) {
                 g.diag.add(Severity::Warning, "front.component", "«" + a.name + "», «" + carrier.name + "»: свой фасад «" + pf.def->body.name +
@@ -1164,6 +1172,21 @@ struct Builder {
         pendingFronts.clear();
     }
 
+    // окружение ниши для формул компонента (как контекст SWOODBox): толщины стенок вокруг и зазоры до них
+    static double wallT(const Bound& b) { return b.kind == Bound::Virtual ? 0.0 : std::fabs(b.outer - b.face); }
+    Expression::Resolver envOf(const ZoneGeo& r, double gl, double gr, double gb, double gt, double gk, double gf,
+                               Expression::Resolver more = {}) const {
+        const double tl = wallT(r.L), tr = wallT(r.R), tb = wallT(r.B), tt = wallT(r.T), tk = hasBack() ? tdb : 0.0;
+        return [=](const std::string& n, double& out) -> bool {
+            if (more && more(n, out)) return true;
+            static const char* names[] = {"tLeft", "tRight", "tBottom", "tTop", "tBack", "gLeft", "gRight", "gBottom", "gTop", "gBack", "gFront"};
+            const double vals[] = {tl, tr, tb, tt, tk, gl, gr, gb, gt, gk, gf};
+            for (int i = 0; i < 11; ++i) if (n == names[i]) { out = vals[i]; return true; }
+            return false;
+        };
+    }
+    bool hasBack() const { for (const auto& p : g.parts) if (p.role == PartRole::Back) return true; return false; }
+
     // компонент «в нишу»: габарит — ниша в свету (ширина × глубина × высота)
     void nicheComponent(const Zone& z, const ZoneGeo& r, const std::string& zname) {
         const ComponentDef* d = prj.component(z.componentId);
@@ -1177,10 +1200,12 @@ struct Builder {
         Instance in;
         in.def = d;
         in.size = {r.x1 - r.x0, yBack - yFront, r.z1 - r.z0};
-        in.origin = {r.x0, yFront, r.z0};
+        in.origin = {r.x0 + z.cmpOffset[0], yFront + z.cmpOffset[1], r.z0 + z.cmpOffset[2]};
         in.key = "cmp." + z.id;
         in.zoneId = z.id;
         in.choice = &z.hwChoice;
+        in.params = &z.cmpParams;
+        in.extra = envOf(r, z.cmpOffset[0], -z.cmpOffset[0], z.cmpOffset[2], -z.cmpOffset[2], -z.cmpOffset[1], z.cmpOffset[1]);
         for (auto& p : instantiate(prj, a, in, g)) g.parts.push_back(p);
         g.notes.push_back(zname + ": компонент «" + d->body.name + "»");
     }

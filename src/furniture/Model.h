@@ -166,6 +166,8 @@ struct Zone {
     ZoneFill fill = ZoneFill::Empty;   // для листа
     Id componentId;                    // fill = Component: определение компонента проекта
     std::map<std::string, Id> hwChoice;   // выбранная при вставке фурнитура компонента (ключ слота → позиция каталога)
+    std::map<std::string, std::string> cmpParams;   // открытые параметры компонента у этой вставки (имя → формула)
+    std::array<double, 3> cmpOffset{0, 0, 0};       // смещение компонента в нише по X, Y, Z
     bool leaf() const { return split == SplitAxis::None || kids.empty(); }
     Zone* find(const Id& zid);
     const Zone* find(const Id& zid) const;
@@ -196,6 +198,7 @@ struct FrontLook {
     Id hingeId;                                         // петли этого фасада (пусто — по изделию; kNoHardware — без петель)
     Id componentId;                                     // свой фасад из библиотеки (место «фасад»); пусто — по виду style
     std::map<std::string, Id> hwChoice;
+    std::map<std::string, std::string> cmpParams;
 };
 const char* frontStyleName(FrontLook::Style s);
 
@@ -209,6 +212,8 @@ struct DrawerSpec {
     double load = -1;        // ожидаемая нагрузка, кг (< 0 — не задана)
     Id componentId;          // своя конструкция короба из библиотеки (место «короб ящика»); пусто — встроенная по направляющим
     std::map<std::string, Id> hwChoice;
+    std::map<std::string, std::string> cmpParams;
+    std::array<double, 3> cmpOffset{0, 0, 0};
 };
 const char* drawerBoxName(int runnerType);
 

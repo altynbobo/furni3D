@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include <QRegularExpression>
 #include "geom/ShapeBuilder.h"
 #include <BRepPrimAPI_MakeBox.hxx>
 #include "furniture/Layout.h"
@@ -3114,11 +3115,17 @@ void MainWindow::moduleLibraryDialog(int mountFilter, const QString& asmId, cons
     dlg.setWindowTitle(mountFilter < 0 ? QString("Библиотека компонентов") : QString("Библиотека: ") + componentMountName(ComponentMount(mountFilter)));
     dlg.resize(860, 560);
     auto* hl = new QHBoxLayout(&dlg);
+    auto* leftCol = new QVBoxLayout;
+    auto* search = new QLineEdit;
+    search->setPlaceholderText("Поиск: название, группа, описание");
+    search->setClearButtonEnabled(true);
+    leftCol->addWidget(search);
     auto* tree = new QTreeWidget;
     tree->setHeaderLabels({"Модуль", "Размер"});
     tree->setIconSize(QSize(40, 40));
     tree->setColumnWidth(0, 300);
-    hl->addWidget(tree, 3);
+    leftCol->addWidget(tree, 1);
+    hl->addLayout(leftCol, 3);
     auto* right = new QVBoxLayout;
     hl->addLayout(right, 2);
     auto* pv = new QLabel;
@@ -3127,6 +3134,8 @@ void MainWindow::moduleLibraryDialog(int mountFilter, const QString& asmId, cons
     right->addWidget(pv);
     auto* info = new QLabel;
     info->setWordWrap(true);
+    info->setTextFormat(Qt::RichText);
+    info->setOpenExternalLinks(true);   // ссылки в описании (каталог поставщика, инструкция)
     right->addWidget(info);
     auto* ff = new QFormLayout;
     auto* width = new QDoubleSpinBox;
@@ -3167,9 +3176,11 @@ void MainWindow::moduleLibraryDialog(int mountFilter, const QString& asmId, cons
         tree->clear();
         mods = listModules(dir);
         std::map<std::string, QTreeWidgetItem*> groups;
+        const QString q = search->text().trimmed();
         for (size_t i = 0; i < mods.size(); ++i) {
             const ModuleInfo& m = mods[i];
             if (mountFilter >= 0 && int(m.mount) != mountFilter) continue;
+            if (!q.isEmpty() && !(Q(m.name) + " " + Q(m.group) + " " + Q(m.description)).contains(q, Qt::CaseInsensitive)) continue;
             QTreeWidgetItem*& g = groups[m.group];
             if (!g) {
                 g = new QTreeWidgetItem(tree, {Q(m.group)});
@@ -3184,6 +3195,7 @@ void MainWindow::moduleLibraryDialog(int mountFilter, const QString& asmId, cons
         }
         tree->expandAll();
     };
+    QObject::connect(search, &QLineEdit::textChanged, &dlg, [&] { reload(); });
     auto current = [&]() -> const ModuleInfo* {
         auto* it = tree->currentItem();
         if (!it || !it->parent()) return nullptr;
@@ -3198,8 +3210,11 @@ void MainWindow::moduleLibraryDialog(int mountFilter, const QString& asmId, cons
         QPixmap pm;
         if (pm.loadFromData(m->preview)) pv->setPixmap(pm);
         else pv->setText("нет превью");
+        QString desc = Q(m->description).toHtmlEscaped();
+        static const QRegularExpression url(R"((https?://[^\s<]+))");
+        desc.replace(url, "<a href=\"\\1\">\\1</a>");
         info->setText(QString("<b>%1</b><br>%2<br>%3 · своих панелей: %4")
-                          .arg(Q(m->name).toHtmlEscaped(), Q(m->description).toHtmlEscaped(),
+                          .arg(Q(m->name).toHtmlEscaped(), desc,
                                m->mount != ComponentMount::Room && m->mount != ComponentMount::Row ? QString(componentMountName(m->mount))
                                : m->kind == KitchenModule::None ? QString("изделие") : QString(kitchenModuleName(m->kind)))
                           .arg(m->panels));

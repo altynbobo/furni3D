@@ -1,4 +1,5 @@
 #include "SceneController.h"
+#include <cctype>
 #include "furniture/PartTransform.h"
 #include "io/ModuleLibrary.h"
 #include "io/Templates.h"
@@ -154,6 +155,62 @@ bool SceneController::setParameterFormula(const Id& asmId, const std::string& na
     // если пересчёт даёт ошибку параметров — значение остаётся, ошибка видна в журнале (без молчаливой правки)
     commit("«" + a->name + "»: " + name + " " + old + " → " + formula, true);
     return true;
+}
+
+bool SceneController::addParameter(const Id& asmId, const Parameter& p0) {
+    Assembly* a = prj_.assembly(asmId);
+    if (!a || lockedMsg(this, a->locked, a->name)) return false;
+    Parameter p = p0;
+    auto ok = !p.name.empty() && (std::isalpha((unsigned char)p.name[0]) || p.name[0] == '_');
+    for (char ch : p.name) ok = ok && (std::isalnum((unsigned char)ch) || ch == '_');
+    if (!ok) { emit modelChanged("Имя параметра — латиница, цифры и «_», начинается с буквы: «" + QString::fromStdString(p.name) + "»"); return false; }
+    if (a->params.find(p.name)) { emit modelChanged("Параметр «" + QString::fromStdString(p.name) + "» уже есть"); return false; }
+    try { Expression::parse(p.formula.empty() ? "0" : p.formula); }
+    catch (const ExprError& e) { emit modelChanged(QString::fromStdString(e.what())); return false; }
+    if (p.formula.empty()) p.formula = "0";
+    a->params.add(p);
+    commit("«" + a->name + "»: новый параметр " + p.name + " = " + p.formula, true);
+    return true;
+}
+
+bool SceneController::removeParameter(const Id& asmId, const std::string& name) {
+    Assembly* a = prj_.assembly(asmId);
+    if (!a || lockedMsg(this, a->locked, a->name)) return false;
+    if (name == "W" || name == "H" || name == "D") return false;
+    const auto deps = a->params.dependentsOf(name);
+    if (!deps.empty()) {
+        QStringList l;
+        for (const auto& d : deps) l << QString::fromStdString(d);
+        emit modelChanged("Параметр «" + QString::fromStdString(name) + "» используется в: " + l.join(", ") + " — сначала измените их");
+        return false;
+    }
+    auto& v = a->params.all();
+    const auto n0 = v.size();
+    v.erase(std::remove_if(v.begin(), v.end(), [&](const Parameter& p) { return p.name == name; }), v.end());
+    if (v.size() == n0) return false;
+    commit("«" + a->name + "»: параметр " + name + " удалён", true);
+    return true;
+}
+
+bool SceneController::setParameterMeta(const Id& asmId, const std::string& name, const std::string& label, const std::string& unit, bool exposed,
+                                       const std::string& category) {
+    return editAssembly(asmId, [&](Assembly& a) {
+        Parameter* p = a.params.find(name);
+        if (!p) return false;
+        p->label = label; p->unit = unit; p->exposed = exposed; p->category = category;
+        return true;
+    }, "параметр " + name + (exposed ? " — открытый" : ""));
+}
+
+bool SceneController::setZoneUse(const Id& asmId, const Id& zoneId, const std::map<std::string, std::string>& params,
+                                 const std::array<double, 3>& offset) {
+    return editAssembly(asmId, [&](Assembly& a) {
+        Zone* z = a.root.find(zoneId);
+        if (!z) return false;
+        z->cmpParams = params;
+        z->cmpOffset = offset;
+        return true;
+    }, "компонент в нише: параметры вставки");
 }
 
 void SceneController::setPlacement(const Id& id, const Placement& pl) {

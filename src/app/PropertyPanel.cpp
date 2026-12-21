@@ -679,6 +679,21 @@ void PropertyPanel::buildAssembly(const Assembly& a) {
     phint->setWordWrap(true);
     phint->setStyleSheet("color: gray; font-weight: normal");
     pl->addWidget(phint);
+    // поиск, свои параметры, «открытый» (меняется у каждой вставки компонента)
+    auto* ptools = new QHBoxLayout;
+    auto* psearch = new QLineEdit;
+    psearch->setPlaceholderText("Поиск: имя, подпись, категория");
+    psearch->setClearButtonEnabled(true);
+    ptools->addWidget(psearch, 1);
+    auto* padd = new QPushButton("+ Параметр");
+    auto* pmeta = new QPushButton("Свойства…");
+    auto* pdel = new QPushButton("✕");
+    pdel->setToolTip("Удалить свой параметр (W, H, D и используемые в формулах — нельзя)");
+    for (auto* b : {padd, pmeta, pdel}) { b->setEnabled(!a.locked); ptools->addWidget(b); }
+    pl->addLayout(ptools);
+    std::vector<const Parameter*> ordered;
+    for (const auto& p : a.params.all()) ordered.push_back(&p);
+    std::stable_sort(ordered.begin(), ordered.end(), [](const Parameter* x, const Parameter* y) { return x->category < y->category; });
     auto* table = new QTableWidget(int(a.params.all().size()), 3);
     table->setHorizontalHeaderLabels({"Параметр", "Формула", "Значение"});
     table->verticalHeader()->hide();
@@ -689,9 +704,11 @@ void PropertyPanel::buildAssembly(const Assembly& a) {
     table->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
     int row = 0;
-    for (const auto& p : a.params.all()) {
-        auto* n = new QTableWidgetItem(Q(p.label.empty() ? p.name : p.label));
-        n->setToolTip("Имя в формулах: " + Q(p.name));
+    for (const Parameter* pp : ordered) {
+        const Parameter& p = *pp;
+        auto* n = new QTableWidgetItem((p.exposed ? "◉ " : "") + (p.category.empty() ? QString() : "[" + Q(p.category) + "] ") +
+                                       Q(p.label.empty() ? p.name : p.label));
+        n->setToolTip("Имя в формулах: " + Q(p.name) + (p.exposed ? "\n◉ открытый — меняется у каждой вставки компонента" : ""));
         n->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
         n->setData(Qt::UserRole, Q(p.name));
         auto* f = new QTableWidgetItem(Q(p.formula));
@@ -712,6 +729,70 @@ void PropertyPanel::buildAssembly(const Assembly& a) {
         QTimer::singleShot(0, this, [this, id, name, formula] { ctl_->setParameterFormula(id, name, formula); });
     });
     pl->addWidget(table);
+    connect(psearch, &QLineEdit::textChanged, this, [table](const QString& t) {
+        for (int r = 0; r < table->rowCount(); ++r) {
+            const QString hay = table->item(r, 0)->text() + " " + table->item(r, 0)->data(Qt::UserRole).toString() + " " + table->item(r, 1)->text();
+            table->setRowHidden(r, !t.isEmpty() && !hay.contains(t, Qt::CaseInsensitive));
+        }
+    });
+    auto paramDialog = [this, id](const Parameter* cur) {
+        QDialog dlg(this);
+        dlg.setWindowTitle(cur ? "Свойства параметра" : "Новый параметр");
+        auto* f = new QFormLayout(&dlg);
+        auto* name = new QLineEdit(cur ? Q(cur->name) : QString());
+        name->setPlaceholderText("nShelves");
+        name->setEnabled(!cur);
+        auto* label = new QLineEdit(cur ? Q(cur->label) : QString());
+        label->setPlaceholderText("Число полок");
+        auto* formula = new QLineEdit(cur ? Q(cur->formula) : QString("0"));
+        formula->setEnabled(!cur);
+        auto* unit = new QLineEdit(cur ? Q(cur->unit) : QString("мм"));
+        auto* cat = new QLineEdit(cur ? Q(cur->category) : QString());
+        cat->setPlaceholderText("Полки");
+        auto* ex = new QCheckBox("Открытый — менять у каждой вставки компонента");
+        ex->setChecked(cur && cur->exposed);
+        f->addRow("Имя в формулах:", name);
+        f->addRow("Подпись:", label);
+        f->addRow("Значение / формула:", formula);
+        f->addRow("Единица:", unit);
+        f->addRow("Категория:", cat);
+        f->addRow(ex);
+        auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        f->addRow(bb);
+        connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+        connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+        if (dlg.exec() != QDialog::Accepted) return;
+        if (cur) {
+            const std::string nm = cur->name;
+            QTimer::singleShot(0, this, [=] {
+                ctl_->setParameterMeta(id, nm, label->text().trimmed().toStdString(), unit->text().trimmed().toStdString(), ex->isChecked(),
+                                       cat->text().trimmed().toStdString());
+            });
+        } else {
+            Parameter p;
+            p.name = name->text().trimmed().toStdString();
+            p.label = label->text().trimmed().toStdString();
+            p.formula = formula->text().trimmed().toStdString();
+            p.unit = unit->text().trimmed().toStdString();
+            p.category = cat->text().trimmed().toStdString();
+            p.exposed = ex->isChecked();
+            QTimer::singleShot(0, this, [=] { ctl_->addParameter(id, p); });
+        }
+    };
+    connect(padd, &QPushButton::clicked, this, [paramDialog] { paramDialog(nullptr); });
+    auto currentName = [table]() -> std::string {
+        const int r = table->currentRow();
+        return r < 0 || !table->item(r, 0) ? std::string() : table->item(r, 0)->data(Qt::UserRole).toString().toStdString();
+    };
+    connect(pmeta, &QPushButton::clicked, this, [this, id, paramDialog, currentName] {
+        const Assembly* cur = ctl_->project().assembly(id);
+        const std::string nm = currentName();
+        if (cur && !nm.empty()) paramDialog(cur->params.find(nm));
+    });
+    connect(pdel, &QPushButton::clicked, this, [this, id, currentName] {
+        const std::string nm = currentName();
+        if (!nm.empty()) QTimer::singleShot(0, this, [=] { ctl_->removeParameter(id, nm); });
+    });
     auto* deps = new QLabel;
     deps->setWordWrap(true);
     deps->setStyleSheet("color: gray");
@@ -941,6 +1022,10 @@ void PropertyPanel::buildZones(const Assembly& a) {
         });
         cf->addRow("Компонент:", cc);
         if (const ComponentDef* d = ctl_->project().component(z->componentId)) {
+            componentInfo(*d, cf);
+            useRows(*d, z->cmpParams, &z->cmpOffset, cf, locked, [this, aid, zid](std::map<std::string, std::string> pv, std::array<double, 3> off) {
+                QTimer::singleShot(0, this, [=] { ctl_->setZoneUse(aid, zid, pv, off); });
+            });
             hwChoiceRows(d->body, z->hwChoice, cf, locked, [this, aid, zid](std::map<std::string, Id> ch) {
                 QTimer::singleShot(0, this, [=] { ctl_->setZoneHwChoice(aid, zid, ch); });
             });
@@ -1137,10 +1222,15 @@ void PropertyPanel::buildFrontEditor(const Assembly& a, const Front& f, QFormLay
                 apply([&](Front& n) { n.drawer.componentId = v.toStdString(); n.drawer.hwChoice.clear(); });
             });
             ff->addRow("Конструкция короба:", bc);
-            if (const ComponentDef* d = prj.component(f.drawer.componentId))
+            if (const ComponentDef* d = prj.component(f.drawer.componentId)) {
+                componentInfo(*d, ff);
+                useRows(*d, f.drawer.cmpParams, &f.drawer.cmpOffset, ff, locked, [apply](std::map<std::string, std::string> pv, std::array<double, 3> off) {
+                    apply([&](Front& n) { n.drawer.cmpParams = pv; n.drawer.cmpOffset = off; });
+                });
                 hwChoiceRows(d->body, f.drawer.hwChoice, ff, locked, [apply](std::map<std::string, Id> ch) {
                     apply([&](Front& n) { n.drawer.hwChoice = ch; });
                 });
+            }
         }
         const Id rid = f.drawer.runnerId.empty() ? prj.hardwareSlot(a, "runner") : f.drawer.runnerId;
         const HardwareDef* rd = prj.hardwareDef(rid);
@@ -1195,8 +1285,13 @@ void PropertyPanel::buildFrontEditor(const Assembly& a, const Front& f, QFormLay
             apply([&](Front& n) { n.look.componentId = v.toStdString(); n.look.hwChoice.clear(); });
         });
         ff->addRow("Конструкция фасада:", fc);
-        if (const ComponentDef* d = prj.component(L.componentId))
+        if (const ComponentDef* d = prj.component(L.componentId)) {
+            componentInfo(*d, ff);
+            useRows(*d, L.cmpParams, nullptr, ff, locked, [apply](std::map<std::string, std::string> pv, std::array<double, 3>) {
+                apply([&](Front& n) { n.look.cmpParams = pv; });
+            });
             hwChoiceRows(d->body, L.hwChoice, ff, locked, [apply](std::map<std::string, Id> ch) { apply([&](Front& n) { n.look.hwChoice = ch; }); });
+        }
     }
     if (L.componentId.empty())
         combo("Вид:", {"Гладкий", "Фрезерованный", "Рамка со стеклом", "Стекло"}, int(L.style), [](Front& n, int i) { n.look.style = FrontLook::Style(i); });
@@ -2390,6 +2485,66 @@ void PropertyPanel::buildComponentSection(const Assembly& a) {
     connect(save, &QPushButton::clicked, this, [this, aid] { emit saveToLibraryRequested(Q(aid)); });
     f->addRow(save);
     lay_->addWidget(sec);
+}
+
+// Описание компонента: ссылки (каталог поставщика, инструкция) открываются щелчком
+void PropertyPanel::componentInfo(const ComponentDef& d, QFormLayout* f) {
+    const QString text = Q(d.description.empty() ? d.body.name : d.description);
+    if (text.isEmpty()) return;
+    QString html = text.toHtmlEscaped();
+    static const QRegularExpression url(R"((https?://[^\s<]+))");
+    html.replace(url, "<a href=\"\\1\">\\1</a>");
+    auto* l = new QLabel(html);
+    l->setWordWrap(true);
+    l->setTextFormat(Qt::RichText);
+    l->setOpenExternalLinks(true);
+    l->setStyleSheet("color: gray");
+    f->addRow(l);
+}
+
+// Открытые параметры компонента у этой вставки (пусто — как в модели) и смещение по X, Y, Z
+void PropertyPanel::useRows(const ComponentDef& d, const std::map<std::string, std::string>& cur, const std::array<double, 3>* offset, QFormLayout* f,
+                            bool locked, std::function<void(std::map<std::string, std::string>, std::array<double, 3>)> apply) {
+    const std::array<double, 3> off = offset ? *offset : std::array<double, 3>{0, 0, 0};
+    for (const auto& p : d.body.params.all()) {
+        if (!p.exposed) continue;
+        auto* e = new QLineEdit;
+        e->setPlaceholderText(Q(p.formula) + " (в модели)");
+        if (auto it = cur.find(p.name); it != cur.end()) e->setText(Q(it->second));
+        e->setEnabled(!locked);
+        e->setToolTip("Открытый параметр «" + Q(p.name) + "»: число или формула (W, H, D, tLeft…); пусто — как в модели");
+        const std::string nm = p.name;
+        connect(e, &QLineEdit::editingFinished, this, [e, nm, cur, off, apply] {
+            auto m = cur;
+            const std::string v = e->text().trimmed().toStdString();
+            if (v.empty()) m.erase(nm); else m[nm] = v;
+            if (m != cur) apply(m, off);
+        });
+        f->addRow(Q(p.label.empty() ? p.name : p.label) + ":", e);
+    }
+    if (!offset) return;
+    auto* row = new QWidget;
+    auto* hl = new QHBoxLayout(row);
+    hl->setContentsMargins(0, 0, 0, 0);
+    static const char* ax[] = {"X", "Y", "Z"};
+    for (int k = 0; k < 3; ++k) {
+        auto* sb = new QDoubleSpinBox;
+        sb->setRange(-2000, 2000);
+        sb->setDecimals(1);
+        sb->setPrefix(QString(ax[k]) + " ");
+        sb->setValue(off[size_t(k)]);
+        sb->setKeyboardTracking(false);
+        sb->setButtonSymbols(QAbstractSpinBox::NoButtons);
+        sb->setEnabled(!locked);
+        connect(sb, &QDoubleSpinBox::valueChanged, this, [k, cur, off, apply](double v) {
+            auto o = off;
+            o[size_t(k)] = v;
+            apply(cur, o);
+        });
+        hl->addWidget(sb);
+    }
+    row->setToolTip("Смещение компонента от места вставки, мм (в формулах — gLeft, gBottom… зазоры до стенок)");
+    f->addRow("Смещение:", row);
 }
 
 }  // namespace f3d

@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "LibraryPanel.h"
 #include "furniture/Contour.h"
 #include <QRegularExpression>
 #include "geom/ShapeBuilder.h"
@@ -426,7 +427,18 @@ void MainWindow::buildDocks() {
     lib->setWidget(tabs);
     addDockWidget(Qt::RightDockWidgetArea, lib);
     tabifyDockWidget(left, lib);
+    // Справа (вкладкой): библиотека модулей и компонентов — плитки для перетаскивания в 3D
+    auto* comps = new QDockWidget("КОМПОНЕНТЫ", this);
+    comps->setObjectName("dockComponents");
+    libPanel_ = new LibraryPanel;
+    comps->setWidget(libPanel_);
+    addDockWidget(Qt::RightDockWidgetArea, comps);
+    tabifyDockWidget(left, comps);
     left->raise();
+    connect(libPanel_, &LibraryPanel::insertRequested, this, &MainWindow::insertFromLibrary);
+    connect(libPanel_, &LibraryPanel::manageRequested, this, [this] { moduleLibraryDialog(-1, {}, {}); libPanel_->reload(); });
+    connect(view_, &OcctView::libraryDropped, this, &MainWindow::libraryDrop);
+    QTimer::singleShot(0, this, [this] { libPanel_->setDir(modulesDir()); });
 
     connect(matTable_, &QTableWidget::cellChanged, this, [this](int r, int c) {
         if (updating_) return;
@@ -3132,6 +3144,7 @@ void MainWindow::saveToModuleLibrary(const QString& asmId) {
     }
     if (!editsDef.empty()) ctl_->setComponentSource(editsDef, path.toStdString(), gname);   // обновления — из этого файла
     statusBar()->showMessage("«" + Q(n) + "» сохранён в библиотеку: " + path, 8000);
+    if (libPanel_) libPanel_->reload();
 }
 
 void MainWindow::emptyModuleDialog() {
@@ -3347,6 +3360,78 @@ void MainWindow::moduleLibraryDialog(int mountFilter, const QString& asmId, cons
     reload();
     show();
     dlg.exec();
+}
+
+// Двойной щелчок в панели библиотеки: изделие — в ряд/помещение, компонент — на выбранное (как «Вставить» в окне)
+void MainWindow::insertFromLibrary(const QString& path) {
+    AssemblyTemplate t;
+    ModuleInfo mi;
+    Diagnostics d;
+    if (!loadModule(path, t, &mi, d)) { statusBar()->showMessage("Не удалось прочитать: " + path, 6000); return; }
+    if (mi.mount == ComponentMount::Room || mi.mount == ComponentMount::Row) { insertModuleFile(path, mi.W); return; }
+    const Id def = ctl_->importLibraryComponent(t, path.toStdString());
+    if (!def.empty()) placeComponent(def, mi.mount, {}, {});
+}
+
+// Брошено из панели библиотеки в 3D: изделие — на пол под курсором или в ряд кухни, на который брошено;
+// компонент — в нишу под курсором (по точке попадания), на ящик или фасад под курсором. Shift — связанная копия.
+void MainWindow::libraryDrop(const QString& path, const QString& owner, double x, double y, double z, bool hit, bool shift) {
+    AssemblyTemplate t;
+    ModuleInfo mi;
+    Diagnostics d;
+    if (!loadModule(path, t, &mi, d)) { statusBar()->showMessage("Не удалось прочитать: " + path, 6000); return; }
+    const Project& prj = ctl_->project();
+    const Part* part = ctl_->findPart(owner.toStdString());
+    const Assembly* a = part ? prj.assembly(part->assemblyId) : prj.assembly(owner.toStdString());
+    if (mi.mount == ComponentMount::Room || mi.mount == ComponentMount::Row) {
+        Id rowId, after;
+        if (a && a->type == AssemblyType::KitchenRow) rowId = a->id;
+        else if (a && !a->kitchenRow.empty()) { rowId = a->kitchenRow; after = a->id; }
+        std::vector<std::string> notes;
+        // на полу — центром под курсором, передом к курсору
+        const Id id = ctl_->insertLibraryModule(t, mi.W, rowId, after, &notes, rowId.empty() ? x - mi.W / 2 : std::numeric_limits<double>::quiet_NaN(),
+                                                rowId.empty() ? y : 0, shift, path.toStdString());
+        if (id.empty()) return;
+        selectId(Q(id), false);
+        view_->selectObject(id);
+        QString msg = QString("«%1» — %2").arg(Q(mi.name), rowId.empty() ? QString("на полу") : QString("в ряду"));
+        if (shift) msg += " · связанная копия: правка любой копии меняет все";
+        for (const auto& n : notes) msg += " · " + Q(n);
+        statusBar()->showMessage(msg, 8000);
+        return;
+    }
+    if (!a) {
+        statusBar()->showMessage(QString("«%1» — компонент: бросьте его на %2").arg(Q(mi.name),
+                                     mi.mount == ComponentMount::Niche ? "нишу шкафа" : mi.mount == ComponentMount::DrawerBox ? "ящик" : "фасад"), 6000);
+        return;
+    }
+    QString target;
+    if (mi.mount == ComponentMount::Niche) {
+        // ниша-лист, в которую попала точка (в координатах изделия); самая маленькая из подходящих
+        gp_Pnt lp(x, y, z);
+        lp.Transform(assemblyTrsf(a->placement).Inverted());
+        double best = 1e300;
+        for (const auto& g : ctl_->generated()) {
+            if (g.assemblyId != a->id) continue;
+            for (const auto& zb : g.zones) {
+                if (!zb.leaf) continue;
+                const double tol = 20;
+                // по ширине и высоте; глубину не ограничиваем — точка часто на фасаде перед нишей
+                if (lp.X() < zb.x0 - tol || lp.X() > zb.x1 + tol || lp.Z() < zb.z0 - tol || lp.Z() > zb.z1 + tol) continue;
+                const double vol = (zb.x1 - zb.x0) * (zb.y1 - zb.y0) * (zb.z1 - zb.z0);
+                if (vol < best) { best = vol; target = Q(zb.id); }
+            }
+        }
+        if (target.isEmpty() && part) target = Q(part->zoneId);
+        (void)hit;
+    } else if (part) {
+        target = mi.mount == ComponentMount::Front && !part->frontId.empty() ? Q(part->frontId) : Q(part->zoneId);
+    }
+    const QString asmId = Q(a->id);   // импорт добавляет изделия в проект — указатель a после него недействителен
+    const Id def = ctl_->importLibraryComponent(t, path.toStdString());
+    if (def.empty()) return;
+    if (placeComponent(def, mi.mount, asmId, target) && shift)
+        statusBar()->showMessage("Компонент поставлен. Компоненты ниш, ящиков и фасадов и так связаны: правка определения меняет все вставки", 8000);
 }
 
 // Компонент проекта → на место. Цель: явная (из свойств) или по выбору: ниша, деталь фасада, деталь ящика.

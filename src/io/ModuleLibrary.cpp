@@ -1,6 +1,9 @@
 #include "io/ModuleLibrary.h"
+#include "io/ProjectFile.h"
 
+#include <QCryptographicHash>
 #include <QDir>
+#include <QJsonDocument>
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
@@ -191,6 +194,129 @@ Id importComponent(Project& prj, const AssemblyTemplate& t, const std::string& l
     return d.id;
 }
 
+namespace {
+// своё у копии: имя, место, видимость, габарит, зеркальность, ряд кухни, ссылка
+void stripOwn(Assembly& a) {
+    a.id.clear(); a.name.clear(); a.placement = Placement{}; a.visible = true; a.hiddenParts.clear(); a.locked = false;
+    a.mirrored = false; a.kitchenRow.clear(); a.moduleH = a.moduleD = 0; a.linkDef.clear(); a.linkSig.clear(); a.editsComponent.clear();
+    for (const char* n : {"W", "H", "D"})
+        if (Parameter* p = a.params.find(n)) { p->formula.clear(); p->value = 0; }
+}
+// ID своих деталей → заданные (по порядку), вместе со всеми ссылками (свойства, связи, соединения, крепёж)
+Assembly remapCustomIds(const Assembly& a, const std::vector<Id>& ids) {
+    QString js = QString::fromUtf8(QJsonDocument(assemblyToJson(a)).toJson(QJsonDocument::Compact));
+    // сначала во временные метки, чтобы старые и новые ID не перепутались
+    for (size_t i = 0; i < a.customParts.size(); ++i) js.replace(QString::fromStdString(a.customParts[i].id), QString("#cp%1#").arg(i));
+    for (size_t i = 0; i < a.customParts.size() && i < ids.size(); ++i) js.replace(QString("#cp%1#").arg(i), QString::fromStdString(ids[i]));
+    Diagnostics d;
+    Assembly out = assemblyFromJson(QJsonDocument::fromJson(js.toUtf8()).object(), d);
+    out.freeform = a.freeform;
+    return out;
+}
+
+// тело определения → в копию, своё у копии сохраняется; свои детали копии — со своими ID
+void applyDef(Assembly& inst, const Assembly& body0, bool freshIds = false) {
+    std::vector<Id> ids;
+    for (size_t i = 0; i < body0.customParts.size(); ++i) ids.push_back(!freshIds && i < inst.customParts.size() ? inst.customParts[i].id : newId());
+    const Assembly body = remapCustomIds(body0, ids);
+    Assembly keep = inst;
+    inst = body;
+    inst.id = keep.id; inst.name = keep.name; inst.placement = keep.placement; inst.visible = keep.visible;
+    inst.hiddenParts = keep.hiddenParts; inst.locked = keep.locked; inst.mirrored = keep.mirrored;
+    inst.kitchenRow = keep.kitchenRow; inst.moduleH = keep.moduleH; inst.moduleD = keep.moduleD;
+    inst.linkDef = keep.linkDef; inst.editsComponent.clear();
+    for (const char* n : {"W", "H", "D"}) {
+        const Parameter* o = keep.params.find(n);
+        Parameter* p = inst.params.find(n);
+        if (o && p) { p->formula = o->formula; p->value = o->value; }
+    }
+}
+}  // namespace
+
+std::string linkSignature(const Assembly& a0) {
+    Assembly a = a0;
+    stripOwn(a);
+    QString js = QString::fromUtf8(QJsonDocument(assemblyToJson(a)).toJson(QJsonDocument::Compact));
+    for (size_t i = 0; i < a.customParts.size(); ++i) js.replace(QString::fromStdString(a.customParts[i].id), QString("#cp%1#").arg(i));
+    return QCryptographicHash::hash(js.toUtf8(), QCryptographicHash::Sha1).toHex().toStdString();
+}
+
+int linkedCount(const Project& prj, const Id& defId) {
+    int n = 0;
+    for (const auto& a : prj.assemblies) if (a.linkDef == defId) ++n;
+    return n;
+}
+
+Id linkAssembly(Project& prj, const Id& asmId, const std::string& libFile, const std::string& description) {
+    auto it = std::find_if(prj.assemblies.begin(), prj.assemblies.end(), [&](const Assembly& a) { return a.id == asmId; });
+    if (it == prj.assemblies.end() || it->type == AssemblyType::KitchenRow) return {};
+    ComponentDef* def = nullptr;
+    if (!libFile.empty())
+        for (auto& c : prj.components) if (c.linked && c.libFile == libFile) def = &c;
+    if (def) {
+        it->linkDef = def->id;
+        applyDef(*it, def->body, true);   // вторая и следующие копии — точно как определение, свои детали — со своими ID
+    } else {
+        ComponentDef d;
+        d.id = newId();
+        d.libFile = libFile;
+        d.linked = true;
+        d.group = "Связанные изделия";
+        d.description = description;
+        d.body = *it;
+        d.body.placement = Placement{};
+        d.body.linkDef.clear(); d.body.linkSig.clear();
+        prj.components.push_back(d);
+        def = &prj.components.back();
+        it->linkDef = def->id;
+    }
+    it->linkSig = linkSignature(def->body);
+    return def->id;
+}
+
+void unlinkAssembly(Project& prj, const Id& asmId) {
+    for (auto& a : prj.assemblies)
+        if (a.id == asmId) { a.linkDef.clear(); a.linkSig.clear(); }
+}
+
+int syncLinked(Project& prj, std::vector<std::string>* notes) {
+    int changed = 0;
+    for (auto& def : prj.components) {
+        if (!def.linked) continue;
+        std::string defSig = linkSignature(def.body);
+        // 1. копия правлена (определение то же, копия — другая) → её тело становится определением
+        for (auto& a : prj.assemblies) {
+            if (a.linkDef != def.id || a.linkSig != defSig) continue;
+            const std::string cur = linkSignature(a);
+            if (cur == a.linkSig) continue;
+            Assembly body = a;
+            body.placement = Placement{};
+            body.linkDef.clear(); body.linkSig.clear();
+            body.editsComponent.clear();
+            def.body = body;
+            defSig = cur;
+            a.linkSig = cur;
+            if (notes) notes->push_back("«" + a.name + "»: правка перенесена во все связанные копии");
+            break;   // за один шаг — одна правленая копия
+        }
+        // 2. остальные копии — по определению
+        for (auto& a : prj.assemblies) {
+            if (a.linkDef != def.id) continue;
+            if (a.linkSig == defSig && linkSignature(a) == defSig) continue;
+            applyDef(a, def.body);
+            a.linkSig = defSig;
+            ++changed;
+        }
+    }
+    // ссылка на пропавшее определение — копия становится самостоятельной
+    for (auto& a : prj.assemblies)
+        if (!a.linkDef.empty() && std::none_of(prj.components.begin(), prj.components.end(), [&](const ComponentDef& c) { return c.id == a.linkDef; })) {
+            a.linkDef.clear(); a.linkSig.clear();
+            if (notes) notes->push_back("«" + a.name + "»: определение связи не найдено — изделие стало самостоятельным");
+        }
+    return changed;
+}
+
 int updateComponentsFromLibrary(Project& prj, std::vector<std::string>* notes) {
     int n = 0;
     for (size_t i = 0; i < prj.components.size(); ++i) {
@@ -210,11 +336,13 @@ int updateComponentsFromLibrary(Project& prj, std::vector<std::string>* notes) {
         prj.components.erase(std::remove_if(prj.components.begin(), prj.components.end(), [&](const ComponentDef& c) { return c.id == tmp; }),
                              prj.components.end());
         ComponentDef* cur = prj.component(keep);
+        if (cur->linked) body.freeform = !t.data.assemblies.empty() && t.data.assemblies.front().freeform;   // связанное изделие — как в файле
         cur->body = body;
         cur->description = t.description;
         ++n;
         if (notes) notes->push_back("Обновлён компонент «" + body.name + "»");
     }
+    syncLinked(prj, notes);   // связанные копии — по обновлённым определениям
     return n;
 }
 

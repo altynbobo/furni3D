@@ -525,6 +525,25 @@ void PropertyPanel::buildAssembly(const Assembly& a) {
         if (!n.empty() && cur && cur->name != n) QTimer::singleShot(0, this, [this, id, n] { ctl_->rename(id, n); });
     });
     selL->addWidget(nameEdit);
+    if (!a.linkDef.empty()) {   // связанная копия
+        int n = 0;
+        for (const auto& x : prj.assemblies) n += int(x.linkDef == a.linkDef);
+        auto* box = new QFrame;
+        box->setObjectName("linkBanner");
+        box->setStyleSheet("#linkBanner { border: 1px solid palette(highlight); border-radius: 4px; }");
+        auto* bl = new QVBoxLayout(box);
+        bl->setContentsMargins(6, 4, 6, 4);
+        auto* l = new QLabel(QString("🔗 Связанная копия (всего %1). Правка меняет все копии; своё у каждой — имя, место, "
+                                     "размеры, зеркальность.").arg(n));
+        l->setWordWrap(true);
+        auto* un = new QPushButton("Отвязать");
+        un->setToolTip("Сделать эту копию самостоятельной — дальше она правится отдельно");
+        un->setEnabled(!a.locked);
+        connect(un, &QPushButton::clicked, this, [this, id] { QTimer::singleShot(0, this, [this, id] { ctl_->unlinkCmd(id); }); });
+        bl->addWidget(l);
+        bl->addWidget(un, 0, Qt::AlignLeft);
+        selL->addWidget(box);
+    }
     lay_->addWidget(selSec);
     if (a.freeform) buildComponentSection(a);
 

@@ -1,6 +1,9 @@
 #include "OcctView.h"
 
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QEasingCurve>
+#include <QMimeData>
 #include <QVariantAnimation>
 
 #include <AIS_InteractiveObject.hxx>
@@ -91,6 +94,7 @@ OcctView::OcctView(QWidget* parent) : QWidget(parent) {
     setAttribute(Qt::WA_NoSystemBackground);
     setAttribute(Qt::WA_NativeWindow);
     setMouseTracking(true);
+    setAcceptDrops(true);   // модули и компоненты из боковой панели библиотеки
     setFocusPolicy(Qt::StrongFocus);
     setMinimumSize(200, 200);
     progressive_.setInterval(0);
@@ -2995,4 +2999,42 @@ void OcctView::handleViewRedraw(const Handle(AIS_InteractiveContext)& ctx, const
     if (myToAskNextFrame) QMetaObject::invokeMethod(this, [this] { update(); }, Qt::QueuedConnection);
 }
 
+}  // namespace f3d
+
+// ===== перетаскивание из библиотеки =====
+namespace f3d {
+static const char* kLibMime = "application/x-furni3d-module";
+
+void OcctView::dragEnterEvent(QDragEnterEvent* e) {
+    if (e->mimeData()->hasFormat(kLibMime)) e->acceptProposedAction();
+}
+
+void OcctView::dragMoveEvent(QDragMoveEvent* e) {
+    if (!e->mimeData()->hasFormat(kLibMime)) return;
+    const Graphic3d_Vec2i pos = pixelPos(this, e->position());
+    ctx_->MoveTo(pos.x(), pos.y(), view_, true);   // подсветка того, куда встанет
+    e->acceptProposedAction();
+}
+
+void OcctView::dragLeaveEvent(QDragLeaveEvent*) {
+    ctx_->ClearDetected(true);
+}
+
+void OcctView::dropEvent(QDropEvent* e) {
+    if (!e->mimeData()->hasFormat(kLibMime)) return;
+    const QString path = QString::fromUtf8(e->mimeData()->data(kLibMime));
+    const Graphic3d_Vec2i pos = pixelPos(this, e->position());
+    const QString owner = detectedOwner(pos);
+    gp_Pnt p;
+    bool hit = false;
+    if (!owner.isEmpty() && ctx_->MainSelector()->NbPicked() > 0) {
+        p = ctx_->MainSelector()->PickedPoint(1);
+        hit = true;
+    } else if (!floorPoint(pos, 0, p)) {
+        p = gp_Pnt(0, 0, 0);
+    }
+    ctx_->ClearDetected(true);
+    e->acceptProposedAction();
+    emit libraryDropped(path, owner, p.X(), p.Y(), p.Z(), hit, (e->modifiers() & Qt::ShiftModifier) != 0);
+}
 }  // namespace f3d

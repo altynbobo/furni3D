@@ -488,6 +488,7 @@ QJsonObject assemblyToJson(const Assembly& a) {
         putChoice(ao, a.hwChoice);
     }
     if (!a.editsComponent.empty()) ao["editsComponent"] = qs(a.editsComponent);
+    if (!a.linkDef.empty()) { ao["linkDef"] = qs(a.linkDef); ao["linkSig"] = qs(a.linkSig); }
     if (!a.jointOverrides.empty()) {
         QJsonObject jo;
         for (const auto& [k, o] : a.jointOverrides) {
@@ -685,6 +686,8 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
         a.hwChoice = mapFromJson(o["hwChoice"].toObject());
     }
     a.editsComponent = ss(o["editsComponent"]);
+    a.linkDef = ss(o["linkDef"]);
+    a.linkSig = ss(o["linkSig"]);
     const QJsonObject jo = o["jointOverrides"].toObject();
     for (auto it = jo.begin(); it != jo.end(); ++it) {
         const QJsonObject x = it.value().toObject();
@@ -801,9 +804,12 @@ QJsonObject projectToJson(const Project& p) {
     }
     if (!p.components.empty()) {
         QJsonArray cs;
-        for (const auto& c : p.components)
-            cs.append(QJsonObject{{"id", qs(c.id)}, {"libFile", qs(c.libFile)}, {"group", qs(c.group)},
-                                  {"description", qs(c.description)}, {"body", assemblyToJson(c.body)}});
+        for (const auto& c : p.components) {
+            QJsonObject o{{"id", qs(c.id)}, {"libFile", qs(c.libFile)}, {"group", qs(c.group)},
+                          {"description", qs(c.description)}, {"body", assemblyToJson(c.body)}};
+            if (c.linked) o["linked"] = true;
+            cs.append(o);
+        }
         root["components"] = cs;
     }
     if (!p.drawings.empty()) {
@@ -1032,7 +1038,8 @@ bool projectFromJson(QJsonObject root, Project& out, Diagnostics& diag) {
         ComponentDef c;
         c.id = ss(o["id"]); c.libFile = ss(o["libFile"]); c.group = ss(o["group"]); c.description = ss(o["description"]);
         c.body = assemblyFromJson(o["body"].toObject(), diag);
-        c.body.freeform = true;
+        c.linked = o["linked"].toBool(false);
+        if (!c.linked) c.body.freeform = true;
         if (c.id.empty()) { diag.add(Severity::Warning, "file.component", "Повреждённый компонент пропущен", ""); continue; }
         p.components.push_back(c);
     }

@@ -434,6 +434,10 @@ struct Assembly {
     std::vector<HardwareSlot> hwSlots;
     std::map<std::string, Id> hwChoice;
     Id editsComponent;                          // временное изделие-редактор определения компонента проекта
+    // связанная вставка: изделие — копия определения linkDef; правка любой копии меняет определение и все копии.
+    // Своими у копии остаются имя, место, габарит W×H×D, зеркальность, ряд кухни, видимость.
+    Id linkDef;
+    std::string linkSig;                        // подпись определения на момент последней синхронизации
     const PartMate* mateOf(const std::string& roleKey) const {
         for (const auto& m : mates) if (m.part == roleKey) return &m;
         return nullptr;
@@ -542,6 +546,7 @@ struct ComponentDef {
     Id id;
     std::string libFile, group, description;
     Assembly body;
+    bool linked = false;   // определение связанных вставок изделий (корпус как есть, не свободная модель)
 };
 
 struct Project {

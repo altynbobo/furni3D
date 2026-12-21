@@ -58,6 +58,7 @@ if(F3D_BUILD_APP)
     src/app/SceneController.cpp src/app/SceneController.h
     src/app/PropertyPanel.cpp src/app/PropertyPanel.h
     src/app/ContourDialog.cpp src/app/ContourDialog.h
+    src/app/LibraryPanel.cpp src/app/LibraryPanel.h
     src/app/CommandPalette.cpp src/app/CommandPalette.h
     src/app/Theme.cpp src/app/Theme.h
     src/app/DrawingDialog.cpp src/app/DrawingDialog.h
@@ -72,7 +73,7 @@ endif()
 
 if(F3D_BUILD_TESTS)
   enable_testing()
-  foreach(t test_expression test_cabinet test_projectfile test_geometry test_snap test_room test_drawing test_edits test_templates test_hardware test_joints test_mates test_layout test_fronts test_drawers test_kitchen test_edges test_acceptance3 test_modules test_components test_hwedit test_transform test_contour test_carpentry)
+  foreach(t test_expression test_cabinet test_projectfile test_geometry test_snap test_room test_drawing test_edits test_templates test_hardware test_joints test_mates test_layout test_fronts test_drawers test_kitchen test_edges test_acceptance3 test_modules test_components test_hwedit test_transform test_contour test_carpentry test_linked)
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE f3d_geom f3d_io)
     add_test(NAME ${t} COMMAND ${t})

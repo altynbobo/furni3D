@@ -43,9 +43,12 @@ private:
     void hideSelection();
     // библиотека модулей
     QString modulesDir();
+    class LibraryPanel* libPanel_ = nullptr;
     QString zoneSelAsm_, zoneSelId_;   // ниша, выбранная в панели/режиме «Ниши» — место для компонента
     void currentRow(Id& rowId, Id& after) const;
     void insertModuleFile(const QString& path, double width);
+    void insertFromLibrary(const QString& path);   // двойной щелчок в панели библиотеки
+    void libraryDrop(const QString& path, const QString& owner, double x, double y, double z, bool hit, bool shift);
     // библиотека компонентов: mountFilter < 0 — все; asmId/target — куда ставить (ниша, фасад); пусто — по выбору
     void moduleLibraryDialog(int mountFilter = -1, const QString& asmId = {}, const QString& target = {});
     void newComponentDialog();

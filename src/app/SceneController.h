@@ -3,6 +3,7 @@
 // изменившиеся детали) → отображение. История изменений, ассоциативность
 // документов (какие выгрузки устарели).
 #pragma once
+#include <limits>
 #include <QFutureWatcher>
 #include <QHash>
 #include <QObject>
@@ -77,7 +78,10 @@ public:
     Id addKitchenModule(const Id& rowId, KitchenModule kind, double width, const Id& after = {});
     bool moveKitchenModule(const Id& moduleId, int delta);
     // библиотека модулей: вставить в ряд (после after) или, без ряда, в помещение рядом с остальными
-    Id insertLibraryModule(const AssemblyTemplate& t, double width, const Id& rowId, const Id& after, std::vector<std::string>* notes);
+    // x, y — место на полу (NaN — справа от всего); linked — связанная копия (правка одной меняет все копии из того же файла)
+    Id insertLibraryModule(const AssemblyTemplate& t, double width, const Id& rowId, const Id& after, std::vector<std::string>* notes,
+                           double x = std::numeric_limits<double>::quiet_NaN(), double y = 0, bool linked = false, const std::string& libFile = {});
+    bool unlinkCmd(const Id& asmId);
     Id addEmptyModule(int line, double width, const std::string& name, double ownH, double ownD, const Id& rowId, const Id& after);
     // ---- компоненты (свои модели из панелей) ----
     // Новый компонент: «в помещение»/«в ряд» — свободное изделие; «в нишу»/«короб ящика»/«фасад» — определение проекта

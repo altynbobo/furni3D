@@ -128,9 +128,14 @@ bool SceneController::writeAutosave(const QString& path) { return saveProject(pr
 // ---------- изменения ----------
 
 void SceneController::commit(const std::string& label, bool structural) {
+    // связанные вставки: правка одной копии — в определение и во все копии
+    std::vector<std::string> notes;
+    if (syncLinked(prj_, &notes) > 0) structural = true;
     history_.commit(prj_, label);
     regenerate(false);
-    emit modelChanged(QString::fromStdString(label));
+    std::string msg = label;
+    for (const auto& n : notes) msg += " · " + n;
+    emit modelChanged(QString::fromStdString(msg));
     if (structural) emit structureChanged();
 }
 
@@ -455,12 +460,28 @@ static double freeX(const Project& p) {
     return any ? x + 50 : 0;
 }
 
-Id SceneController::insertLibraryModule(const AssemblyTemplate& t, double width, const Id& rowId, const Id& after, std::vector<std::string>* notes) {
+Id SceneController::insertLibraryModule(const AssemblyTemplate& t, double width, const Id& rowId, const Id& after, std::vector<std::string>* notes,
+                                        double x, double y, bool linked, const std::string& libFile) {
     if (const Assembly* row = prj_.assembly(rowId); row && lockedMsg(this, row->locked, row->name)) return {};
-    const Id id = f3d::insertModule(prj_, t, width, rowId, after, freeX(prj_), 0, notes);
+    const Id id = f3d::insertModule(prj_, t, width, rowId, after, std::isnan(x) ? freeX(prj_) : x, y, notes);
     if (id.empty()) return {};
-    commit("Добавлен модуль «" + prj_.assembly(id)->name + "» из библиотеки", true);
+    int copies = 0;
+    if (linked) {
+        const Id def = linkAssembly(prj_, id, libFile, t.description);
+        copies = linkedCount(prj_, def);
+    }
+    commit((linked ? "Связанная копия «" : "Добавлен модуль «") + prj_.assembly(id)->name + "» из библиотеки" +
+               (linked ? " (связанных: " + std::to_string(copies) + ")" : std::string()), true);
     return id;
+}
+
+bool SceneController::unlinkCmd(const Id& asmId) {
+    const Assembly* a = prj_.assembly(asmId);
+    if (!a || a->linkDef.empty()) return false;
+    const std::string nm = a->name;
+    unlinkAssembly(prj_, asmId);
+    commit("«" + nm + "» отвязана — дальше правится отдельно", true);
+    return true;
 }
 
 Id SceneController::addEmptyModule(int line, double width, const std::string& name, double ownH, double ownD, const Id& rowId, const Id& after) {

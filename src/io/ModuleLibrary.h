@@ -51,6 +51,14 @@ Id insertModule(Project& prj, const AssemblyTemplate& t, double width, const Id&
 // Тот же файл библиотеки, уже взятый в проект, не дублируется. Возвращает id определения.
 Id importComponent(Project& prj, const AssemblyTemplate& t, const std::string& libFile, std::vector<std::string>* notes = nullptr);
 // Обновить определения проекта из файлов библиотеки (исправили в библиотеке — обновились все вставки)
+// Связанные вставки изделий (перетаскивание из библиотеки с Shift): копии одного определения.
+std::string linkSignature(const Assembly& a);   // тело без своего у копии (имя, место, W×H×D…)
+// сделать изделие связанной вставкой: определение по файлу библиотеки (одно на файл) или новое из самого изделия
+Id linkAssembly(Project& prj, const Id& asmId, const std::string& libFile, const std::string& description = {});
+// правка копии → в определение и во все копии; правка определения (редактор компонента) → во все копии
+int syncLinked(Project& prj, std::vector<std::string>* notes = nullptr);
+void unlinkAssembly(Project& prj, const Id& asmId);
+int linkedCount(const Project& prj, const Id& defId);
 int updateComponentsFromLibrary(Project& prj, std::vector<std::string>* notes = nullptr);
 
 // Примеры компонентов для библиотеки (группа, тело): ящики, наполнение ниш, рамочный фасад, стеллаж

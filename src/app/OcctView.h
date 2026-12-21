@@ -157,6 +157,8 @@ public:
     int displayedCount() const { return shapes_.size(); }
 
 signals:
+    // модуль/компонент из библиотеки брошен в вид: объект под курсором, точка попадания (или на полу), Shift — связанная копия
+    void libraryDropped(const QString& path, const QString& owner, double x, double y, double z, bool hit, bool shift);
     void objectSelected(const QString& id);   // пусто — снято выделение
     void hideRequested();                     // H — скрыть выбранное
     void isolateRequested();                  // Shift+H — показать только выбранное
@@ -187,6 +189,10 @@ signals:
     void roomContourEdited(const QString& roomId, const std::vector<std::array<double, 2>>& points, const QString& what);
 
 protected:
+    void dragEnterEvent(QDragEnterEvent* e) override;
+    void dragMoveEvent(QDragMoveEvent* e) override;
+    void dragLeaveEvent(QDragLeaveEvent* e) override;
+    void dropEvent(QDropEvent* e) override;
     void paintEvent(QPaintEvent*) override;
     void resizeEvent(QResizeEvent*) override;
     void mousePressEvent(QMouseEvent*) override;

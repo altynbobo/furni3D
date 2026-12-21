@@ -306,14 +306,32 @@ struct KitchenRowData {
 };
 
 // Свойства конкретной детали поверх метода: материал, кромка, отверстия
+// Форма детали в плане (u — по длине, v — по ширине): углы и дуги сторон. Пусто — прямоугольник.
+// Углы: 0 — (0,0), 1 — (L,0), 2 — (L,W), 3 — (0,W). Стороны — как кромка: 0 — u=0, 1 — u=L, 2 — v=0, 3 — v=W.
+struct CornerShape {
+    enum Kind { Square, Radius, Chamfer, Notch } kind = Square;
+    double a = 0, b = 0;   // радиус; фаска a (по u) × b (по v); вырез a (по u) × b (по v)
+};
+struct PartContour {
+    std::array<CornerShape, 4> corners;
+    std::array<double, 4> bulge{0, 0, 0, 0};   // стрела дуги стороны, мм: > 0 — выпуклая наружу, < 0 — вогнутая
+    bool empty() const {
+        for (const auto& c : corners) if (c.kind != CornerShape::Square) return false;
+        for (double b : bulge) if (b != 0) return false;
+        return true;
+    }
+};
+
 struct PartOverride {
     Id materialId;                      // пусто — по слоту материала
+    bool contourSet = false;            // своя форма детали (углы, дуги) поверх правил
+    PartContour contour;
     bool edgesSet = false;
     std::array<Id, 4> edges;
     std::vector<Operation> opsAdded;    // отверстия, добавленные вручную (и изменённые автоматические)
     std::vector<Id> opsRemoved;         // убранные автоматические отверстия (по ID)
     bool hasOps() const { return !opsAdded.empty() || !opsRemoved.empty(); }
-    bool empty() const { return materialId.empty() && !edgesSet && !hasOps(); }
+    bool empty() const { return materialId.empty() && !edgesSet && !hasOps() && !contourSet; }
 };
 
 // «Без фурнитуры» в выборе позиции: петли, подъёмник, ручка, направляющие, полкодержатели не ставятся
@@ -342,6 +360,7 @@ struct CustomPart {
     std::array<Id, 4> edges;
     // Формулы (как в Базисе): длина, ширина, X, Y, Z от параметров изделия W, H, D, толщины T и правил rule.*;
     // пусто — число выше. Модуль из таких панелей пересчитывается при другой ширине/высоте/глубине.
+    PartContour contour;                 // форма в плане: скругления, фаски, вырезы углов, дуги сторон
     std::array<std::string, 5> formula;
     PartRole role = PartRole::Divider;  // назначение (спецификация, кромка, проверки); roleSet = false — по ориентации
     bool roleSet = false;
@@ -571,6 +590,7 @@ struct Part {
     std::array<Id, 4> edges;
     std::vector<Operation> ops;
     bool edited = false;   // есть свойства поверх метода (PartOverride)
+    PartContour contour;   // форма в плане (пусто — прямоугольник); заготовка — описанный прямоугольник
     bool custom = false;   // свободная деталь (CustomPart)
     bool ruleEdges = false;   // своя деталь с кромкой по правилам метода (edgesAuto)
     bool keepEdges = false;   // деталь компонента с кромкой, заданной в модели, — правила её не трогают

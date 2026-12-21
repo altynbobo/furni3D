@@ -14,6 +14,35 @@ namespace f3d {
 
 namespace {
 
+// форма детали: {"corners":[{"k":"radius","a":50}, …], "bulge":[0,0,30,0]}
+QJsonObject contourJson(const PartContour& c) {
+    static const char* kinds[] = {"square", "radius", "chamfer", "notch"};
+    QJsonArray cs;
+    for (const auto& k : c.corners) {
+        QJsonObject o{{"k", kinds[int(k.kind)]}};
+        if (k.a != 0) o["a"] = k.a;
+        if (k.b != 0) o["b"] = k.b;
+        cs.append(o);
+    }
+    QJsonArray bs;
+    for (double b : c.bulge) bs.append(b);
+    return QJsonObject{{"corners", cs}, {"bulge", bs}};
+}
+PartContour contourFrom(const QJsonObject& o) {
+    PartContour c;
+    const QJsonArray cs = o["corners"].toArray();
+    for (int i = 0; i < 4 && i < cs.size(); ++i) {
+        const QJsonObject x = cs[i].toObject();
+        const QString k = x["k"].toString();
+        auto& d = c.corners[size_t(i)];
+        d.kind = k == "radius" ? CornerShape::Radius : k == "chamfer" ? CornerShape::Chamfer : k == "notch" ? CornerShape::Notch : CornerShape::Square;
+        d.a = x["a"].toDouble(); d.b = x["b"].toDouble();
+    }
+    const QJsonArray bs = o["bulge"].toArray();
+    for (int i = 0; i < 4 && i < bs.size(); ++i) c.bulge[size_t(i)] = bs[i].toDouble();
+    return c;
+}
+
 QString qs(const std::string& s) { return QString::fromStdString(s); }
 std::string ss(const QJsonValue& v) { return v.toString().toStdString(); }
 
@@ -390,6 +419,7 @@ QJsonObject assemblyToJson(const Assembly& a) {
             QJsonObject o;
             if (!e.materialId.empty()) o["material"] = qs(e.materialId);
             if (e.edgesSet) o["edges"] = edgesJson(e.edges);
+            if (e.contourSet) o["contour"] = contourJson(e.contour);
             if (!e.opsAdded.empty()) {
                 QJsonArray ops;
                 for (const auto& op : e.opsAdded) ops.append(opToJson(op));
@@ -412,6 +442,7 @@ QJsonObject assemblyToJson(const Assembly& a) {
             QJsonObject x{{"id", qs(c.id)}, {"name", qs(c.name)}, {"orient", orients[int(c.orient)]},
                           {"pos", QJsonArray{c.x0, c.y0, c.z0}}, {"length", c.length}, {"width", c.width},
                           {"material", qs(c.materialId)}, {"edges", edgesJson(c.edges)}};
+            if (!c.contour.empty()) x["contour"] = contourJson(c.contour);
             if (c.hasFormula()) {
                 QJsonArray f;
                 for (const auto& s : c.formula) f.append(qs(s));
@@ -561,6 +592,8 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
         e.materialId = ss(x["material"]);
         e.edgesSet = x.contains("edges");
         if (e.edgesSet) e.edges = edgesFrom(x["edges"].toArray());
+        e.contourSet = x.contains("contour");
+        if (e.contourSet) e.contour = contourFrom(x["contour"].toObject());
         for (const auto& v : x["opsAdded"].toArray()) e.opsAdded.push_back(opFromJson(v.toObject()));
         for (const auto& v : x["opsRemoved"].toArray()) e.opsRemoved.push_back(ss(v));
         a.overrides[it.key().toStdString()] = e;
@@ -576,6 +609,7 @@ Assembly assemblyFromJson(const QJsonObject& o, Diagnostics& diag) {
         c.length = x["length"].toDouble(500); c.width = x["width"].toDouble(300);
         c.materialId = ss(x["material"]);
         c.edges = edgesFrom(x["edges"].toArray());
+        if (x.contains("contour")) c.contour = contourFrom(x["contour"].toObject());
         const QJsonArray fs = x["formulas"].toArray();
         for (int i = 0; i < 5 && i < fs.size(); ++i) c.formula[size_t(i)] = ss(fs[i]);
         if (x.contains("role")) { c.roleSet = true; c.role = roleFromKey(x["role"].toString()); }

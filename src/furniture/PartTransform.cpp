@@ -96,6 +96,44 @@ void transform(CustomPart& c, double T, const std::function<V3(const V3&)>& map,
                 o.offset = o.alongU ? sv : su;
             }
         }
+    // углы контура и стороны (кромка, дуги) — туда, куда попали их точки
+    {
+        const double L0 = c.length, W0 = c.width;
+        const double cu[4] = {0, L0, L0, 0}, cv[4] = {0, 0, W0, W0};
+        const double su[4] = {0, L0, L0 / 2, L0 / 2}, sv[4] = {W0 / 2, W0 / 2, 0, W0};
+        auto newLocal = [&](double u, double v, double& nu, double& nv) {
+            double nw;
+            f1.local(map(f0.world(u, v, 0)), nu, nv, nw);
+        };
+        bool swapUV = false;
+        {
+            double a0, b0, a1, b1;
+            newLocal(0, 0, a0, b0);
+            newLocal(L0, 0, a1, b1);
+            swapUV = std::fabs(b1 - b0) > std::fabs(a1 - a0);
+        }
+        PartContour nc;
+        std::array<Id, 4> ne = c.edges;
+        for (int k = 0; k < 4; ++k) {
+            double nu, nv;
+            newLocal(cu[k], cv[k], nu, nv);
+            const bool hiU = nu > f1.ext[0] / 2, hiV = nv > f1.ext[1] / 2;
+            const int nk = !hiV ? (hiU ? 1 : 0) : (hiU ? 2 : 3);
+            CornerShape cs = c.contour.corners[size_t(k)];
+            if (swapUV && cs.kind != CornerShape::Radius) std::swap(cs.a, cs.b);
+            if (swapUV && cs.kind != CornerShape::Radius && cs.a == 0) cs.a = cs.b;   // фаска «a×a»
+            nc.corners[size_t(nk)] = cs;
+            newLocal(su[k], sv[k], nu, nv);
+            int ns;
+            const double du = std::min(nu, f1.ext[0] - nu), dv = std::min(nv, f1.ext[1] - nv);
+            if (du < dv) ns = nu < f1.ext[0] / 2 ? 0 : 1;
+            else ns = nv < f1.ext[1] / 2 ? 2 : 3;
+            nc.bulge[size_t(ns)] = c.contour.bulge[size_t(k)];
+            ne[size_t(ns)] = c.edges[size_t(k)];
+        }
+        c.contour = nc;
+        c.edges = ne;
+    }
     c.orient = no;
     c.x0 = lo[0]; c.y0 = lo[1]; c.z0 = lo[2];
     c.length = f1.ext[0];
@@ -119,6 +157,7 @@ CustomPart customFromPart(const Part& p, std::vector<Operation>* ops) {
     c.length = p.length; c.width = p.width;
     c.materialId = p.materialId;
     c.edges = p.edges;
+    c.contour = p.contour;
     c.role = p.role;
     c.roleSet = true;
     c.motion = p.motion;

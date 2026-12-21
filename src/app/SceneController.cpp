@@ -1,4 +1,5 @@
 #include "SceneController.h"
+#include "furniture/Contour.h"
 #include <cctype>
 #include "furniture/PartTransform.h"
 #include "io/ModuleLibrary.h"
@@ -1183,9 +1184,11 @@ bool SceneController::editOverride(const Id& partId, const std::function<void(Pa
         if (it == a->customParts.end()) return false;
         PartOverride e = a->overrides[key];
         e.materialId = it->materialId; e.edgesSet = true; e.edges = it->edges;
+        e.contourSet = !it->contour.empty(); e.contour = it->contour;
         fn(e);
         it->materialId = e.materialId;
         if (e.edgesSet) it->edges = e.edges;
+        it->contour = e.contourSet ? e.contour : PartContour{};
         PartOverride& keep = a->overrides[key];
         keep.opsAdded = e.opsAdded; keep.opsRemoved = e.opsRemoved;
         if (keep.empty()) a->overrides.erase(key);
@@ -1197,6 +1200,19 @@ bool SceneController::editOverride(const Id& partId, const std::function<void(Pa
     if (e.empty()) a->overrides.erase(key);
     commit(label, true);
     return true;
+}
+
+bool SceneController::setPartContourCmd(const Id& partId, const PartContour& c) {
+    const Part* p = findPart(partId);
+    if (!p) return false;
+    std::string err;
+    contourSegments(c, p->length, p->width, &err);
+    if (!err.empty()) { emit modelChanged(QString::fromStdString("Форма не применена: " + err)); return false; }
+    const std::string label = "«" + p->name + "»: " + (c.empty() ? std::string("прямоугольная форма") : "форма — " + contourText(c));
+    return editOverride(partId, [&](PartOverride& e) {
+        e.contourSet = !c.empty();
+        e.contour = c.empty() ? PartContour{} : c;
+    }, label);
 }
 
 // Сдвиг детали — по её месту в модели: свободная деталь двигается сама (или меняет смещение связи),
@@ -1654,6 +1670,10 @@ std::string SceneController::signature(const Part& p, const Assembly& a) const {
                           op.diameter, op.depth, int(op.through), op.offset, op.width, op.end);
             s += b;
         }
+    if (!p.contour.empty()) {   // форма в плане меняет тело
+        for (const auto& c : p.contour.corners) { std::snprintf(b, sizeof b, "|c%d,%.3f,%.3f", int(c.kind), c.a, c.b); s += b; }
+        for (double v : p.contour.bulge) { std::snprintf(b, sizeof b, "|g%.3f", v); s += b; }
+    }
     // материал влияет на цвет, а не на геометрию, но цвет назначается при отображении — учитываем
     if (const Material* m = prj_.material(p.materialId)) s += "|" + m->color + std::to_string(m->roughness);
     return s;

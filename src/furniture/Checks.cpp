@@ -1,4 +1,5 @@
 #include "Checks.h"
+#include "furniture/Contour.h"
 
 #include <map>
 #include <algorithm>
@@ -64,6 +65,48 @@ bool Box3::contains(const Box3& o, double tol) const {
     return true;
 }
 
+// площадь фигуры детали внутри прямоугольника [u0,u1]×[v0,v1] (отсечение многоугольника, Сазерленд — Ходжмен)
+static double contourAreaIn(const Part& p, double u0, double u1, double v0, double v1) {
+    std::string err;
+    const auto segs = contourSegments(p.contour, p.length, p.width, &err);
+    if (!err.empty()) return (u1 - u0) * (v1 - v0);
+    std::vector<std::pair<double, double>> poly = contourPolyline(segs);
+    auto clip = [&](int axis, double lim, bool keepGreater) {
+        std::vector<std::pair<double, double>> out;
+        auto val = [&](const std::pair<double, double>& q) { return axis == 0 ? q.first : q.second; };
+        auto in = [&](const std::pair<double, double>& q) { return keepGreater ? val(q) >= lim : val(q) <= lim; };
+        for (size_t i = 0; i < poly.size(); ++i) {
+            const auto& a = poly[i];
+            const auto& b = poly[(i + 1) % poly.size()];
+            if (in(a)) out.push_back(a);
+            if (in(a) != in(b)) {
+                const double t = (lim - val(a)) / (val(b) - val(a));
+                out.push_back({a.first + (b.first - a.first) * t, a.second + (b.second - a.second) * t});
+            }
+        }
+        poly.swap(out);
+    };
+    clip(0, u0, true); clip(0, u1, false); clip(1, v0, true); clip(1, v1, false);
+    double area = 0;
+    for (size_t i = 0; i < poly.size(); ++i) {
+        const auto& a = poly[i];
+        const auto& b = poly[(i + 1) % poly.size()];
+        area += a.first * b.second - b.first * a.second;
+    }
+    return std::fabs(area) / 2;
+}
+
+// перекрытие боксов действительно задевает фигурные детали (вырез, скругление могут обходить соседнюю)
+static bool shapesOverlap(const Part& p, const Box3& ov) {
+    if (p.contour.empty()) return true;
+    static const int ax[3][2] = {{0, 1}, {0, 2}, {1, 2}};   // оси u, v по ориентации (Horizontal, Frontal, Vertical)
+    const int ua = ax[int(p.orient)][0], va = ax[int(p.orient)][1];
+    const double org[3] = {p.x0, p.y0, p.z0};
+    const double u0 = ov.lo[size_t(ua)] - org[ua], u1 = ov.hi[size_t(ua)] - org[ua];
+    const double v0 = ov.lo[size_t(va)] - org[va], v1 = ov.hi[size_t(va)] - org[va];
+    return contourAreaIn(p, u0, u1, v0, v1) > 1.0;   // меньше 1 мм² — касание
+}
+
 Box3 partBox(const Part& p) {
     auto e = p.extent();
     Box3 b;
@@ -104,6 +147,43 @@ Box3 operationBox(const Part& p, const Operation& op) {
         case PartFace::VMax: return localBoxToAsm(p, op.p1 - r, op.p1 + r, std::max(0.0, W - dep), W, op.p2 - r, op.p2 + r);
     }
     return {};
+}
+
+// Фигурная деталь: отверстие должно входить в материал — в пласть внутри контура или в оставшийся торец
+static bool insidePoly(const std::vector<std::pair<double, double>>& poly, double u, double v) {
+    bool in = false;
+    for (size_t i = 0, j = poly.size() - 1; i < poly.size(); j = i++) {
+        const auto& a = poly[i];
+        const auto& b = poly[j];
+        if ((a.second > v) != (b.second > v) && u < (b.first - a.first) * (v - a.second) / (b.second - a.second) + a.first) in = !in;
+    }
+    return in;
+}
+static void checkContourOps(const Part& p, Diagnostics& d) {
+    if (p.contour.empty()) return;
+    std::string err;
+    const auto segs = contourSegments(p.contour, p.length, p.width, &err);
+    if (!err.empty()) { d.add(Severity::Error, "shape.invalid", "«" + p.name + "»: форма не строится — " + err, p.id); return; }
+    const auto poly = contourPolyline(segs);
+    const double L = p.length, W = p.width;
+    int bad = 0;
+    for (const auto& op : p.ops) {
+        if (op.type != OpType::Hole) continue;
+        double u = 0, v = 0, nu = 0, nv = 0;   // точка входа и направление внутрь
+        switch (op.face) {
+            case PartFace::A: case PartFace::B: u = op.p1; v = op.p2; break;
+            case PartFace::UMin: u = 0; v = op.p1; nu = 1; break;
+            case PartFace::UMax: u = L; v = op.p1; nu = -1; break;
+            case PartFace::VMin: u = op.p1; v = 0; nv = 1; break;
+            case PartFace::VMax: u = op.p1; v = W; nv = -1; break;
+        }
+        const bool ok = (nu == 0 && nv == 0) ? insidePoly(poly, u, v)
+                                             : insidePoly(poly, u + nu * 1.0, v + nv * 1.0) && !insidePoly(poly, u - nu * 1.0, v - nv * 1.0);
+        if (!ok) ++bad;
+    }
+    if (bad)
+        d.add(Severity::Warning, "shape.holeOutside",
+              "«" + p.name + "»: " + std::to_string(bad) + " отв. попадают в срезанную часть фигурной детали — сдвиньте или уберите их", p.id);
 }
 
 // Проверки кромки: ширина ленты, тонкие и стеклянные детали, размер для станка, паз на кромлёный торец
@@ -257,6 +337,7 @@ Diagnostics runChecks(const Project& prj, const std::vector<GeneratedAssembly>& 
                             if (op.type == OpType::Groove && operationBox(g.parts[host], op).contains(ov, 0.05)) inGroove = true;
                     }
                     if (inGroove) continue;
+                    if (!shapesOverlap(g.parts[i], ov) || !shapesOverlap(g.parts[j], ov)) continue;
                     d.add(Severity::Error, "geom.overlap",
                           "Пересечение деталей «" + g.parts[i].name + "» и «" + g.parts[j].name + "» (" +
                               mm(ov.size()[0]) + "×" + mm(ov.size()[1]) + "×" + mm(ov.size()[2]) + " мм)",
@@ -308,6 +389,7 @@ Diagnostics runChecks(const Project& prj, const std::vector<GeneratedAssembly>& 
                 }
             }
             if (opt.machine) checkEdges(prj, p, d);
+            checkContourOps(p, d);
             if (opt.completeness) {
                 const Material* m = prj.material(p.materialId);
                 if (!m) d.add(Severity::Error, "data.partMaterial", p.name + ": нет материала", p.id);

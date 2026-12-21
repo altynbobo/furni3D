@@ -1,5 +1,7 @@
 #include "ShapeBuilder.h"
 
+#include "furniture/Contour.h"
+
 #include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepBndLib.hxx>
@@ -7,6 +9,12 @@
 #include <BRepGProp.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
+#include <BRepPrimAPI_MakePrism.hxx>
+#include <BRepBuilderAPI_MakeEdge.hxx>
+#include <BRepBuilderAPI_MakeFace.hxx>
+#include <BRepBuilderAPI_MakeWire.hxx>
+#include <GC_MakeArcOfCircle.hxx>
+#include <Geom_TrimmedCurve.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
 #include <BRepTools.hxx>
 #include <BRep_Builder.hxx>
@@ -73,9 +81,34 @@ static TopoDS_Shape holeTool(const Part& p, const Operation& op) {
     return BRepPrimAPI_MakeCylinder(gp_Ax2(base, dir), r, h).Shape();
 }
 
+// плоская заготовка по контуру (углы, дуги) толщиной T; при ошибке — прямоугольник
+static TopoDS_Shape contourPrism(const Part& p) {
+    std::string err;
+    const auto segs = contourSegments(p.contour, p.length, p.width, &err);
+    if (!err.empty() || segs.size() < 3) return {};
+    try {
+        BRepBuilderAPI_MakeWire mw;
+        for (const auto& sg : segs) {
+            const gp_Pnt a(sg.u0, sg.v0, 0), b(sg.u1, sg.v1, 0);
+            if (std::fabs(sg.bulge) < 1e-12) { mw.Add(BRepBuilderAPI_MakeEdge(a, b).Edge()); continue; }
+            const auto m = arcMidpoint(sg);
+            Handle(Geom_TrimmedCurve) arc = GC_MakeArcOfCircle(a, gp_Pnt(m.first, m.second, 0), b).Value();
+            mw.Add(BRepBuilderAPI_MakeEdge(arc).Edge());
+        }
+        if (!mw.IsDone()) return {};
+        BRepBuilderAPI_MakeFace mf(mw.Wire(), Standard_True);
+        if (!mf.IsDone()) return {};
+        return BRepPrimAPI_MakePrism(mf.Face(), gp_Vec(0, 0, p.thickness)).Shape();
+    } catch (const Standard_Failure&) {
+        return {};
+    }
+}
+
 TopoDS_Shape buildPartLocal(const Part& p, bool withOps, bool* opsFailed) {
     if (opsFailed) *opsFailed = false;
-    TopoDS_Shape box = BRepPrimAPI_MakeBox(gp_Pnt(0, 0, 0), gp_Pnt(p.length, p.width, p.thickness)).Shape();
+    TopoDS_Shape box;
+    if (!p.contour.empty()) box = contourPrism(p);
+    if (box.IsNull()) box = BRepPrimAPI_MakeBox(gp_Pnt(0, 0, 0), gp_Pnt(p.length, p.width, p.thickness)).Shape();
     // внешний вид фасада (окно под стекло, фрезеровка) виден всегда; присадка — только при показе отверстий
     auto look = [](const Operation& op) {
         return op.purpose == "окно под стекло" || op.purpose == "фрезеровка" || op.purpose == "четверть под стекло";

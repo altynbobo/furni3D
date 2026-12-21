@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "furniture/Contour.h"
 #include <QRegularExpression>
 #include "geom/ShapeBuilder.h"
 #include <BRepPrimAPI_MakeBox.hxx>
@@ -2849,6 +2850,38 @@ void MainWindow::updateEdgeStrips() {
             const gp_Trsf at = assemblyTrsf(a->placement);
             for (const auto& p : g.parts) {
                 if (!ctl_->partShown(*a, p)) continue;
+                std::string cerr;
+                const auto segs = p.contour.empty() ? std::vector<ContourSeg>{} : contourSegments(p.contour, p.length, p.width, &cerr);
+                if (!segs.empty() && cerr.empty()) {
+                    // фигурная деталь: полоска по участкам контура (дуги — ломаной), углы — по кромке соседних сторон
+                    std::array<bool, 4> edged;
+                    for (int k = 0; k < 4; ++k) edged[size_t(k)] = prj.edge(p.edges[size_t(k)]) != nullptr;
+                    for (size_t si = 0; si < segs.size(); ++si) {
+                        const int side = segmentEdgeSide(segs, si, edged);
+                        if (side < 0) continue;
+                        const EdgeBand* e = prj.edge(p.edges[size_t(side)]);
+                        if (!e) continue;
+                        const double th = std::max(0.6, e->thickness), o = 0.3, T = p.thickness;
+                        std::vector<ContourSeg> one{segs[si]};
+                        auto pts = contourPolyline(one);
+                        pts.push_back({segs[si].u1, segs[si].v1});
+                        const QColor c(QString::fromStdString(e->color));
+                        const QColor shown = c.lightness() > 200 ? c.darker(125) : c;
+                        for (size_t k = 0; k + 1 < pts.size(); ++k) {
+                            const double du = pts[k + 1].first - pts[k].first, dv = pts[k + 1].second - pts[k].second;
+                            const double l = std::hypot(du, dv);
+                            if (l < 1e-6) continue;
+                            // полоска вдоль участка: от −o снаружи до th внутрь (правая нормаль — наружу)
+                            TopoDS_Shape box = BRepPrimAPI_MakeBox(gp_Pnt(0, -o, -o), gp_Pnt(l, th, T + o)).Shape();
+                            gp_Trsf rot, mv;
+                            rot.SetRotation(gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), std::atan2(dv, du));
+                            mv.SetTranslation(gp_Vec(pts[k].first, pts[k].second, 0));
+                            box = box.Moved(TopLoc_Location(at.Multiplied(partLocalTrsf(p)).Multiplied(mv).Multiplied(rot)));
+                            out.push_back({box, Quantity_Color(shown.redF(), shown.greenF(), shown.blueF(), Quantity_TOC_sRGB)});
+                        }
+                    }
+                    continue;
+                }
                 for (int i = 0; i < 4; ++i) {
                     const EdgeBand* e = prj.edge(p.edges[size_t(i)]);
                     if (!e) continue;

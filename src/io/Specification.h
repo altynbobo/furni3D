@@ -14,6 +14,7 @@ struct SpecRow {
     double length = 0, width = 0, thickness = 0;      // чистовые
     double cutLength = 0, cutWidth = 0;               // заготовка
     std::string edges;                                // «Д1: ПВХ 2 мм; Ш1: …»
+    std::string shape;                                // фигурная деталь: «R50 (угол 3), вырез 100×80 (угол 2)»
     std::string edgeCode;                             // обозначение: «Д 2/0,4 · Ш 2/—» (длинные стороны, затем короткие)
     double area = 0, volume = 0, mass = 0, edgeLength = 0;
     int holes = 0, grooves = 0;

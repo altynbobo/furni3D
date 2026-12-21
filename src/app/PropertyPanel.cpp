@@ -1,4 +1,6 @@
 #include "PropertyPanel.h"
+#include "ContourDialog.h"
+#include "furniture/Contour.h"
 #include <QFrame>
 #include "io/Templates.h"
 
@@ -1904,6 +1906,30 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
                 ctl_->editOverride(pid.toStdString(), [&](PartOverride& e) { e.edgesSet = true; e.edges = e4; }, "«" + p.name + "»: своя кромка");
             });
         });
+    }
+    // форма в плане: скругления, фаски, вырезы, дуги
+    {
+        auto* row = new QWidget;
+        auto* rl = new QHBoxLayout(row);
+        rl->setContentsMargins(0, 0, 0, 0);
+        auto* lbl = new QLabel(p.contour.empty() ? QString("прямоугольная") : Q(contourText(p.contour)));
+        lbl->setWordWrap(true);
+        auto* btn = new QPushButton("Форма…");
+        btn->setToolTip("Скругления, фаски и вырезы углов, дуги сторон — с предпросмотром");
+        btn->setEnabled(!locked);
+        rl->addWidget(lbl, 1);
+        rl->addWidget(btn);
+        const QString pid = Q(p.id);
+        const Part copy = p;
+        connect(btn, &QPushButton::clicked, this, [this, pid, copy] {
+            std::array<bool, 4> edged;
+            for (int k = 0; k < 4; ++k) edged[size_t(k)] = !copy.edges[size_t(k)].empty();
+            ContourDialog d(Q(copy.name), copy.length, copy.width, copy.contour, edged, this);
+            if (d.exec() != QDialog::Accepted) return;
+            const PartContour c = d.contour();
+            QTimer::singleShot(0, this, [this, pid, c] { ctl_->setPartContourCmd(pid.toStdString(), c); });
+        });
+        f->addRow("Форма:", row);
     }
     const CutSize cs = cutSize(prj, p);
     f->addRow("Заготовка:", new QLabel(mm(cs.length) + " × " + mm(cs.width) + " мм"));

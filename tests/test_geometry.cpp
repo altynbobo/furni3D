@@ -10,6 +10,7 @@
 #include "furniture/CabinetGenerator.h"
 #include "geom/Exchange.h"
 #include "geom/ShapeBuilder.h"
+#include "furniture/Contour.h"
 
 using namespace f3d;
 
@@ -98,6 +99,29 @@ int main() {
         CHECK_NEAR(sz[0], 1800, 1.0);
         CHECK_NEAR(sz[1], 619, 1.0);
         CHECK_NEAR(sz[2], 2400, 1.0);
+    }
+    // фигурная деталь: тело по контуру (скругление, вырез, дуга), объём = площадь фигуры × толщина
+    {
+        Part p;
+        p.length = 800; p.width = 400; p.thickness = 16;
+        p.contour.corners[2] = {CornerShape::Radius, 60, 0};
+        p.contour.corners[1] = {CornerShape::Notch, 100, 80};
+        p.contour.corners[0] = {CornerShape::Chamfer, 30, 0};
+        p.contour.bulge[3] = 25;
+        const double area = contourArea(contourSegments(p.contour, p.length, p.width));
+        const TopoDS_Shape sh = buildPartLocal(p, false, nullptr);
+        CHECK_NEAR(volume(sh), area * p.thickness, area * p.thickness * 1e-6);
+        Bnd_Box bb;
+        BRepBndLib::Add(sh, bb);
+        double x0, y0, z0, x1, y1, z1;
+        bb.Get(x0, y0, z0, x1, y1, z1);
+        CHECK(y1 > 400 + 20);   // дуга выходит за ширину на стрелу
+        // ошибочная форма — остаётся прямоугольник, а не пустое тело
+        Part q = p;
+        q.contour = {};
+        q.contour.corners[0] = {CornerShape::Radius, 500, 0};
+        q.contour.corners[1] = {CornerShape::Radius, 500, 0};
+        CHECK_NEAR(volume(buildPartLocal(q, false, nullptr)), 800 * 400 * 16.0, 1);
     }
     return testResult("test_geometry");
 }

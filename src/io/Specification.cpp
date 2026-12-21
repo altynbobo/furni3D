@@ -1,4 +1,6 @@
 #include "Specification.h"
+
+#include "furniture/Contour.h"
 #include <cstdio>
 #include <algorithm>
 
@@ -27,18 +29,29 @@ std::vector<SpecRow> buildSpecification(const Project& prj, const std::vector<Ge
             r.cutLength = cs.length; r.cutWidth = cs.width;
             // стороны: edges[2], edges[3] идут вдоль длины (Д1, Д2), edges[0], edges[1] — вдоль ширины (Ш1, Ш2)
             static const char* sides[4] = {"Ш1", "Ш2", "Д1", "Д2"};
+            // фигурная деталь: кромка — по развёртке контура (дуги, скосы), масса — по площади фигуры
+            std::array<double, 4> sideLen{p.width, p.width, p.length, p.length};
+            double shapeArea = p.length * p.width;
+            if (!p.contour.empty()) {
+                std::string err;
+                const auto segs = contourSegments(p.contour, p.length, p.width, &err);
+                std::array<bool, 4> edged;
+                for (int k = 0; k < 4; ++k) edged[size_t(k)] = prj.edge(p.edges[size_t(k)]) != nullptr;
+                if (err.empty()) { sideLen = edgeLengths(segs, edged); shapeArea = contourArea(segs); }
+                r.shape = contourText(p.contour);
+            }
             for (int i : {2, 3, 0, 1}) {
                 const EdgeBand* e = prj.edge(p.edges[size_t(i)]);
                 if (!e) continue;
                 if (!r.edges.empty()) r.edges += "; ";
                 r.edges += std::string(sides[i]) + ": " + e->name;
-                const double len = ((i < 2 ? p.width : p.length) + e->lengthAllowance) / 1000.0;
+                const double len = (sideLen[size_t(i)] + e->lengthAllowance) / 1000.0;
                 r.edgeLength += len;
                 t.edgeCost += len * e->pricePerM;
             }
             r.edgeCode = edgeCode(prj, p);
-            r.area = p.length * p.width / 1e6;
-            r.volume = r.area * p.thickness / 1000.0;
+            r.area = p.length * p.width / 1e6;   // расход — по заготовке (описанный прямоугольник)
+            r.volume = shapeArea / 1e6 * p.thickness / 1000.0;
             r.mass = m ? r.volume * m->density : 0;
             for (const auto& op : p.ops) (op.type == OpType::Hole ? r.holes : r.grooves)++;
             t.area += r.area; t.mass += r.mass; t.edgeLength += r.edgeLength; t.holes += r.holes; ++t.parts;
@@ -82,7 +95,14 @@ std::vector<EdgeUsage> edgeConsumption(const Project& prj, const std::vector<Gen
                 EdgeUsage& u = m[e->id];
                 u.edgeId = e->id;
                 u.name = e->name;
-                const double side = i < 2 ? p.width : p.length;
+                double side = i < 2 ? p.width : p.length;
+                if (!p.contour.empty()) {
+                    std::string err;
+                    const auto segs = contourSegments(p.contour, p.length, p.width, &err);
+                    std::array<bool, 4> edged;
+                    for (int k = 0; k < 4; ++k) edged[size_t(k)] = prj.edge(p.edges[size_t(k)]) != nullptr;
+                    if (err.empty()) side = edgeLengths(segs, edged)[size_t(i)];
+                }
                 u.net += side / 1000.0;
                 u.meters += (side + e->lengthAllowance) / 1000.0;
                 ++u.pieces;

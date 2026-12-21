@@ -293,6 +293,7 @@ static Part makeCustomPart(const Project& prj, const Assembly& body, const std::
     p.x0 = c.x0; p.y0 = c.y0; p.z0 = c.z0;
     p.length = c.length; p.width = c.width;
     p.edges = c.edges;
+    p.contour = c.contour;
     p.custom = p.edited = true;
     p.ruleEdges = c.edgesAuto;
     // растяжение: панели без формул следуют за габаритом, в котором нарисованы
@@ -509,6 +510,7 @@ static std::vector<Part> instantiate(const Project& prj, const Assembly& host, c
             if (!it->second.materialId.empty())
                 if (const Material* m = prj.material(it->second.materialId)) { p.materialId = it->second.materialId; p.thickness = m->thickness; }
             if (it->second.edgesSet) { p.edges = it->second.edges; p.ruleEdges = false; }
+            if (it->second.contourSet) p.contour = it->second.contour;
         }
     applyManualOps(b, tmp);
     stretchManualOps(b, tmp);
@@ -1773,6 +1775,7 @@ void applyOverrides(const Project& prj, const Assembly& a, GeneratedAssembly& g)
             else g.diag.add(Severity::Warning, "edit.material", "«" + p.name + "»: материал не найден — оставлен по слоту", p.id);
         }
         if (e.edgesSet) p.edges = e.edges;
+        if (e.contourSet) p.contour = e.contour;
     }
     for (const auto& [key, e] : a.overrides)
         if (!e.empty() && !used.count(key) && key.rfind("custom.", 0) != 0)

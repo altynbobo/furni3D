@@ -129,6 +129,8 @@ public:
     void setMethods(const std::vector<ConstructionMethod>& lib, const std::string& label);
     // Свойства детали поверх метода: материал, кромка, отверстия
     bool editOverride(const Id& partId, const std::function<void(PartOverride&)>& fn, const std::string& label);
+    // форма детали в плане: углы R/фаска/вырез, дуги сторон (пустая — прямоугольник)
+    bool setPartContourCmd(const Id& partId, const PartContour& c);
     bool movePart(const Id& partId, double dx, double dy, double dz);           // стойка/полка — размеры ниш; свободная — сама
     bool setPartGeometry(const Id& partId, double length, double width, double x0, double y0, double z0);
     bool resetPart(const Id& partId);                                           // свойства — как в методе

@@ -1,6 +1,7 @@
 #include "drawing/PartDrawing.h"
 
 #include "drawing/SheetPen.h"
+#include "furniture/Contour.h"
 #include "furniture/CabinetGenerator.h"
 
 #include <algorithm>
@@ -197,17 +198,82 @@ PartDrawing makePartDrawing(const Project& prj, const Part& part, const DrawingI
     auto Y = [&](double v) { return oy + v * s; };
 
     // главный вид — пласть A
-    pen.rect(X(0), Y(0), X(L), Y(W), LineStyle::Contour);
+    std::string shapeErr;
+    const auto segs = part.contour.empty() ? std::vector<ContourSeg>{} : contourSegments(part.contour, L, W, &shapeErr);
+    const bool shaped = !segs.empty() && shapeErr.empty();
+    if (!shaped) pen.rect(X(0), Y(0), X(L), Y(W), LineStyle::Contour);
+    else {
+        // фигурная деталь: контур, заготовка — тонким прямоугольником
+        const auto pts = contourPolyline(segs);
+        for (size_t i = 0; i < pts.size(); ++i) {
+            const auto& a0 = pts[i];
+            const auto& a1 = pts[(i + 1) % pts.size()];
+            pen.line(X(a0.first), Y(a0.second), X(a1.first), Y(a1.second), LineStyle::Contour);
+        }
+        pen.rect(X(0), Y(0), X(L), Y(W), LineStyle::Thin);
+        // подписи углов и дуг
+        for (int k = 0; k < 4; ++k) {
+            const auto& c = part.contour.corners[size_t(k)];
+            if (c.kind == CornerShape::Square) continue;
+            const double cu = (k == 1 || k == 2) ? L : 0, cv = (k >= 2) ? W : 0;
+            const double du = cu > 0 ? -1 : 1, dv = cv > 0 ? -1 : 1;
+            char b[48];
+            if (c.kind == CornerShape::Radius) std::snprintf(b, sizeof b, "R%g", c.a);
+            else if (c.kind == CornerShape::Chamfer) std::snprintf(b, sizeof b, "%g×%g", c.a, c.b > 0 ? c.b : c.a);
+            else std::snprintf(b, sizeof b, "вырез %g×%g", c.a, c.b > 0 ? c.b : c.a);
+            // подпись — у середины угла, внутри детали (у выреза — в вырезанной части)
+            double tu, tv;
+            if (c.kind == CornerShape::Radius) {
+                const double k45 = c.a * (1 - std::sqrt(0.5));
+                tu = cu + du * (k45 + 4 / s); tv = cv + dv * (k45 + 4 / s);
+            } else if (c.kind == CornerShape::Chamfer) {
+                const double bb = c.b > 0 ? c.b : c.a;
+                tu = cu + du * (c.a / 2 + 4 / s); tv = cv + dv * (bb / 2 + 4 / s);
+            } else {   // вырез: подпись на теле детали рядом с вырезом
+                const double bb = c.b > 0 ? c.b : c.a;
+                tu = cu + du * (c.a + 2 / s); tv = cv + dv * bb / 2;
+                pen.text(X(tu), Y(tv), 2.2, b, du > 0 ? 0 : 2, 1);
+                continue;
+            }
+            pen.text(X(tu), Y(tv), 2.2, b, 1, 1);
+        }
+        for (const auto& sg : segs)
+            if (sg.side >= 0 && std::fabs(sg.bulge) > 1e-12) {
+                const auto m = arcMidpoint(sg);
+                char b[48];
+                std::snprintf(b, sizeof b, "дуга f=%g", part.contour.bulge[size_t(sg.side)]);
+                pen.text(X(m.first), Y(m.second) + (m.second > W / 2 ? 2.5 : -2.5), 2.2, b, 1, 1);
+            }
+    }
     pen.text(X(0), Y(W) + gap + t + 1.5, 2.5, "Пласть A", 0, 0);
     // базовый угол
     pen.line(X(0) - 1.5, Y(0) - 1.5, X(0) + 3, Y(0) - 1.5, LineStyle::Thin);
     pen.text(X(0) - 1.5, Y(0) - 2.2, 2, "0", 2, 2);
     // кромка — толстая линия вдоль кромкованного торца снаружи
     const double eo = 0.9;
-    if (!part.edges[0].empty()) pen.line(X(0) - eo, Y(0), X(0) - eo, Y(W), LineStyle::Edge);
-    if (!part.edges[1].empty()) pen.line(X(L) + eo, Y(0), X(L) + eo, Y(W), LineStyle::Edge);
-    if (!part.edges[2].empty()) pen.line(X(0), Y(0) - eo, X(L), Y(0) - eo, LineStyle::Edge);
-    if (!part.edges[3].empty()) pen.line(X(0), Y(W) + eo, X(L), Y(W) + eo, LineStyle::Edge);
+    if (!shaped) {
+        if (!part.edges[0].empty()) pen.line(X(0) - eo, Y(0), X(0) - eo, Y(W), LineStyle::Edge);
+        if (!part.edges[1].empty()) pen.line(X(L) + eo, Y(0), X(L) + eo, Y(W), LineStyle::Edge);
+        if (!part.edges[2].empty()) pen.line(X(0), Y(0) - eo, X(L), Y(0) - eo, LineStyle::Edge);
+        if (!part.edges[3].empty()) pen.line(X(0), Y(W) + eo, X(L), Y(W) + eo, LineStyle::Edge);
+    } else {
+        // кромка по контуру: участок стороны и прилегающие скругления/скосы — по кромке этой стороны
+        std::array<bool, 4> edged;
+        for (int k = 0; k < 4; ++k) edged[size_t(k)] = !part.edges[size_t(k)].empty();
+        for (size_t i = 0; i < segs.size(); ++i) {
+            if (segmentEdgeSide(segs, i, edged) < 0) continue;
+            std::vector<ContourSeg> one{segs[i]};
+            auto pts = contourPolyline(one);
+            pts.push_back({segs[i].u1, segs[i].v1});
+            for (size_t k = 0; k + 1 < pts.size(); ++k) {
+                const double du = pts[k + 1].first - pts[k].first, dv = pts[k + 1].second - pts[k].second;
+                const double l = std::hypot(du, dv);
+                if (l < 1e-9) continue;
+                const double nx = dv / l * eo, ny = -du / l * eo;   // наружу (обход против часовой)
+                pen.line(X(pts[k].first) + nx, Y(pts[k].second) + ny, X(pts[k + 1].first) + nx, Y(pts[k + 1].second) + ny, LineStyle::Edge);
+            }
+        }
+    }
 
     // торцы: снизу (VMin), сверху (VMax), слева (UMin), справа (UMax)
     const double yB0 = Y(0) - gap - t, yT0 = Y(W) + gap, xL0 = X(0) - gap - t, xR0 = X(L) + gap;

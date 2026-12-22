@@ -1,5 +1,7 @@
 #include "MainWindow.h"
 #include "LibraryPanel.h"
+#include "RadialMenu.h"
+#include "ContourDialog.h"
 #include "furniture/Contour.h"
 #include <QRegularExpression>
 #include "geom/ShapeBuilder.h"
@@ -1128,7 +1130,14 @@ void MainWindow::buildActions() {
         tbDraw->addAction(actDrawOpening_);
         tbDraw->addSeparator();
         for (QAction* a : actOrient_) tbDraw->addAction(a);
+        // меню у курсора: S — кольцо команд вокруг курсора (как «коробка команд»)
+        QAction* aRadial = new QAction("Меню у курсора", this);
+        aRadial->setShortcut(QKeySequence("S"));
+        aRadial->setToolTip("Кольцо команд у курсора (S): щелчок по сектору или мазок к нему с отпусканием S");
+        connect(aRadial, &QAction::triggered, this, &MainWindow::showRadialMenu);
+        addAction(aRadial);
         tools->addSeparator();
+        tools->addAction(aRadial);
         tools->addAction(aNewItem);
         tools->addAction(actDrawPanel_);
         tools->addAction(actDrawOpening_);
@@ -3441,6 +3450,42 @@ void MainWindow::moduleLibraryDialog(int mountFilter, const QString& asmId, cons
     reload();
     show();
     dlg.exec();
+}
+
+void MainWindow::shapeOfSelection() {
+    const Part* p = ctl_->findPart(selected_.toStdString());
+    if (!p) { statusBar()->showMessage("«Форма…» — выберите деталь", 4000); return; }
+    const Part copy = *p;
+    std::array<bool, 4> edged;
+    for (int k = 0; k < 4; ++k) edged[size_t(k)] = !copy.edges[size_t(k)].empty();
+    ContourDialog d(Q(copy.name), copy.length, copy.width, copy.contour, edged, this);
+    if (d.exec() == QDialog::Accepted) ctl_->setPartContourCmd(copy.id, d.contour());
+}
+
+void MainWindow::showRadialMenu() {
+    const bool any = !selected_.isEmpty() || !view_->pickedItems().empty();
+    const bool part = ctl_->findPart(selected_.toStdString()) != nullptr;
+    auto find = [this](const QString& text) -> QAction* {
+        for (QAction* a : findChildren<QAction*>()) if (a->text() == text) return a;
+        return nullptr;
+    };
+    using Item = RadialMenu::Item;
+    std::vector<Item> items;
+    auto add = [&](const char* ic, const QString& text, const QString& hint, bool en, std::function<void()> fn) {
+        items.push_back(Item{QIcon(QString(":/icons/%1.png").arg(ic)), text, hint, [this, text, fn] { lastRadial_ = fn; lastRadialText_ = text; fn(); }, en});
+    };
+    auto trig = [find](const QString& t) { return [find, t] { if (QAction* a = find(t)) a->trigger(); }; };
+    add("draw_panel", "Панель", "Нарисовать панель по двум углам (D)", true, [this] { actDrawPanel_->setChecked(true); startDraw(1); });
+    add("draw_opening", "В проём", "Панель в проём между деталями (G)", true, [this] { actDrawOpening_->setChecked(true); startDraw(2); });
+    add("copy", "Копия", "Дублировать выбранное (Ctrl+D)", any, trig("Дублировать"));
+    add("rotate", "Повернуть", "Повернуть на 90° (R)", any, trig("Повернуть на 90°"));
+    add("delete", "Удалить", "Удалить выбранное (Del)", any, trig("Удалить выбранное"));
+    add("mirror", "Зеркало", "Зеркальное исполнение (Ctrl+M)", any, trig("Зеркальное исполнение"));
+    add("part", "Форма…", "Скругления, фаски, вырезы, дуги выбранной детали", part, [this] { shapeOfSelection(); });
+    add("eye", "Скрыть", "Скрыть выбранное (H)", any, [this] { hideSelection(); });
+    Item center{QIcon(), lastRadialText_, "Повторить", lastRadial_, bool(lastRadial_)};
+    auto* m = new RadialMenu(std::move(items), center, this);
+    m->popupAt(QCursor::pos(), Qt::Key_S);
 }
 
 QString MainWindow::selectedAssembly() const {

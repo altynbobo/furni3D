@@ -59,6 +59,7 @@ if(F3D_BUILD_APP)
     src/app/PropertyPanel.cpp src/app/PropertyPanel.h
     src/app/ContourDialog.cpp src/app/ContourDialog.h
     src/app/LibraryPanel.cpp src/app/LibraryPanel.h
+    src/app/RadialMenu.cpp src/app/RadialMenu.h
     src/app/CommandPalette.cpp src/app/CommandPalette.h
     src/app/Theme.cpp src/app/Theme.h
     src/app/DrawingDialog.cpp src/app/DrawingDialog.h

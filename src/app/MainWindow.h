@@ -2,6 +2,7 @@
 // центре, контекстные свойства справа, журнал и строка состояния снизу.
 // Панели перетаскиваются и скрываются; раскладка сохраняется.
 #pragma once
+#include <functional>
 #include <QMainWindow>
 #include <QTimer>
 
@@ -141,7 +142,11 @@ private:
     QString drawTarget_;   // изделие, в которое рисуются панели (пусто — первое нарисованное создаст новое)
     QAction *actDrawPanel_ = nullptr, *actDrawOpening_ = nullptr;
     QAction* actOrient_[3] = {nullptr, nullptr, nullptr};
-    void startDraw(int tool);   // 0 — выход, 1 — по углам, 2 — в проём
+    void startDraw(int tool);
+    void showRadialMenu();          // меню у курсора (S)
+    void shapeOfSelection();        // «Форма…» выбранной детали
+    std::function<void()> lastRadial_;
+    QString lastRadialText_;   // 0 — выход, 1 — по углам, 2 — в проём
     QString selectedAssembly() const;
     bool updating_ = false;
     bool firstShapes_ = true;

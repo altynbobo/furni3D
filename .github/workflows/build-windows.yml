@@ -41,13 +41,21 @@ jobs:
           modules: qtimageformats
           cache: true
 
+      # Версия образа машины GitHub (в ней версия компилятора): vcpkg не берёт библиотеки, собранные другим
+      # компилятором, поэтому она входит в ключ кэша — обновился образ, кэш сохранится заново
+      - name: Версия образа для ключа кэша
+        shell: pwsh
+        run: echo "IMAGE_VER=$env:ImageOS-$env:ImageVersion" >> $env:GITHUB_ENV
+
       - name: Кэш собранных библиотек vcpkg (OCCT) — загрузка
         id: vcpkg-cache
         uses: actions/cache/restore@v4
         with:
           path: C:\vcpkg-bincache
-          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'vcpkg-triplets/**') }}
-          restore-keys: vcpkg-${{ env.VCPKG_COMMIT }}-
+          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'vcpkg-triplets/**') }}-${{ env.IMAGE_VER }}
+          restore-keys: |
+            vcpkg-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'vcpkg-triplets/**') }}-
+            vcpkg-${{ env.VCPKG_COMMIT }}-
 
       - name: Подготовить vcpkg
         shell: pwsh
@@ -71,7 +79,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: C:\vcpkg-bincache
-          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'vcpkg-triplets/**') }}
+          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'vcpkg-triplets/**') }}-${{ env.IMAGE_VER }}
 
       - name: Собрать
         run: cmake --build build --config Release --parallel

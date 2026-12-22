@@ -19,6 +19,7 @@ class QVariantAnimation;
 
 #include "furniture/Checks.h"
 #include "furniture/Snap.h"
+#include "furniture/Opening.h"
 #include "geom/ShapeBuilder.h"
 
 namespace f3d {
@@ -86,6 +87,14 @@ public:
     void selectObject(const Id& id);    // выделить из дерева/журнала
     // Линейка: два щелчка с привязкой к углам, серединам рёбер и центрам граней деталей
     void setRulerMode(bool on);
+    // Рисование деталей мышью: по двум углам или в проём между деталями. Ориентация: 1 — горизонтальная,
+    // 2 — вертикальная, 3 — фронтальная; T — толщина (по материалу изделия).
+    enum class DrawTool { None, Corners, Opening };
+    void setDrawTool(DrawTool t, PanelOrient o, double T);
+    DrawTool drawTool() const { return drawTool_; }
+    PanelOrient drawOrient() const { return drawOrient_; }
+    void setDrawThickness(double T) { drawT_ = T; }
+    void setDrawScope(const QString& asmId) { drawScope_ = asmId; drawBoxesDirty_ = true; }   // проём — среди деталей этого изделия
     // Режим выбора: изделие целиком (по умолчанию) или сразу деталь первым щелчком
     void setPartSelectMode(bool on) { partMode_ = on; }
     bool partSelectMode() const { return partMode_; }
@@ -158,6 +167,8 @@ public:
 
 signals:
     // модуль/компонент из библиотеки брошен в вид: объект под курсором, точка попадания (или на полу), Shift — связанная копия
+    void panelDrawn(int orient, double x0, double y0, double z0, double x1, double y1, double z1);   // мировые координаты
+    void drawToolChanged(int tool, int orient);   // выход из рисования (tool 0) или смена ориентации
     void libraryDropped(const QString& path, const QString& owner, double x, double y, double z, bool hit, bool shift);
     void objectSelected(const QString& id);   // пусто — снято выделение
     void hideRequested();                     // H — скрыть выбранное
@@ -286,6 +297,27 @@ private:
     Handle(AIS_InteractiveObject) makeDim(const gp_Pnt& a, const gp_Pnt& b, const Quantity_Color& col, const QString& owner);
     // линейка
     bool ruler_ = false;
+    // рисование
+    DrawTool drawTool_ = DrawTool::None;
+    PanelOrient drawOrient_ = PanelOrient::Horizontal;
+    double drawT_ = 16;
+    int drawStage_ = 0, drawDir_ = 1, drawField_ = 0;
+    double drawA_[3] = {0, 0, 0};
+    QString drawBuf_;
+    bool drawFixed_[2] = {false, false};
+    double drawFixedV_[2] = {0, 0};
+    bool drawHave_ = false;
+    DrawBox drawCur_{};
+    std::vector<DrawBox> drawBoxes_, drawScoped_;   // все детали (привязки) и детали изделия-приёмника (проём)
+    QString drawScope_;
+    bool drawBoxesDirty_ = true;
+    Handle(AIS_InteractiveObject) drawPreview_, drawMarker_;
+    void refreshDrawBoxes();
+    void updateDraw(const Graphic3d_Vec2i& pos);
+    void showDrawPreview(const DrawBox* b, const gp_Pnt* marker);
+    void finishDraw();
+    bool drawKey(QKeyEvent* e);
+    double snapDrawCoord(int axis, double v, double tolMm) const;
     bool mate_ = false;
     std::vector<Handle(AIS_InteractiveObject)> edgeStrips_;
     // ручки растяжения

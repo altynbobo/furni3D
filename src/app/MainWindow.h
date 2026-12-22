@@ -138,6 +138,11 @@ private:
     QMenu* camerasMenu_;
     QMenu* recentMenu_;
     QString selected_;
+    QString drawTarget_;   // изделие, в которое рисуются панели (пусто — первое нарисованное создаст новое)
+    QAction *actDrawPanel_ = nullptr, *actDrawOpening_ = nullptr;
+    QAction* actOrient_[3] = {nullptr, nullptr, nullptr};
+    void startDraw(int tool);   // 0 — выход, 1 — по углам, 2 — в проём
+    QString selectedAssembly() const;
     bool updating_ = false;
     bool firstShapes_ = true;
     QTimer autosaveTimer_;

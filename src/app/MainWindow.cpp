@@ -1052,6 +1052,87 @@ void MainWindow::buildActions() {
     }
     QToolBar* tbEdit = bar("Изделие", "tbEdit");
     for (QAction* a : {aRot, aMirror, aDup}) tbEdit->addAction(a);
+    // Рисование деталей мышью — проектирование с нуля
+    {
+        QToolBar* tbDraw = bar("Рисование", "tbDraw");
+        QAction* aNewItem = new QAction(icon("new_item"), "Новое изделие с нуля", this);
+        aNewItem->setIconText("Новое");
+        aNewItem->setShortcut(QKeySequence("Ctrl+Shift+E"));
+        aNewItem->setToolTip("Пустое изделие: рисуйте панели мышью (Ctrl+Shift+E)");
+        actDrawPanel_ = new QAction(icon("draw_panel"), "Нарисовать панель", this);
+        actDrawPanel_->setIconText("Панель");
+        actDrawPanel_->setShortcut(QKeySequence("D"));
+        actDrawPanel_->setToolTip("Панель по двум углам (D): щелчок — первый угол на полу или на детали, щелчок — второй. "
+                                  "Размер можно ввести числом, Tab — другой размер");
+        actDrawOpening_ = new QAction(icon("draw_opening"), "Панель в проём", this);
+        actDrawOpening_->setIconText("В проём");
+        actDrawOpening_->setShortcut(QKeySequence("G"));
+        actDrawOpening_->setToolTip("Панель в проём (G): наведите между деталями — панель впишется между ними, щелчок — поставить");
+        for (QAction* a : {actDrawPanel_, actDrawOpening_}) a->setCheckable(true);
+        auto* og = new QActionGroup(this);
+        og->setExclusive(true);
+        const char* oi[3] = {"orient_h", "orient_v", "orient_f"};
+        const char* on[3] = {"Гориз.", "Верт.", "Фронт."};
+        const char* ot[3] = {"Горизонтальная — полка, дно, крыша (1)", "Вертикальная — бок, стойка, перегородка (2)",
+                             "Фронтальная — задняя стенка, фасад, царга (3)"};
+        const PanelOrient om[3] = {PanelOrient::Horizontal, PanelOrient::Vertical, PanelOrient::Frontal};
+        for (int i = 0; i < 3; ++i) {
+            actOrient_[i] = new QAction(icon(oi[i]), on[i], og);
+            actOrient_[i]->setCheckable(true);
+            actOrient_[i]->setToolTip(ot[i]);
+            const PanelOrient o = om[i];
+            connect(actOrient_[i], &QAction::triggered, this, [this, o] {
+                if (view_->drawTool() != OcctView::DrawTool::None) view_->setDrawTool(view_->drawTool(), o, 0);
+            });
+        }
+        actOrient_[0]->setChecked(true);
+        connect(actDrawPanel_, &QAction::triggered, this, [this](bool on) { startDraw(on ? 1 : 0); });
+        connect(actDrawOpening_, &QAction::triggered, this, [this](bool on) { startDraw(on ? 2 : 0); });
+        connect(aNewItem, &QAction::triggered, this, [this] {
+            const Id id = ctl_->newEmptyAssemblyCmd();
+            selectId(Q(id), false);
+            drawTarget_ = Q(id);
+            startDraw(1);
+        });
+        connect(view_, &OcctView::drawToolChanged, this, [this](int tool, int orient) {
+            actDrawPanel_->setChecked(tool == 1);
+            actDrawOpening_->setChecked(tool == 2);
+            const int idx = orient == int(PanelOrient::Horizontal) ? 0 : orient == int(PanelOrient::Vertical) ? 1 : 2;
+            actOrient_[idx]->setChecked(true);
+        });
+        connect(view_, &OcctView::panelDrawn, this, [this](int o, double x0, double y0, double z0, double x1, double y1, double z1) {
+            const double lo[3] = {x0, y0, z0}, hi[3] = {x1, y1, z1};
+            if (drawTarget_.isEmpty()) {   // приёмник не выбран — изделие, в габарите которого стоит панель
+                gp_Pnt c((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2);
+                for (const auto& a : ctl_->project().assemblies) {
+                    if (a.type == AssemblyType::KitchenRow) continue;
+                    gp_Pnt l = c;
+                    l.Transform(assemblyTrsf(a.placement).Inverted());
+                    const double W = a.params.get("W"), D = a.params.get("D"), H = a.params.get("H");
+                    if (l.X() >= -1 && l.X() <= W + 1 && l.Y() >= -1 && l.Y() <= D + 1 && l.Z() >= -1 && l.Z() <= H + 1) { drawTarget_ = Q(a.id); break; }
+                }
+            }
+            const auto [aid, pid] = ctl_->drawPanelCmd(drawTarget_.toStdString(), PanelOrient(o), lo, hi);
+            if (aid.empty()) return;
+            const bool fresh = drawTarget_ != Q(aid);
+            drawTarget_ = Q(aid);
+            view_->setDrawScope(drawTarget_);
+            view_->setDrawThickness(ctl_->drawThickness(aid));
+            const Assembly* a = ctl_->project().assembly(aid);
+            statusBar()->showMessage(QString("%1«%2»: панель добавлена. Рисуйте дальше · Esc — выход · деталь правится как обычно (Tab — размеры, ручки, «Форма…»)")
+                                         .arg(fresh ? "Новое изделие " : "", a ? Q(a->name) : QString()), 6000);
+        });
+        tbDraw->addAction(aNewItem);
+        tbDraw->addSeparator();
+        tbDraw->addAction(actDrawPanel_);
+        tbDraw->addAction(actDrawOpening_);
+        tbDraw->addSeparator();
+        for (QAction* a : actOrient_) tbDraw->addAction(a);
+        tools->addSeparator();
+        tools->addAction(aNewItem);
+        tools->addAction(actDrawPanel_);
+        tools->addAction(actDrawOpening_);
+    }
     QToolBar* tbBuild = bar("Построение", "tbBuild");
     tbBuild->addAction(aCab);
     auto* roomBtn = new QToolButton;
@@ -3360,6 +3441,28 @@ void MainWindow::moduleLibraryDialog(int mountFilter, const QString& asmId, cons
     reload();
     show();
     dlg.exec();
+}
+
+QString MainWindow::selectedAssembly() const {
+    if (selected_.isEmpty()) return {};
+    if (const Part* p = ctl_->findPart(selected_.toStdString())) return Q(p->assemblyId);
+    if (const Assembly* a = ctl_->project().assembly(selected_.toStdString()); a && a->type != AssemblyType::KitchenRow) return selected_;
+    return {};
+}
+
+// Рисование: изделие-приёмник — выбранное (или уже начатое рисованием); пусто — первая панель создаст новое изделие
+void MainWindow::startDraw(int tool) {
+    if (tool == 0) { view_->setDrawTool(OcctView::DrawTool::None, view_->drawOrient(), 0); return; }
+    const QString sel = selectedAssembly();
+    if (!sel.isEmpty()) drawTarget_ = sel;
+    else if (!ctl_->project().assembly(drawTarget_.toStdString())) drawTarget_.clear();
+    PanelOrient o = PanelOrient::Horizontal;
+    if (actOrient_[1] && actOrient_[1]->isChecked()) o = PanelOrient::Vertical;
+    if (actOrient_[2] && actOrient_[2]->isChecked()) o = PanelOrient::Frontal;
+    view_->setDrawScope(drawTarget_);
+    view_->setDrawTool(tool == 1 ? OcctView::DrawTool::Corners : OcctView::DrawTool::Opening, o, ctl_->drawThickness(drawTarget_.toStdString()));
+    const Assembly* a = ctl_->project().assembly(drawTarget_.toStdString());
+    statusBar()->showMessage(a ? QString("Рисование в «%1»").arg(Q(a->name)) : QString("Рисование: первая панель создаст новое изделие"), 5000);
 }
 
 // Двойной щелчок в панели библиотеки: изделие — в ряд/помещение, компонент — на выбранное (как «Вставить» в окне)

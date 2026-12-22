@@ -8,6 +8,12 @@
     <file>icons/camera.png</file>
     <file>icons/check.png</file>
     <file>icons/copy.png</file>
+    <file>icons/new_item.png</file>
+    <file>icons/orient_f.png</file>
+    <file>icons/orient_v.png</file>
+    <file>icons/orient_h.png</file>
+    <file>icons/draw_opening.png</file>
+    <file>icons/draw_panel.png</file>
     <file>icons/delete.png</file>
     <file>icons/dimension.png</file>
     <file>icons/export.png</file>

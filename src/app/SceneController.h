@@ -144,6 +144,11 @@ public:
     bool resetPart(const Id& partId);                                           // свойства — как в методе
     bool removePart(const Id& partId);                                          // по месту в модели
     Id addCustomPart(const Id& asmId, const CustomPart& c);
+    // Рисование мышью: панель — мировая коробка → своя деталь изделия asmId (пусто или не найдено — новое изделие с нуля).
+    // Габарит свободной модели растёт под нарисованное. Возвращает изделие и деталь.
+    std::pair<Id, Id> drawPanelCmd(const Id& asmId, PanelOrient o, const double lo[3], const double hi[3]);
+    double drawThickness(const Id& asmId) const;   // толщина рисуемой панели — материал корпуса изделия
+    Id newEmptyAssemblyCmd();                      // пустое изделие для рисования с нуля
     // Связь «точка к точке»: точки — мировые координаты (из привязки), смещение — мм в осях изделия
     bool partPointFractions(const Id& partId, const std::array<double, 3>& world, std::array<double, 3>& frac) const;
     std::array<double, 3> worldToAssembly(const Id& asmId, const std::array<double, 3>& world, bool vector = false) const;

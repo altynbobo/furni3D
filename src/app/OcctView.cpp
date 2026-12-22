@@ -252,6 +252,7 @@ void OcctView::clearScene() {
 }
 
 void OcctView::setPartShapes(const Project& prj, const std::vector<PartShape>& shapes, bool fit) {
+    drawBoxesDirty_ = true;
     if (!initialized_) initViewer();
     asmTrsf_.clear();
     for (const auto& a : prj.assemblies) asmTrsf_.insert(QString::fromStdString(a.id), assemblyTrsf(a.placement));
@@ -282,6 +283,7 @@ void OcctView::setPartShapes(const Project& prj, const std::vector<PartShape>& s
 }
 
 void OcctView::updatePartShapes(const Project& prj, const std::vector<PartShape>& changed, const std::vector<Id>& removed) {
+    drawBoxesDirty_ = true;
     if (!initialized_) return;
     asmTrsf_.clear();
     for (const auto& a : prj.assemblies) asmTrsf_.insert(QString::fromStdString(a.id), assemblyTrsf(a.placement));
@@ -1293,6 +1295,21 @@ void OcctView::finishGuideDrag(double shift) {
 void OcctView::mousePressEvent(QMouseEvent* e) {
     if (view_.IsNull()) return;
     const Graphic3d_Vec2i pos = pixelPos(this, e->position());
+    if (drawTool_ != DrawTool::None && e->button() == Qt::LeftButton) {   // рисование: щелчок — угол / поставить
+        setFocus();
+        updateDraw(pos);
+        if (drawTool_ == DrawTool::Opening) { if (drawHave_) finishDraw(); return; }
+        if (drawStage_ == 0) {
+            drawStage_ = 1;
+            drawFixed_[0] = drawFixed_[1] = false;
+            drawBuf_.clear();
+            drawField_ = 0;
+            updateDraw(pos);
+        } else if (drawHave_) {
+            finishDraw();
+        }
+        return;
+    }
     // ручка растяжения свободной детали: захват ближайшей (в пределах 12 px)
     if (e->button() == Qt::LeftButton && !rHandles_.empty() && !zoneMode_ && guideTool_ == GuideTool::None && !ruler_) {
         int best = -1;
@@ -1599,6 +1616,7 @@ void OcctView::mouseReleaseEvent(QMouseEvent* e) {
 }
 
 bool OcctView::focusNextPrevChild(bool next) {
+    if (drawTool_ == DrawTool::Corners && drawStage_ == 1) return false;   // Tab — следующий размер панели
     if (!partDrag_ && !distPart_.isEmpty() && !autoInfo_.empty()) return false;   // Tab обрабатывается в keyPressEvent
     return QWidget::focusNextPrevChild(next);
 }
@@ -1614,6 +1632,7 @@ void OcctView::announceActiveDim() {
 }
 
 void OcctView::keyPressEvent(QKeyEvent* e) {
+    if (drawTool_ != DrawTool::None && drawKey(e)) return;
     if (rActive_ >= 0 && e->key() == Qt::Key_Escape) {   // отмена растяжения
         rActive_ = -1;
         if (!rPreview_.IsNull()) { ctx_->Remove(rPreview_, false); rPreview_.Nullify(); }
@@ -1844,6 +1863,10 @@ void OcctView::keyPressEvent(QKeyEvent* e) {
 void OcctView::mouseMoveEvent(QMouseEvent* e) {
     if (view_.IsNull()) return;
     const Graphic3d_Vec2i pos = pixelPos(this, e->position());
+    if (drawTool_ != DrawTool::None && !(e->buttons() & (Qt::LeftButton | Qt::MiddleButton | Qt::RightButton))) {
+        updateDraw(pos);
+        return;
+    }
     if (rActive_ >= 0 && (e->buttons() & Qt::LeftButton)) {
         const RHandle& h = rHandles_[size_t(rActive_)];
         const int ax = h.axis;
@@ -3037,4 +3060,246 @@ void OcctView::dropEvent(QDropEvent* e) {
     e->acceptProposedAction();
     emit libraryDropped(path, owner, p.X(), p.Y(), p.Z(), hit, (e->modifiers() & Qt::ShiftModifier) != 0);
 }
+}  // namespace f3d
+
+// ===== рисование деталей мышью =====
+namespace f3d {
+
+static const char* drawOrientName(PanelOrient o) {
+    return o == PanelOrient::Horizontal ? "горизонтальная" : o == PanelOrient::Vertical ? "вертикальная" : "фронтальная";
+}
+
+void OcctView::setDrawTool(DrawTool t, PanelOrient o, double T) {
+    drawTool_ = t;
+    drawOrient_ = o;
+    if (T > 0) drawT_ = T;
+    drawStage_ = 0;
+    drawBuf_.clear();
+    drawFixed_[0] = drawFixed_[1] = false;
+    drawHave_ = false;
+    drawBoxesDirty_ = true;
+    showDrawPreview(nullptr, nullptr);
+    setCursor(t == DrawTool::None ? Qt::ArrowCursor : Qt::CrossCursor);
+    if (t == DrawTool::None) {
+        emit dragInfo(QString());
+        if (!ruler_) rulerBoxes_.clear();
+    }
+    else {
+        setFocus();
+        emit dragInfo(t == DrawTool::Corners
+                          ? QString("Панель (%1): щёлкните первый угол — на полу или на детали · 1/2/3 — ориентация · Esc — выход").arg(drawOrientName(o))
+                          : QString("Панель в проём (%1): наведите между деталями и щёлкните · 1/2/3 — ориентация · Esc — выход").arg(drawOrientName(o)));
+    }
+    emit drawToolChanged(int(t), int(o));
+    view_->Invalidate();
+    update();
+}
+
+void OcctView::refreshDrawBoxes() {
+    if (!drawBoxesDirty_) return;
+    drawBoxes_.clear();
+    drawScoped_.clear();
+    rulerBoxes_.clear();   // привязки первого угла (snapPoint) — к углам, рёбрам и граням всех деталей
+    for (auto it = shapes_.cbegin(); it != shapes_.cend(); ++it) {
+        if (it.value() == ground_ || !partAssembly_.contains(it.key()) || !ctx_->IsDisplayed(it.value())) continue;
+        const Box3 b = worldBox(it.key());
+        rulerBoxes_.insert(it.key(), b);
+        DrawBox d;
+        for (int k = 0; k < 3; ++k) { d.lo[k] = b.lo[k]; d.hi[k] = b.hi[k]; }
+        drawBoxes_.push_back(d);
+        if (!drawScope_.isEmpty() && partAssembly_.value(it.key()) == drawScope_) drawScoped_.push_back(d);
+    }
+    if (drawScope_.isEmpty() || drawScoped_.empty()) drawScoped_ = drawBoxes_;
+    drawBoxesDirty_ = false;
+}
+
+double OcctView::snapDrawCoord(int axis, double v, double tolMm) const {
+    double best = v, bd = tolMm;
+    for (const auto& b : drawBoxes_)
+        for (double c : {b.lo[axis], b.hi[axis]})
+            if (std::fabs(c - v) < bd) { bd = std::fabs(c - v); best = c; }
+    if (best == v) best = std::round(v);   // без привязки — до миллиметра
+    return best;
+}
+
+void OcctView::showDrawPreview(const DrawBox* b, const gp_Pnt* marker) {
+    if (!drawPreview_.IsNull()) { ctx_->Remove(drawPreview_, false); drawPreview_.Nullify(); }
+    if (!drawMarker_.IsNull()) { ctx_->Remove(drawMarker_, false); drawMarker_.Nullify(); }
+    if (b && b->hi[0] - b->lo[0] > 0.1 && b->hi[1] - b->lo[1] > 0.1 && b->hi[2] - b->lo[2] > 0.1) {
+        Handle(AIS_Shape) s = new AIS_Shape(BRepPrimAPI_MakeBox(gp_Pnt(b->lo[0], b->lo[1], b->lo[2]), gp_Pnt(b->hi[0], b->hi[1], b->hi[2])).Shape());
+        s->SetColor(Quantity_Color(0.25, 0.75, 0.95, Quantity_TOC_sRGB));
+        s->SetTransparency(0.45);
+        s->Attributes()->SetFaceBoundaryDraw(true);
+        ctx_->Display(s, AIS_Shaded, -1, false);   // без выбора — не мешает пику
+        drawPreview_ = s;
+    }
+    if (marker) {
+        Handle(AIS_Shape) m = new AIS_Shape(BRepBuilderAPI_MakeVertex(*marker).Vertex());
+        Handle(Prs3d_PointAspect) pa = new Prs3d_PointAspect(Aspect_TOM_O_POINT, Quantity_Color(1.0, 0.55, 0.1, Quantity_TOC_sRGB), 3.0);
+        m->Attributes()->SetPointAspect(pa);
+        m->SetZLayer(Graphic3d_ZLayerId_Topmost);
+        ctx_->Display(m, 0, -1, false);
+        drawMarker_ = m;
+    }
+}
+
+void OcctView::updateDraw(const Graphic3d_Vec2i& pos) {
+    refreshDrawBoxes();
+    const int* ax = panelAxes(drawOrient_);
+    const double tol = view_->Convert(Standard_Integer(12 * devicePixelRatioF()));
+    drawHave_ = false;
+    if (drawTool_ == DrawTool::Opening) {
+        // точка под курсором: на детали — точка попадания; мимо — плоскость по середине габарита деталей
+        ctx_->MoveTo(pos.x(), pos.y(), view_, false);
+        gp_Pnt p;
+        bool ok = false;
+        if (ctx_->MainSelector()->NbPicked() > 0) { p = ctx_->MainSelector()->PickedPoint(1); ok = true; }
+        else if (!drawBoxes_.empty()) {
+            double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
+            for (const auto& b : drawBoxes_) for (int k = 0; k < 3; ++k) { lo[k] = std::min(lo[k], b.lo[k]); hi[k] = std::max(hi[k], b.hi[k]); }
+            const gp_Pnt c(drawOrient_ == PanelOrient::Frontal ? (lo[0] + hi[0]) / 2 : 0, drawOrient_ == PanelOrient::Frontal ? hi[1] - drawT_ : (lo[1] + hi[1]) / 2, 0);
+            ok = planePoint(pos, c, drawOrient_ == PanelOrient::Frontal ? gp_Dir(0, 1, 0) : gp_Dir(0, 1, 0), p);
+            if (ok && drawOrient_ == PanelOrient::Frontal) p.SetY(hi[1] - drawT_);
+        }
+        if (!ok) { showDrawPreview(nullptr, nullptr); view_->Invalidate(); update(); return; }
+        double P[3] = {p.X(), p.Y(), p.Z()};
+        P[ax[2]] = snapDrawCoord(ax[2], P[ax[2]], tol);
+        if (drawOrient_ == PanelOrient::Frontal && !drawScoped_.empty()) {
+            // фронтальная: в задней половине глубины — к заднему краю (задняя стенка), в передней — к переднему (царга, фасад)
+            double ylo = 1e300, yhi = -1e300;
+            for (const auto& b : drawScoped_) { ylo = std::min(ylo, b.lo[1]); yhi = std::max(yhi, b.hi[1]); }
+            P[1] = P[1] > (ylo + yhi) / 2 ? yhi - drawT_ : ylo;
+        }
+        std::string why;
+        DrawBox r;
+        if (findOpening(drawScoped_, drawOrient_, P, drawT_, r, &why)) {
+            drawCur_ = r;
+            drawHave_ = true;
+            showDrawPreview(&r, nullptr);
+            emit dragInfo(QString("В проём (%1): %2 × %3 мм, толщина %4 · щелчок — поставить · 1/2/3 — ориентация · Esc — выход")
+                              .arg(drawOrientName(drawOrient_)).arg(r.hi[ax[0]] - r.lo[ax[0]], 0, 'f', 0).arg(r.hi[ax[1]] - r.lo[ax[1]], 0, 'f', 0)
+                              .arg(drawT_, 0, 'f', 0));
+        } else {
+            showDrawPreview(nullptr, nullptr);
+            emit dragInfo(QString("В проём (%1): %2").arg(drawOrientName(drawOrient_), QString::fromStdString(why)));
+        }
+        view_->Invalidate();
+        update();
+        return;
+    }
+    // по двум углам
+    if (drawStage_ == 0) {
+        const DimPick sp = snapPoint(pos, nullptr);   // углы, середины рёбер, центры граней, поверхность, пол
+        drawA_[0] = sp.partId.isEmpty() ? std::round(sp.x) : sp.x;
+        drawA_[1] = sp.partId.isEmpty() ? std::round(sp.y) : sp.y;
+        drawA_[2] = sp.partId.isEmpty() ? std::round(sp.z) : sp.z;
+        drawDir_ = thicknessDir(drawBoxes_, drawOrient_, drawA_);
+        if (ax[2] == 2 && drawDir_ < 0 && drawA_[2] - drawT_ < -0.5) drawDir_ = 1;   // под пол не уходим
+        const gp_Pnt m(drawA_[0], drawA_[1], drawA_[2]);
+        showDrawPreview(nullptr, &m);
+        emit dragInfo(QString("Панель (%1): первый угол %2; %3; %4 · щёлкните · 1/2/3 — ориентация · Esc — выход")
+                          .arg(drawOrientName(drawOrient_)).arg(drawA_[0], 0, 'f', 0).arg(drawA_[1], 0, 'f', 0).arg(drawA_[2], 0, 'f', 0));
+        view_->Invalidate();
+        update();
+        return;
+    }
+    // второй угол: точка на плоскости панели через первый угол
+    gp_Dir n(ax[2] == 0 ? 1 : 0, ax[2] == 1 ? 1 : 0, ax[2] == 2 ? 1 : 0);
+    gp_Pnt p;
+    if (!planePoint(pos, gp_Pnt(drawA_[0], drawA_[1], drawA_[2]), n, p)) return;
+    double B[3] = {p.X(), p.Y(), p.Z()};
+    for (int i = 0; i < 2; ++i) {
+        const int k = ax[i];
+        if (drawFixed_[i]) {
+            const double sign = B[k] >= drawA_[k] ? 1 : -1;
+            B[k] = drawA_[k] + sign * drawFixedV_[i];
+        } else {
+            B[k] = snapDrawCoord(k, B[k], tol);
+        }
+    }
+    B[ax[2]] = drawA_[ax[2]];
+    drawCur_ = panelFromCorners(drawOrient_, drawA_, B, drawT_, drawDir_);
+    drawHave_ = drawCur_.hi[ax[0]] - drawCur_.lo[ax[0]] >= 1 && drawCur_.hi[ax[1]] - drawCur_.lo[ax[1]] >= 1;
+    const gp_Pnt m(B[0], B[1], B[2]);
+    showDrawPreview(drawHave_ ? &drawCur_ : nullptr, &m);
+    const double d0 = drawCur_.hi[ax[0]] - drawCur_.lo[ax[0]], d1 = drawCur_.hi[ax[1]] - drawCur_.lo[ax[1]];
+    auto fld = [&](int i, double v) {
+        QString t = drawField_ == i && !drawBuf_.isEmpty() ? "[" + drawBuf_ + "]" : QString::number(v, 'f', 0);
+        if (drawField_ == i) t = "▸" + t;
+        if (drawFixed_[i]) t += "✓";
+        return t;
+    };
+    emit dragInfo(QString("Панель (%1): %2 × %3 мм, толщина %4 · введите размер, Tab — другой, Enter — принять · Пробел — толщину на другую "
+                          "сторону · щелчок — поставить · Esc — отмена")
+                      .arg(drawOrientName(drawOrient_), fld(0, d0), fld(1, d1)).arg(drawT_, 0, 'f', 0));
+    view_->Invalidate();
+    update();
+}
+
+void OcctView::finishDraw() {
+    if (!drawHave_) return;
+    const DrawBox b = drawCur_;
+    drawStage_ = 0;
+    drawBuf_.clear();
+    drawFixed_[0] = drawFixed_[1] = false;
+    drawHave_ = false;
+    showDrawPreview(nullptr, nullptr);
+    drawBoxesDirty_ = true;
+    emit panelDrawn(int(drawOrient_), b.lo[0], b.lo[1], b.lo[2], b.hi[0], b.hi[1], b.hi[2]);
+}
+
+bool OcctView::drawKey(QKeyEvent* e) {
+    const int k = e->key();
+    const QPoint cur = mapFromGlobal(QCursor::pos());
+    const Graphic3d_Vec2i pos = pixelPos(this, QPointF(cur));
+    if (k == Qt::Key_Escape) {
+        if (drawTool_ == DrawTool::Corners && drawStage_ == 1) {   // отмена текущей панели
+            drawStage_ = 0;
+            drawBuf_.clear();
+            drawFixed_[0] = drawFixed_[1] = false;
+            updateDraw(pos);
+        } else {
+            setDrawTool(DrawTool::None, drawOrient_, 0);
+        }
+        return true;
+    }
+    const bool typing = drawTool_ == DrawTool::Corners && drawStage_ == 1;
+    if (!typing && (k == Qt::Key_1 || k == Qt::Key_2 || k == Qt::Key_3)) {
+        drawOrient_ = k == Qt::Key_1 ? PanelOrient::Horizontal : k == Qt::Key_2 ? PanelOrient::Vertical : PanelOrient::Frontal;
+        emit drawToolChanged(int(drawTool_), int(drawOrient_));
+        updateDraw(pos);
+        return true;
+    }
+    if (!typing) return false;
+    if ((k >= Qt::Key_0 && k <= Qt::Key_9) || k == Qt::Key_Period || k == Qt::Key_Comma) {
+        drawBuf_ += k == Qt::Key_Comma ? QChar('.') : QChar(e->text().isEmpty() ? '0' : e->text()[0]);
+        updateDraw(pos);
+        return true;
+    }
+    if (k == Qt::Key_Backspace) { drawBuf_.chop(1); updateDraw(pos); return true; }
+    if (k == Qt::Key_Space) { drawDir_ = -drawDir_; updateDraw(pos); return true; }
+    auto commitBuf = [&] {
+        bool ok = false;
+        const double v = drawBuf_.toDouble(&ok);
+        if (ok && v > 0) { drawFixed_[drawField_] = true; drawFixedV_[drawField_] = v; }
+        drawBuf_.clear();
+    };
+    if (k == Qt::Key_Tab || k == Qt::Key_Backtab) {
+        commitBuf();
+        drawField_ = 1 - drawField_;
+        updateDraw(pos);
+        return true;
+    }
+    if (k == Qt::Key_Return || k == Qt::Key_Enter) {
+        const bool had = !drawBuf_.isEmpty();
+        commitBuf();
+        if (drawFixed_[0] && drawFixed_[1]) { updateDraw(pos); finishDraw(); return true; }
+        if (had) drawField_ = drawFixed_[0] ? 1 : 0;   // следующий незаданный размер
+        else { updateDraw(pos); finishDraw(); return true; }   // пустой Enter — поставить как есть
+        updateDraw(pos);
+        return true;
+    }
+    return false;
+}
+
 }  // namespace f3d

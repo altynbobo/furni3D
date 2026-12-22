@@ -1,5 +1,7 @@
 #include "SceneController.h"
 #include "furniture/Contour.h"
+#include "furniture/Opening.h"
+#include "geom/ShapeBuilder.h"
 #include <cctype>
 #include "furniture/PartTransform.h"
 #include "io/ModuleLibrary.h"
@@ -1576,6 +1578,116 @@ Id SceneController::addCustomPart(const Id& asmId, const CustomPart& c0) {
     a->customParts.push_back(c);
     commit("«" + a->name + "»: добавлена деталь «" + c.name + "»", true);
     return c.id;
+}
+
+namespace {
+Id bodyMaterial(const Project& prj, const Assembly* a) {
+    if (a)
+        if (auto it = a->materialSlots.find("body"); it != a->materialSlots.end() && prj.material(it->second)) return it->second;
+    for (const auto& m : prj.materials) if (m.kind != MaterialKind::Glass && m.thickness >= 10) return m.id;
+    return prj.materials.empty() ? Id{} : prj.materials[0].id;
+}
+Assembly emptyFreeform(const Project& prj, int n) {
+    Assembly b = makeComponentBody(prj, ComponentMount::Room, 1, 1, 1, "Изделие " + std::to_string(n));
+    b.customParts.clear();
+    b.mates.clear();
+    for (const char* n : {"W", "H", "D"})   // пустое изделие — габарит растёт под нарисованное
+        if (Parameter* p = b.params.find(n)) p->minValue = 0;
+    return b;
+}
+}  // namespace
+
+double SceneController::drawThickness(const Id& asmId) const {
+    const Material* m = prj_.material(bodyMaterial(prj_, prj_.assembly(asmId)));
+    return m ? m->thickness : 16;
+}
+
+Id SceneController::newEmptyAssemblyCmd() {
+    int n = 1;
+    for (const auto& a : prj_.assemblies) if (a.type != AssemblyType::KitchenRow) ++n;
+    Assembly b = emptyFreeform(prj_, n);
+    b.placement.x = prj_.assemblies.empty() ? 0 : freeX(prj_);
+    prj_.assemblies.push_back(b);
+    commit("Новое изделие «" + b.name + "» — рисуйте панели мышью", true);
+    return b.id;
+}
+
+std::pair<Id, Id> SceneController::drawPanelCmd(const Id& asmId, PanelOrient o, const double lo[3], const double hi[3]) {
+    Assembly* a = prj_.assembly(asmId);
+    if (a && (a->type == AssemblyType::KitchenRow || lockedMsg(this, a->locked, a->name))) a = nullptr;
+    if (!a) {   // с нуля: новое изделие, начало — у нарисованного
+        int n = 1;
+        for (const auto& x : prj_.assemblies) if (x.type != AssemblyType::KitchenRow) ++n;
+        Assembly b = emptyFreeform(prj_, n);
+        b.placement.x = std::floor(lo[0]);
+        b.placement.y = std::floor(lo[1]);
+        b.placement.z = 0;
+        prj_.assemblies.push_back(b);
+        a = &prj_.assemblies.back();
+    }
+    // мир → изделие (поворот на 90° меняет вертикальную и фронтальную)
+    const gp_Trsf inv = assemblyTrsf(a->placement).Inverted();
+    gp_Pnt p0(lo[0], lo[1], lo[2]), p1(hi[0], hi[1], hi[2]);
+    p0.Transform(inv);
+    p1.Transform(inv);
+    DrawBox box{{std::min(p0.X(), p1.X()), std::min(p0.Y(), p1.Y()), std::min(p0.Z(), p1.Z())},
+                {std::max(p0.X(), p1.X()), std::max(p0.Y(), p1.Y()), std::max(p0.Z(), p1.Z())}};
+    const double r = std::fmod(std::fabs(a->placement.rotZ), 180.0);
+    if (o != PanelOrient::Horizontal && std::fabs(r - 90) < 1) o = o == PanelOrient::Vertical ? PanelOrient::Frontal : PanelOrient::Vertical;
+    static const char* base[3] = {"Полка", "Стенка", "Стойка"};
+    int cnt = 1;
+    for (const auto& c : a->customParts) if (c.orient == o) ++cnt;
+    CustomPart c = customFromBox(o, box, std::string(base[int(o)]) + " " + std::to_string(cnt));
+    c.materialId = bodyMaterial(prj_, a);   // толщина — как в превью
+    rebaseFreeform(*a);
+    if (a->freeform) c.edgesAuto = true;
+    a->customParts.push_back(c);
+    if (a->freeform) {
+        // габарит растёт под нарисованное; ушло в минус — изделие сдвигается, детали остаются на месте
+        const int kAx[3][3] = {{0, 1, 2}, {0, 2, 1}, {1, 2, 0}};
+        double mn[3] = {0, 0, 0}, mx[3] = {0, 0, 0};
+        bool any = false;
+        for (const auto& x : a->customParts) {
+            if (!x.formula[0].empty() || !x.formula[1].empty() || !x.formula[2].empty() || !x.formula[3].empty() || !x.formula[4].empty()) continue;
+            const Material* m = prj_.material(x.materialId.empty() ? bodyMaterial(prj_, a) : x.materialId);
+            const double ext[3] = {x.length, x.width, m ? m->thickness : 16};
+            double l[3] = {x.x0, x.y0, x.z0}, h[3] = {x.x0, x.y0, x.z0};
+            for (int i = 0; i < 3; ++i) h[kAx[int(x.orient)][i]] += ext[i];
+            for (int k = 0; k < 3; ++k) {
+                mn[k] = any ? std::min(mn[k], l[k]) : l[k];
+                mx[k] = any ? std::max(mx[k], h[k]) : h[k];
+            }
+            any = true;
+        }
+        if (any) {
+            double sh[3] = {std::min(0.0, mn[0]), std::min(0.0, mn[1]), std::min(0.0, mn[2])};
+            if (sh[0] != 0 || sh[1] != 0 || sh[2] != 0) {
+                for (auto& x : a->customParts) { x.x0 -= sh[0]; x.y0 -= sh[1]; x.z0 -= sh[2]; }
+                gp_Pnt o0(sh[0], sh[1], sh[2]);
+                o0.Transform(assemblyTrsf(a->placement));
+                a->placement.x = o0.X(); a->placement.y = o0.Y(); a->placement.z = o0.Z();
+                for (int k = 0; k < 3; ++k) mx[k] -= sh[k];
+            }
+            const char* nm[3] = {"W", "D", "H"};
+            for (int k = 0; k < 3; ++k) {
+                Parameter* p = a->params.find(nm[k]);
+                if (!p) continue;
+                const double cur = a->params.get(nm[k]);
+                if (mx[k] > cur + 0.05) {
+                    char b[32];
+                    std::snprintf(b, sizeof b, "%g", std::round(mx[k] * 10) / 10);
+                    p->formula = b;
+                    p->maxValue = std::max(p->maxValue, mx[k] + 1000);
+                }
+            }
+            a->design = {std::max(a->params.get("W"), mx[0]), std::max(a->params.get("D"), mx[1]), std::max(a->params.get("H"), mx[2])};
+        }
+    }
+    const Id aid = a->id;
+    commit("«" + a->name + "»: нарисована «" + c.name + "» " + std::to_string(int(std::round(c.length))) + "×" +
+               std::to_string(int(std::round(c.width))),
+           true);
+    return {aid, c.id};
 }
 
 bool SceneController::setCustomPart(const Id& asmId, const CustomPart& c, const std::string& label) {

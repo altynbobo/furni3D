@@ -82,7 +82,8 @@ enum class PanelOrient { Horizontal, Frontal, Vertical };
 enum class PartRole { Side, Top, Bottom, Partition, Shelf, Divider, Back, Plinth, Door,
                       DrawerFront, DrawerSide, DrawerBack, DrawerBottom, Glass,   // Glass — стекло рамочного фасада
                       Rail, Countertop, WallPanel, Filler,                        // царга, столешница, стеновая, доборная
-                      Appliance };                                                // техника — габарит, не в раскрой
+                      Appliance,                                                  // техника — габарит, не в раскрой
+                      Panel };   // нарисованная панель, назначение не задано (дно, полка, бок… — выбирает конструктор)
 const char* roleName(PartRole r);
 
 // Компонент (как объект библиотеки Базиса): любая модель из панелей, которую цех собирает сам и хранит в библиотеке.

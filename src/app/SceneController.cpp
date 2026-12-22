@@ -1660,13 +1660,15 @@ std::pair<Id, Id> SceneController::drawPanelCmd(const Id& asmId, PanelOrient o, 
                 {std::max(p0.X(), p1.X()), std::max(p0.Y(), p1.Y()), std::max(p0.Z(), p1.Z())}};
     const double r = std::fmod(std::fabs(a->placement.rotZ), 180.0);
     if (o != PanelOrient::Horizontal && std::fabs(r - 90) < 1) o = o == PanelOrient::Vertical ? PanelOrient::Frontal : PanelOrient::Vertical;
-    static const char* base[3] = {"Полка", "Стенка", "Стойка"};
+    // нарисованная панель — нейтральная: назначение (дно, полка, бок…) выбирает конструктор в свойствах
     int cnt = 1;
-    for (const auto& c : a->customParts) if (c.orient == o) ++cnt;
-    CustomPart c = customFromBox(o, box, std::string(base[int(o)]) + " " + std::to_string(cnt));
+    for (const auto& c : a->customParts) if (c.roleSet && c.role == PartRole::Panel) ++cnt;
+    CustomPart c = customFromBox(o, box, "Панель " + std::to_string(cnt));
+    c.roleSet = true;
+    c.role = PartRole::Panel;
+    c.edgesAuto = false;
     c.materialId = bodyMaterial(prj_, a);   // толщина — как в превью
     rebaseFreeform(*a);
-    if (a->freeform) c.edgesAuto = true;
     a->customParts.push_back(c);
     if (a->freeform) {
         // габарит растёт под нарисованное; ушло в минус — изделие сдвигается, детали остаются на месте

@@ -193,7 +193,7 @@ QString checksum(QJsonObject root) {
 // ---- компоненты: роли деталей, выбор фурнитуры ----
 static const char* const kRoleKeys[] = {"side", "top", "bottom", "partition", "shelf", "divider", "back", "plinth", "door",
                                         "drawerFront", "drawerSide", "drawerBack", "drawerBottom", "glass", "rail", "countertop",
-                                        "wallPanel", "filler", "appliance"};
+                                        "wallPanel", "filler", "appliance", "panel"};
 static PartRole roleFromKey(const QString& k) {
     for (int i = 0; i < int(std::size(kRoleKeys)); ++i) if (k == kRoleKeys[i]) return PartRole(i);
     return PartRole::Divider;

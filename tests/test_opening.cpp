@@ -1,6 +1,8 @@
 // Рисование деталей: панель в проём между деталями, панель по двум углам, сторона по толщине
 #include "TestUtil.h"
 #include "furniture/Opening.h"
+#include "furniture/CabinetGenerator.h"
+#include "io/ProjectFile.h"
 
 using namespace f3d;
 
@@ -71,6 +73,25 @@ int main() {
         // углы в обратном порядке — то же
         DrawBox v2 = panelFromCorners(PanelOrient::Vertical, b, a, T, +1);
         CHECK_NEAR(v2.lo[1], 0, 1e-9); CHECK_NEAR(v2.lo[2], 0, 1e-9);
+    }
+    // нарисованная панель — нейтральное назначение «Панель», сохраняется в файле и не превращается в полку
+    {
+        Project prj = makeDefaultProject();
+        Assembly a = makeComponentBody(prj, ComponentMount::Room, 800, 600, 500, "Изделие");
+        a.customParts.clear();
+        CustomPart c = customFromBox(PanelOrient::Horizontal, B(0, 0, 0, 558, 643, 16), "Панель 1");
+        c.roleSet = true;
+        c.role = PartRole::Panel;
+        c.materialId = prj.materials[0].id;
+        a.customParts.push_back(c);
+        prj.assemblies.push_back(a);
+        auto gen = regenerateAll(prj);
+        CHECK(gen[0].parts.size() == 1 && gen[0].parts[0].role == PartRole::Panel);
+        CHECK(std::string(roleName(PartRole::Panel)).find("не задано") != std::string::npos);
+        Project back;
+        Diagnostics d;
+        CHECK(deserializeProject(serializeProject(prj), back, d));
+        CHECK(back.assemblies[0].customParts[0].roleSet && back.assemblies[0].customParts[0].role == PartRole::Panel);
     }
     return testResult("test_opening");
 }

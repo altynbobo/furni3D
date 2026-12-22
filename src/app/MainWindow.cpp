@@ -1674,10 +1674,11 @@ void MainWindow::rebuildTree() {
             case PartRole::Shelf: return 1;
             case PartRole::Door: case PartRole::DrawerFront: return 2;
             case PartRole::DrawerSide: case PartRole::DrawerBack: case PartRole::DrawerBottom: return 3;
+            case PartRole::Panel: return 4;   // нарисованные, назначение не задано
             default: return 0;
         }
     };
-    static const char* folderNames[] = {"Панели корпуса", "Полки", "Фасады", "Ящики"};
+    static const char* folderNames[] = {"Панели корпуса", "Полки", "Фасады", "Ящики", "Панели"};
     for (const auto& a : prj.assemblies) {
         const Parameter* W = a.params.find("W");
         const Parameter* H = a.params.find("H");
@@ -1694,8 +1695,8 @@ void MainWindow::rebuildTree() {
             ai->setToolTip(0, "Скрыто. Поставьте галочку или Вид → Показать все скрытые (Ctrl+Shift+H)");
         }
         if (const GeneratedAssembly* g = ctl_->generatedFor(a.id)) {
-            QTreeWidgetItem* folders[4] = {};
-            for (int f = 0; f < 4; ++f) {
+            QTreeWidgetItem* folders[5] = {};
+            for (int f = 0; f < 5; ++f) {
                 bool any = false;
                 for (const auto& p : g->parts) any = any || folderOf(p.role) == f;
                 if (!any) continue;

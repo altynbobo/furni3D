@@ -1844,7 +1844,7 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
         role->addItem(QString("Авто: ") + roleName(p.role), -1);
         for (PartRole r : {PartRole::Side, PartRole::Top, PartRole::Bottom, PartRole::Partition, PartRole::Shelf, PartRole::Divider, PartRole::Back,
                            PartRole::Plinth, PartRole::Door, PartRole::DrawerFront, PartRole::DrawerSide, PartRole::DrawerBack, PartRole::DrawerBottom,
-                           PartRole::Glass, PartRole::Rail, PartRole::Filler})
+                           PartRole::Glass, PartRole::Rail, PartRole::Filler, PartRole::Panel})
             role->addItem(roleName(r), int(r));
         role->setCurrentIndex(cp->roleSet ? std::max(0, role->findData(int(cp->role))) : 0);
         role->setEnabled(!locked);
@@ -1854,9 +1854,55 @@ void PropertyPanel::buildPart(const Part& p, const GeneratedAssembly& g) {
             const int v = role->currentData().toInt();
             c.roleSet = v >= 0;
             if (v >= 0) c.role = PartRole(v);
+            // «Панель N» получает имя по назначению: «Дно», «Полка 2»…
+            if (v >= 0 && c.role != PartRole::Panel && c.name.rfind("Панель ", 0) == 0) {
+                int n = 1;
+                for (const auto& x : a->customParts) if (x.id != c.id && x.roleSet && x.role == c.role) ++n;
+                c.name = std::string(roleName(c.role)) + (n > 1 ? " " + std::to_string(n) : std::string());
+            }
             QTimer::singleShot(0, this, [=] { ctl_->setCustomPart(aid, c, "«" + c.name + "»: назначение"); });
         });
         f->addRow("Назначение:", role);
+        if (cp->roleSet && cp->role == PartRole::Panel) {
+            // подсказка по положению в изделии — назначается только по кнопке
+            const double W = a->params.get("W"), H = a->params.get("H"), D = a->params.get("D"), T = p.thickness;
+            PartRole guess = PartRole::Panel;
+            QString why;
+            if (p.orient == PanelOrient::Horizontal) {
+                if (p.z0 <= 1) { guess = PartRole::Bottom; why = "лежит внизу"; }
+                else if (p.z0 + T >= H - 1) { guess = PartRole::Top; why = "наверху"; }
+                else { guess = PartRole::Shelf; why = "между низом и верхом"; }
+            } else if (p.orient == PanelOrient::Vertical) {
+                if (p.x0 <= 1 || p.x0 + T >= W - 1) { guess = PartRole::Side; why = "по краю изделия"; }
+                else { guess = PartRole::Partition; why = "внутри изделия"; }
+            } else {
+                if (p.y0 + T >= D - 1) { guess = PartRole::Back; why = "сзади"; }
+                else if (p.y0 <= 1 && p.z0 <= 1 && p.width <= 150) { guess = PartRole::Plinth; why = "спереди внизу, узкая"; }
+                else if (p.y0 <= 1 && p.width <= 200) { guess = PartRole::Rail; why = "спереди, узкая"; }
+                else if (p.y0 <= 1) { guess = PartRole::Door; why = "спереди"; }
+            }
+            if (guess != PartRole::Panel) {
+                auto* row = new QWidget;
+                auto* rl = new QVBoxLayout(row);
+                rl->setContentsMargins(0, 0, 0, 0);
+                auto* l = new QLabel(QString("Похоже на «%1» (%2)").arg(roleName(guess), why));
+                l->setWordWrap(true);
+                l->setStyleSheet("color: #9aa3ad;");
+                auto* b = new QPushButton("Назначить");
+                b->setEnabled(!locked);
+                b->setToolTip("Назначение меняет имя, группу в дереве, материал по умолчанию, правила кромки и проверки");
+                connect(b, &QPushButton::clicked, this, [=] {
+                    const int k = role->findData(int(guess));
+                    if (k < 0) return;
+                    role->setCurrentIndex(k);
+                    emit role->activated(k);
+                });
+                b->setText(QString("Назначить: %1").arg(roleName(guess)));
+                rl->addWidget(l);
+                rl->addWidget(b, 0, Qt::AlignLeft);
+                f->addRow(row);
+            }
+        }
         auto* mot = new QComboBox;
         for (int i = 0; i < 6; ++i) mot->addItem(partMotionName(PartMotion(i)));
         mot->setCurrentIndex(int(cp->motion));

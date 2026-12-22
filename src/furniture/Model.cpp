@@ -140,6 +140,7 @@ const char* roleName(PartRole r) {
         case PartRole::WallPanel: return "Стеновая панель";
         case PartRole::Filler: return "Доборная панель";
         case PartRole::Appliance: return "Техника";
+        case PartRole::Panel: return "Панель (не задано)";
     }
     return "";
 }

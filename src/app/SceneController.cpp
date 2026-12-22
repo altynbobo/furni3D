@@ -1597,6 +1597,32 @@ Assembly emptyFreeform(const Project& prj, int n) {
 }
 }  // namespace
 
+Id SceneController::addUnderlayCmd(const Underlay& u0) {
+    Underlay u = u0;
+    if (u.id.empty()) u.id = newId();
+    prj_.underlays.push_back(u);
+    commit("Подложка «" + u.name + "» добавлена", false);
+    return u.id;
+}
+
+bool SceneController::setUnderlayCmd(const Underlay& u, const std::string& label) {
+    for (auto& x : prj_.underlays)
+        if (x.id == u.id) {
+            x = u;
+            commit(label.empty() ? "Подложка «" + u.name + "» изменена" : label, false);
+            return true;
+        }
+    return false;
+}
+
+bool SceneController::removeUnderlayCmd(const Id& id) {
+    const auto n = prj_.underlays.size();
+    prj_.underlays.erase(std::remove_if(prj_.underlays.begin(), prj_.underlays.end(), [&](const Underlay& x) { return x.id == id; }), prj_.underlays.end());
+    if (n == prj_.underlays.size()) return false;
+    commit("Подложка удалена", false);
+    return true;
+}
+
 double SceneController::drawThickness(const Id& asmId) const {
     const Material* m = prj_.material(bodyMaterial(prj_, prj_.assembly(asmId)));
     return m ? m->thickness : 16;

@@ -149,6 +149,10 @@ public:
     std::pair<Id, Id> drawPanelCmd(const Id& asmId, PanelOrient o, const double lo[3], const double hi[3]);
     double drawThickness(const Id& asmId) const;   // толщина рисуемой панели — материал корпуса изделия
     Id newEmptyAssemblyCmd();                      // пустое изделие для рисования с нуля
+    // подложки-картинки
+    Id addUnderlayCmd(const Underlay& u);
+    bool setUnderlayCmd(const Underlay& u, const std::string& label = {});
+    bool removeUnderlayCmd(const Id& id);
     // Связь «точка к точке»: точки — мировые координаты (из привязки), смещение — мм в осях изделия
     bool partPointFractions(const Id& partId, const std::array<double, 3>& world, std::array<double, 3>& frac) const;
     std::array<double, 3> worldToAssembly(const Id& asmId, const std::array<double, 3>& world, bool vector = false) const;

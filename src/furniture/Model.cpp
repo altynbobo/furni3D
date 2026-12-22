@@ -507,3 +507,55 @@ Assembly makeDefaultCabinet(const Project& prj, const std::string& name) {
 }
 
 }  // namespace f3d
+
+namespace f3d {
+
+namespace {
+// оси плоскости подложки: [0] — ширина, [1] — высота
+void underlayAxes(Underlay::Plane pl, int& a, int& b) {
+    if (pl == Underlay::Floor) { a = 0; b = 1; }
+    else if (pl == Underlay::Front) { a = 0; b = 2; }
+    else { a = 1; b = 2; }
+}
+}  // namespace
+
+void Underlay::at(double s, double t, double out[3]) const {
+    int a, b;
+    underlayAxes(plane, a, b);
+    const double r = rotDeg * 3.14159265358979323846 / 180, c = std::cos(r), sn = std::sin(r);
+    const double du = s * width, dv = t * height();
+    out[0] = x; out[1] = y; out[2] = z;
+    out[a] += du * c - dv * sn;
+    out[b] += du * sn + dv * c;
+}
+
+void Underlay::toImage(const double p[3], double& s, double& t) const {
+    int a, b;
+    underlayAxes(plane, a, b);
+    const double o[3] = {x, y, z};
+    const double r = rotDeg * 3.14159265358979323846 / 180, c = std::cos(r), sn = std::sin(r);
+    const double du = p[a] - o[a], dv = p[b] - o[b];
+    const double u = du * c + dv * sn, v = -du * sn + dv * c;
+    s = width > 0 ? u / width : 0;
+    const double h = height();
+    t = h > 0 ? v / h : 0;
+}
+
+bool calibrateUnderlay(Underlay& u, const double a[3], const double b[3], double dist) {
+    double sa, ta, sb, tb;
+    u.toImage(a, sa, ta);
+    u.toImage(b, sb, tb);
+    const double measured = std::hypot((sb - sa) * u.width, (tb - ta) * u.height());
+    if (measured < 1e-6 || dist <= 0) return false;
+    const double k = dist / measured;
+    // точка a остаётся на месте: начало сдвигается к ней на (1 − k)
+    double pa[3];
+    u.at(sa, ta, pa);
+    u.x = pa[0] + (u.x - pa[0]) * k;
+    u.y = pa[1] + (u.y - pa[1]) * k;
+    u.z = pa[2] + (u.z - pa[2]) * k;
+    u.width *= k;
+    return true;
+}
+
+}  // namespace f3d

@@ -1295,6 +1295,35 @@ void OcctView::finishGuideDrag(double shift) {
 void OcctView::mousePressEvent(QMouseEvent* e) {
     if (view_.IsNull()) return;
     const Graphic3d_Vec2i pos = pixelPos(this, e->position());
+    if (!calibId_.isEmpty() && e->button() == Qt::LeftButton) {   // калибровка подложки: две точки на картинке
+        gp_Pnt p;
+        const Underlay* u = nullptr;
+        for (const auto& x : underlays_) if (QString::fromStdString(x.id) == calibId_) u = &x;
+        if (!u) { calibId_.clear(); return; }
+        int a = 0, b = 1, w = 2;
+        if (u->plane == Underlay::Front) { b = 2; w = 1; }
+        if (u->plane == Underlay::Side) { a = 1; b = 2; w = 0; }
+        (void)a; (void)b;
+        const gp_Dir n(w == 0 ? 1 : 0, w == 1 ? 1 : 0, w == 2 ? 1 : 0);
+        if (!planePoint(pos, gp_Pnt(u->x, u->y, u->z), n, p)) return;
+        if (calibStage_ == 0) {
+            calibA_ = p;
+            calibStage_ = 1;
+            showDrawPreview(nullptr, &p);
+            emit dragInfo("Калибровка подложки: щёлкните вторую точку, расстояние до которой известно · Esc — отмена");
+        } else {
+            const QString id = calibId_;
+            calibId_.clear();
+            calibStage_ = 0;
+            showDrawPreview(nullptr, nullptr);
+            setCursor(Qt::ArrowCursor);
+            emit dragInfo(QString());
+            emit underlayCalibrated(id, calibA_.X(), calibA_.Y(), calibA_.Z(), p.X(), p.Y(), p.Z());
+        }
+        view_->Invalidate();
+        update();
+        return;
+    }
     if (drawTool_ != DrawTool::None && e->button() == Qt::LeftButton) {   // рисование: щелчок — угол / поставить
         setFocus();
         updateDraw(pos);
@@ -1632,6 +1661,16 @@ void OcctView::announceActiveDim() {
 }
 
 void OcctView::keyPressEvent(QKeyEvent* e) {
+    if (!calibId_.isEmpty() && e->key() == Qt::Key_Escape) {
+        calibId_.clear();
+        calibStage_ = 0;
+        showDrawPreview(nullptr, nullptr);
+        setCursor(Qt::ArrowCursor);
+        emit dragInfo(QString());
+        view_->Invalidate();
+        update();
+        return;
+    }
     if (drawTool_ != DrawTool::None && drawKey(e)) return;
     if (rActive_ >= 0 && e->key() == Qt::Key_Escape) {   // отмена растяжения
         rActive_ = -1;
@@ -3193,7 +3232,19 @@ void OcctView::updateDraw(const Graphic3d_Vec2i& pos) {
         drawA_[0] = sp.partId.isEmpty() ? std::round(sp.x) : sp.x;
         drawA_[1] = sp.partId.isEmpty() ? std::round(sp.y) : sp.y;
         drawA_[2] = sp.partId.isEmpty() ? std::round(sp.z) : sp.z;
+        gp_Pnt up;
+        bool onUnderlay = false;
+        if (sp.partId.isEmpty() && underlayPoint(pos, up)) {   // мимо деталей — на плоскость подложки (обводка эскиза)
+            drawA_[0] = std::round(up.X()); drawA_[1] = std::round(up.Y()); drawA_[2] = std::round(up.Z());
+            onUnderlay = true;
+        }
         drawDir_ = thicknessDir(drawBoxes_, drawOrient_, drawA_);
+        if (onUnderlay) {   // на подложке — толщина к камере: панель ложится поверх картинки, а не за неё
+            double px, py, pz;   // направление от центра вида к камере
+            view_->Proj(px, py, pz);
+            const double pr[3] = {px, py, pz};
+            if (std::fabs(pr[ax[2]]) > 1e-6) drawDir_ = pr[ax[2]] > 0 ? 1 : -1;
+        }
         if (ax[2] == 2 && drawDir_ < 0 && drawA_[2] - drawT_ < -0.5) drawDir_ = 1;   // под пол не уходим
         const gp_Pnt m(drawA_[0], drawA_[1], drawA_[2]);
         showDrawPreview(nullptr, &m);
@@ -3300,6 +3351,98 @@ bool OcctView::drawKey(QKeyEvent* e) {
         return true;
     }
     return false;
+}
+
+}  // namespace f3d
+
+// ===== подложки-картинки =====
+#include <AIS_TexturedShape.hxx>
+#include <BRepBuilderAPI_MakeFace.hxx>
+#include <QImage>
+namespace f3d {
+
+void OcctView::setUnderlays(const std::vector<Underlay>& us) {
+    underlays_ = us;
+    QSet<QString> keep;
+    for (const auto& u : us) {
+        const QString id = QString::fromStdString(u.id);
+        keep.insert(id);
+        const QString sig = QString("%1|%2|%3|%4|%5|%6|%7|%8|%9|%10").arg(int(u.plane)).arg(u.x).arg(u.y).arg(u.z).arg(u.width).arg(u.rotDeg)
+                                .arg(u.opacity).arg(u.visible).arg(qulonglong(u.image.size())).arg(qHash(QByteArray::fromRawData(u.image.data(), qsizetype(u.image.size()))));
+        if (underlaySig_.value(id) == sig && underlayObj_.contains(id)) continue;
+        if (underlayObj_.contains(id)) { ctx_->Remove(underlayObj_.take(id), false); }
+        underlaySig_[id] = sig;
+        if (!u.visible || u.image.empty()) continue;
+        QImage img;
+        if (!img.loadFromData(reinterpret_cast<const uchar*>(u.image.data()), int(u.image.size()))) continue;
+        img = img.convertToFormat(QImage::Format_RGBA8888);
+        Handle(Image_PixMap) pm = new Image_PixMap();
+        if (!pm->InitTrash(Image_Format_RGBA, size_t(img.width()), size_t(img.height()))) continue;
+        pm->SetTopDown(true);
+        for (int r = 0; r < img.height(); ++r) std::memcpy(pm->ChangeRow(size_t(r)), img.constScanLine(r), size_t(img.width()) * 4);
+        // плоскость с осями картинки: X — ширина (с поворотом), Y — высота; поверхность пола чуть выше пола
+        int a = 0, b = 1;
+        gp_Dir n(0, 0, 1);
+        if (u.plane == Underlay::Front) { a = 0; b = 2; n = gp_Dir(0, -1, 0); }
+        if (u.plane == Underlay::Side) { a = 1; b = 2; n = gp_Dir(1, 0, 0); }
+        const double r = u.rotDeg * M_PI / 180;
+        double xd[3] = {0, 0, 0};
+        xd[a] = std::cos(r);
+        xd[b] = std::sin(r);
+        const gp_Pnt o(u.x, u.y, u.z + (u.plane == Underlay::Floor ? 0.3 : 0));
+        const gp_Ax3 ax(o, n, gp_Dir(xd[0], xd[1], xd[2]));
+        TopoDS_Face f = BRepBuilderAPI_MakeFace(gp_Pln(ax), 0, u.width, 0, u.height()).Face();
+        Handle(AIS_TexturedShape) ts = new AIS_TexturedShape(f);
+        ts->SetTexturePixMap(pm);
+        ts->SetTextureMapOn();
+        ts->SetTextureRepeat(false, 1, 1);
+        ts->SetTextureScale(true, 1, 1);
+        ts->SetTextureOrigin(true, 0, 0);
+        ts->DisableTextureModulate();
+        ts->SetDisplayMode(3);   // текстура
+        ts->Attributes()->SetupOwnShadingAspect();
+        ts->Attributes()->ShadingAspect()->Aspect()->SetShadingModel(Graphic3d_TypeOfShadingModel_Unlit);
+        ts->Attributes()->ShadingAspect()->Aspect()->SetFaceCulling(Graphic3d_TypeOfBackfacingModel_DoubleSided);
+        ts->SetTransparency(std::clamp(1.0 - u.opacity, 0.0, 0.95));
+        ctx_->Display(ts, 3, -1, false);   // без выбора — щелчки проходят к деталям
+        underlayObj_[id] = ts;
+    }
+    for (auto it = underlayObj_.begin(); it != underlayObj_.end();) {
+        if (!keep.contains(it.key())) { ctx_->Remove(it.value(), false); underlaySig_.remove(it.key()); it = underlayObj_.erase(it); }
+        else ++it;
+    }
+    view_->Invalidate();
+    update();
+}
+
+bool OcctView::underlayPoint(const Graphic3d_Vec2i& pos, gp_Pnt& out, const Underlay** hit) const {
+    double ex, ey, ez;
+    view_->Eye(ex, ey, ez);
+    double best = 1e300;
+    bool ok = false;
+    for (const auto& u : underlays_) {
+        if (!u.visible || u.image.empty()) continue;
+        gp_Dir n(0, 0, 1);
+        if (u.plane == Underlay::Front) n = gp_Dir(0, 1, 0);
+        if (u.plane == Underlay::Side) n = gp_Dir(1, 0, 0);
+        gp_Pnt p;
+        if (!planePoint(pos, gp_Pnt(u.x, u.y, u.z), n, p)) continue;
+        const double q[3] = {p.X(), p.Y(), p.Z()};
+        double s, t;
+        u.toImage(q, s, t);
+        if (s < 0 || s > 1 || t < 0 || t > 1) continue;
+        const double d = p.Distance(gp_Pnt(ex, ey, ez));
+        if (d < best) { best = d; out = p; ok = true; if (hit) *hit = &u; }
+    }
+    return ok;
+}
+
+void OcctView::startUnderlayCalibration(const QString& id) {
+    calibId_ = id;
+    calibStage_ = 0;
+    setCursor(Qt::CrossCursor);
+    setFocus();
+    emit dragInfo("Калибровка подложки: щёлкните первую точку на картинке, расстояние от которой известно · Esc — отмена");
 }
 
 }  // namespace f3d

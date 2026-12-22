@@ -771,6 +771,16 @@ QJsonObject projectToJson(const Project& p) {
                                 {"up", QJsonArray{c.up[0], c.up[1], c.up[2]}},
                                 {"fov", c.fovDeg}, {"perspective", c.perspective}});
     root["cameras"] = cams;
+    if (!p.underlays.empty()) {
+        static const char* planes[] = {"floor", "front", "side"};
+        QJsonArray us;
+        for (const auto& u : p.underlays)
+            us.append(QJsonObject{{"id", qs(u.id)}, {"name", qs(u.name)}, {"plane", planes[int(u.plane)]},
+                                  {"pos", QJsonArray{u.x, u.y, u.z}}, {"width", u.width}, {"rot", u.rotDeg},
+                                  {"opacity", u.opacity}, {"visible", u.visible}, {"px", QJsonArray{u.pxW, u.pxH}},
+                                  {"image", QString::fromLatin1(QByteArray(u.image.data(), qsizetype(u.image.size())).toBase64())}});
+        root["underlays"] = us;
+    }
     QJsonArray guides;
     static const char* planes[] = {"XY", "XZ", "YZ"};
     for (const auto& g : p.guides)
@@ -976,6 +986,26 @@ bool projectFromJson(QJsonObject root, Project& out, Diagnostics& diag) {
         arr(o["eye"], c.eye); arr(o["center"], c.center); arr(o["up"], c.up);
         c.fovDeg = o["fov"].toDouble(45); c.perspective = o["perspective"].toBool(true);
         p.cameras.push_back(c);
+    }
+    for (const auto& v : root["underlays"].toArray()) {
+        const QJsonObject o = v.toObject();
+        Underlay u;
+        u.id = ss(o["id"]);
+        if (u.id.empty()) u.id = newId();
+        u.name = ss(o["name"]);
+        const QString pl = o["plane"].toString();
+        u.plane = pl == "floor" ? Underlay::Floor : pl == "side" ? Underlay::Side : Underlay::Front;
+        const QJsonArray pos = o["pos"].toArray();
+        if (pos.size() == 3) { u.x = pos[0].toDouble(); u.y = pos[1].toDouble(); u.z = pos[2].toDouble(); }
+        u.width = o["width"].toDouble(1000);
+        u.rotDeg = o["rot"].toDouble(0);
+        u.opacity = o["opacity"].toDouble(0.5);
+        u.visible = o["visible"].toBool(true);
+        const QJsonArray px = o["px"].toArray();
+        if (px.size() == 2) { u.pxW = px[0].toInt(); u.pxH = px[1].toInt(); }
+        const QByteArray img = QByteArray::fromBase64(o["image"].toString().toLatin1());
+        u.image.assign(img.constData(), size_t(img.size()));
+        p.underlays.push_back(u);
     }
     for (const auto& v : root["guides"].toArray()) {
         const QJsonObject o = v.toObject();

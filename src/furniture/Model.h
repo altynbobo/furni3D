@@ -549,6 +549,28 @@ struct ComponentDef {
     bool linked = false;   // определение связанных вставок изделий (корпус как есть, не свободная модель)
 };
 
+// Подложка: фото или эскиз заказчика на плоскости — для обводки и сверки размеров.
+// Начало — левый нижний угол картинки; ширина — в мм, высота — по пропорции картинки.
+struct Underlay {
+    Id id;
+    std::string name;
+    enum Plane { Floor, Front, Side } plane = Front;   // пол (XY), передняя стена (XZ), боковая стена (YZ)
+    double x = 0, y = 0, z = 0;
+    double width = 1000;      // мм
+    double rotDeg = 0;        // поворот в своей плоскости вокруг начала
+    double opacity = 0.5;     // 0 — невидима, 1 — непрозрачна
+    bool visible = true;
+    std::string image;        // байты картинки (PNG/JPEG)
+    int pxW = 0, pxH = 0;     // размер картинки в пикселях
+    double height() const { return pxW > 0 ? width * pxH / pxW : width; }
+    // точка картинки (s, t — доли ширины и высоты от левого нижнего угла) → координаты
+    void at(double s, double t, double out[3]) const;
+    // в плоскость картинки: координаты → (s, t)
+    void toImage(const double p[3], double& s, double& t) const;
+};
+// Калибровка: точки a и b на подложке на самом деле в dist мм — масштаб вокруг a
+bool calibrateUnderlay(Underlay& u, const double a[3], const double b[3], double dist);
+
 struct Project {
     ProjectInfo info;
     std::vector<Material> materials;
@@ -557,6 +579,7 @@ struct Project {
     std::vector<Assembly> assemblies;
     std::vector<ImportedObject> imported;
     std::vector<CameraView> cameras;
+    std::vector<Underlay> underlays;          // подложки-картинки
     std::vector<GuideLine> guides;
     std::vector<Room> rooms;
     RenderSettings render;

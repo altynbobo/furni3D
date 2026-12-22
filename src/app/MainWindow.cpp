@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 #include "LibraryPanel.h"
 #include "RadialMenu.h"
+#include "UnderlayDialog.h"
 #include "ContourDialog.h"
 #include "furniture/Contour.h"
 #include <QRegularExpression>
@@ -131,6 +132,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             [this](const std::vector<PartShape>& changed, const std::vector<Id>& removed, bool full) {
                 if (full) view_->setPartShapes(ctl_->project(), changed, true);
                 else view_->updatePartShapes(ctl_->project(), changed, removed);
+                view_->setUnderlays(ctl_->project().underlays);
                 if (firstShapes_ && !changed.empty()) { view_->fitAll(); firstShapes_ = false; }
                 if (!selected_.isEmpty() && !changed.empty()) view_->selectObject(selected_.toStdString());  // новые детали изделия
             });
@@ -155,6 +157,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         auto* it = new QTreeWidgetItem({QTime::currentTime().toString("HH:mm:ss"), what});
         changes_->insertTopLevelItem(0, it);
         statusBar()->showMessage(what, 5000);
+        view_->setUnderlays(ctl_->project().underlays);
+        if (underlayDlg_ && underlayDlg_->isVisible()) underlayDlg_->refresh();
         props_->showObject(selected_);
         QTimer::singleShot(0, this, [this] { updateResizeHandles(); });
         updateTitle();
@@ -1124,6 +1128,17 @@ void MainWindow::buildActions() {
             statusBar()->showMessage(QString("%1«%2»: панель добавлена. Рисуйте дальше · Esc — выход · деталь правится как обычно (Tab — размеры, ручки, «Форма…»)")
                                          .arg(fresh ? "Новое изделие " : "", a ? Q(a->name) : QString()), 6000);
         });
+        QAction* aUnder = new QAction(icon("image"), "Подложки (фото, эскиз)…", this);
+        aUnder->setIconText("Подложка");
+        aUnder->setToolTip("Фото или эскиз заказчика на пол или стену — обводить панелями, калибровать по двум точкам");
+        connect(aUnder, &QAction::triggered, this, [this] {
+            if (!underlayDlg_) underlayDlg_ = new UnderlayDialog(ctl_, view_, this);
+            underlayDlg_->refresh();
+            underlayDlg_->show();
+            underlayDlg_->raise();
+        });
+        tbDraw->addAction(aUnder);
+        tools->addAction(aUnder);
         tbDraw->addAction(aNewItem);
         tbDraw->addSeparator();
         tbDraw->addAction(actDrawPanel_);

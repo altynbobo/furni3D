@@ -94,6 +94,9 @@ public:
     DrawTool drawTool() const { return drawTool_; }
     PanelOrient drawOrient() const { return drawOrient_; }
     void setDrawThickness(double T) { drawT_ = T; }
+    // Подложки-картинки: показ (без выбора), привязка рисования к их плоскости, калибровка по двум точкам
+    void setUnderlays(const std::vector<Underlay>& us);
+    void startUnderlayCalibration(const QString& id);
     void setDrawScope(const QString& asmId) { drawScope_ = asmId; drawBoxesDirty_ = true; }   // проём — среди деталей этого изделия
     // Режим выбора: изделие целиком (по умолчанию) или сразу деталь первым щелчком
     void setPartSelectMode(bool on) { partMode_ = on; }
@@ -167,6 +170,7 @@ public:
 
 signals:
     // модуль/компонент из библиотеки брошен в вид: объект под курсором, точка попадания (или на полу), Shift — связанная копия
+    void underlayCalibrated(const QString& id, double ax, double ay, double az, double bx, double by, double bz);
     void panelDrawn(int orient, double x0, double y0, double z0, double x1, double y1, double z1);   // мировые координаты
     void drawToolChanged(int tool, int orient);   // выход из рисования (tool 0) или смена ориентации
     void libraryDropped(const QString& path, const QString& owner, double x, double y, double z, bool hit, bool shift);
@@ -310,6 +314,14 @@ private:
     DrawBox drawCur_{};
     std::vector<DrawBox> drawBoxes_, drawScoped_;   // все детали (привязки) и детали изделия-приёмника (проём)
     QString drawScope_;
+    // подложки
+    std::vector<Underlay> underlays_;
+    QHash<QString, Handle(AIS_InteractiveObject)> underlayObj_;
+    QHash<QString, QString> underlaySig_;
+    QString calibId_;
+    int calibStage_ = 0;
+    gp_Pnt calibA_;
+    bool underlayPoint(const Graphic3d_Vec2i& pos, gp_Pnt& out, const Underlay** hit = nullptr) const;
     bool drawBoxesDirty_ = true;
     Handle(AIS_InteractiveObject) drawPreview_, drawMarker_;
     void refreshDrawBoxes();

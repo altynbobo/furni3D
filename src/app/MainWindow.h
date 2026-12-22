@@ -146,7 +146,8 @@ private:
     void showRadialMenu();          // меню у курсора (S)
     void shapeOfSelection();        // «Форма…» выбранной детали
     std::function<void()> lastRadial_;
-    QString lastRadialText_;   // 0 — выход, 1 — по углам, 2 — в проём
+    QString lastRadialText_;
+    class UnderlayDialog* underlayDlg_ = nullptr;   // 0 — выход, 1 — по углам, 2 — в проём
     QString selectedAssembly() const;
     bool updating_ = false;
     bool firstShapes_ = true;
